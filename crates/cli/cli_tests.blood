@@ -120,3 +120,54 @@ test "trace sink writes both jsonl and sqlite via bsqlite" {
         assert turn_rows.len() == 1
     }
 }
+
+test "parse_cli parses acp and web subcommand options" {
+    let acp_act = parse_cli([
+        "acp"
+        "--base-url"
+        "http://127.0.0.1:8080/v1"
+        "--model"
+        "Inkling-2-Mini"
+        "--effort"
+        "0.5"
+        "--edit-mode"
+        "hashline"
+        "--max-turns"
+        "25"
+        "--max-ctx"
+        "32768"
+        "--auto-approve"
+    ])?
+    match acp_act {
+        .Acp { config } => {
+            assert config.auto_approve
+            assert config.max_turns == 25
+            assert config.max_ctx == 32768
+            assert config.effort > 0.49 && config.effort < 0.51
+        }
+        _ => assert false
+    }
+
+    let web_act = parse_cli([
+        "web"
+        "--host"
+        "127.0.0.1"
+        "--port"
+        "8091"
+        "--cwd"
+        "/tmp/demo"
+        "--effort"
+        "0.9"
+        "--edit-mode"
+        "str_replace"
+    ])?
+    match web_act {
+        .Web { config } => {
+            assert config.host == "127.0.0.1"
+            assert config.port == 8091u16
+            assert config.cwd == "/tmp/demo"
+            assert config.edit_mode is .StrReplace
+        }
+        _ => assert false
+    }
+}

@@ -7,7 +7,7 @@ Dedicated SWE agent harness in Blood `v0.0.28` tuned for Thinking Machines Lab's
 - `workspace.blood` — Blood `v0.0.28` workspace root (`package.lock` pins first-party packages `ansi`, `regex`, `walk`, `bsqlite`)
 - `crates/core/` — `redquill_swe_core` (`caps: []`): pure logic (`events.blood`, `hashline.blood`, `spill.blood`, `protocol.blood`, `guards.blood`)
 - `crates/tools/` — `redquill_swe_tools`: 6-tool ACI (`read`, `edit`, `write`, `search`, `outline`, `bash`), syntax checks, parallel read-only dispatch
-- `crates/cli/` — `redquill_swe`: streaming HTTP/SSE client, KV-cache-preserving `AgentLoop`, JSONL + SQLite trace logger, and `redquill-swe run` CLI
+- `crates/cli/` — `redquill_swe`: streaming HTTP/SSE client, KV-cache-preserving multi-turn `AgentSession` / `AgentLoop`, JSONL + SQLite trace logger, ACP v1/v2 stdio server (`acp.blood`), thin local Web UI (`web.blood`, `web_ui.blood`), and `redquill-swe {run,acp,web}` CLI
 - `docs/architecture.md` — architecture, KV-cache epoch design, and `pi` A/B ablation roadmap
 
 ## Commands
@@ -17,6 +17,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood check && blood lint && blood test
 BLOOD_CPU=native blood build --release --lto thin redquill_swe.main -o redquill-swe
 ./redquill-swe run "<task>" --base-url http://127.0.0.1:8080/v1 --model Inkling-2-Mini --effort 0.7 --json
+./redquill-swe acp --base-url http://127.0.0.1:8080/v1 --model Inkling-2-Mini --effort 0.7 --auto-approve
+./redquill-swe web --host 127.0.0.1 --port 8090 --base-url http://127.0.0.1:8080/v1 --model Inkling-2-Mini --effort 0.7
 ```
 
 ## Source of truth

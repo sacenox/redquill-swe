@@ -4,6 +4,8 @@ priv enum CliAction {
     Help
     Version
     Run { config: redquill_swe_core.RunConfig }
+    Acp { config: AcpConfig }
+    Web { config: WebConfig }
 }
 
 priv struct CliError {
@@ -16,20 +18,31 @@ priv fn usage_text() -> str {
 
     Usage:
       redquill-swe run <task> [options]
+      redquill-swe acp [options]
+      redquill-swe web [options]
 
-    Options:
+    Common options:
       --base-url URL              OpenAI-compatible API base URL (default: http://127.0.0.1:8080/v1)
       --model ID                  Model ID (default: Inkling-2-Mini)
       --effort NUM                Fixed session reasoning_effort (default: 0.7)
       --temp F                    Sampling temperature (default: 1.0)
       --seed N                    Optional deterministic RNG seed
-      --max-turns N               Maximum agent turns (default: 40)
+      --max-turns N               Maximum agent turns per prompt (default: 40)
       --max-ctx N                 Context window budget in tokens (default: 65536)
       --edit-mode MODE            Edit mode: hashline | str_replace (default: hashline)
-      --json                      Stream typed AgentEvent JSONL to stdout
       --cwd DIR                   Workspace directory (default: .)
       -h, --help                  Show this help message
       --version                   Print version
+
+    Run options:
+      --json                      Stream typed AgentEvent JSONL to stdout
+
+    ACP options:
+      --auto-approve              Execute mutating tools without session/request_permission
+
+    Web options:
+      --host IP                   Bind address (default: 127.0.0.1)
+      --port N                    Listen port (default: 8090)
     """
 }
 
@@ -40,17 +53,34 @@ priv fn next_arg(args: Vec<str>, idx: u64, flag: str) -> str fails { CliError } 
     args[idx + 1].clone()
 }
 
-priv fn parse_cli(args: Vec<str>) -> CliAction fails { CliError } {
-    if args.is_empty() { return .Help }
-    if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-        return .Help
+priv fn parse_f64_flag(v: str, flag: str) -> f64 fails { CliError } {
+    std.num.parse_f64(v) catch {
+        std.Malformed { .. } => fail CliError { message: "invalid ${flag} value '${v}'" }
     }
-    if args[0] == "--version" || args[0] == "-V" {
-        return .Version
+}
+
+priv fn parse_i64_flag(v: str, flag: str) -> i64 fails { CliError } {
+    std.num.parse_i64(v) catch {
+        std.Malformed { .. } => fail CliError { message: "invalid ${flag} value '${v}'" }
+        std.Overflow => fail CliError { message: "overflow in ${flag} value '${v}'" }
     }
-    if args[0] != "run" {
-        fail CliError { message: "unknown command '${args[0]}'; expected 'run'" }
+}
+
+priv fn parse_u64_flag(v: str, flag: str) -> u64 fails { CliError } {
+    std.num.parse_u64(v) catch {
+        std.Malformed { .. } => fail CliError { message: "invalid ${flag} value '${v}'" }
+        std.Overflow => fail CliError { message: "overflow in ${flag} value '${v}'" }
     }
+}
+
+priv fn parse_edit_mode_flag(v: str) -> redquill_swe_core.EditMode fails { CliError } {
+    let .Some(mode) = redquill_swe_core.EditMode.parse(v) else {
+        fail CliError { message: "invalid --edit-mode '${v}'; expected hashline or str_replace" }
+    }
+    mode
+}
+
+priv fn parse_run_cli(args: Vec<str>) -> CliAction fails { CliError } {
     let cfg = redquill_swe_core.RunConfig { task: "" }
     let task_parts: Vec<str> = []
     let i: u64 = 1
@@ -65,53 +95,26 @@ priv fn parse_cli(args: Vec<str>) -> CliAction fails { CliError } {
             cfg.model = next_arg(args, i, a)?
             i += 2
         } else if a == "--effort" {
-            let v = next_arg(args, i, a)?
-            cfg.effort = std.num.parse_f64(v) catch {
-                std.Malformed { .. } => fail CliError { message: "invalid --effort value '${v}'" }
-            }
+            cfg.effort = parse_f64_flag(next_arg(args, i, a)?, a)?
             i += 2
         } else if a == "--temp" {
-            let v = next_arg(args, i, a)?
-            cfg.temperature = std.num.parse_f64(v) catch {
-                std.Malformed { .. } => fail CliError { message: "invalid --temp value '${v}'" }
-            }
+            cfg.temperature = parse_f64_flag(next_arg(args, i, a)?, a)?
             i += 2
         } else if a == "--seed" {
-            let v = next_arg(args, i, a)?
-            let parsed = std.num.parse_i64(v) catch {
-                std.Malformed { .. } => fail CliError { message: "invalid --seed value '${v}'" }
-                std.Overflow => fail CliError { message: "overflow in --seed value '${v}'" }
-            }
-            cfg.seed = .Some(parsed)
+            cfg.seed = .Some(parse_i64_flag(next_arg(args, i, a)?, a)?)
             i += 2
         } else if a == "--max-turns" {
-            let v = next_arg(args, i, a)?
-            let parsed = std.num.parse_u64(v) catch {
-                std.Malformed { .. } => fail CliError { message: "invalid --max-turns value '${v}'" }
-                std.Overflow => fail CliError { message: "overflow in --max-turns value '${v}'" }
-            }
-            if parsed == 0 {
-                fail CliError { message: "--max-turns must be >= 1" }
-            }
+            let parsed = parse_u64_flag(next_arg(args, i, a)?, a)?
+            if parsed == 0 { fail CliError { message: "--max-turns must be >= 1" } }
             cfg.max_turns = parsed
             i += 2
         } else if a == "--max-ctx" {
-            let v = next_arg(args, i, a)?
-            let parsed = std.num.parse_u64(v) catch {
-                std.Malformed { .. } => fail CliError { message: "invalid --max-ctx value '${v}'" }
-                std.Overflow => fail CliError { message: "overflow in --max-ctx value '${v}'" }
-            }
-            if parsed < 512 {
-                fail CliError { message: "--max-ctx must be >= 512" }
-            }
+            let parsed = parse_u64_flag(next_arg(args, i, a)?, a)?
+            if parsed < 512 { fail CliError { message: "--max-ctx must be >= 512" } }
             cfg.max_ctx = parsed
             i += 2
         } else if a == "--edit-mode" {
-            let v = next_arg(args, i, a)?
-            let .Some(mode) = redquill_swe_core.EditMode.parse(v) else {
-                fail CliError { message: "invalid --edit-mode '${v}'; expected hashline or str_replace" }
-            }
-            cfg.edit_mode = mode
+            cfg.edit_mode = parse_edit_mode_flag(next_arg(args, i, a)?)?
             i += 2
         } else if a == "--json" {
             cfg.json_output = true
@@ -131,6 +134,123 @@ priv fn parse_cli(args: Vec<str>) -> CliAction fails { CliError } {
     }
     cfg.task = std.text.join(task_parts, " ")
     .Run { config: cfg }
+}
+
+priv fn parse_acp_cli(args: Vec<str>) -> CliAction fails { CliError } {
+    let cfg = AcpConfig {}
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "--base-url" {
+            cfg.base_url = next_arg(args, i, a)?
+            i += 2
+        } else if a == "--model" {
+            cfg.model = next_arg(args, i, a)?
+            i += 2
+        } else if a == "--effort" {
+            cfg.effort = parse_f64_flag(next_arg(args, i, a)?, a)?
+            i += 2
+        } else if a == "--temp" {
+            cfg.temperature = parse_f64_flag(next_arg(args, i, a)?, a)?
+            i += 2
+        } else if a == "--seed" {
+            cfg.seed = .Some(parse_i64_flag(next_arg(args, i, a)?, a)?)
+            i += 2
+        } else if a == "--max-turns" {
+            let parsed = parse_u64_flag(next_arg(args, i, a)?, a)?
+            if parsed == 0 { fail CliError { message: "--max-turns must be >= 1" } }
+            cfg.max_turns = parsed
+            i += 2
+        } else if a == "--max-ctx" {
+            let parsed = parse_u64_flag(next_arg(args, i, a)?, a)?
+            if parsed < 512 { fail CliError { message: "--max-ctx must be >= 512" } }
+            cfg.max_ctx = parsed
+            i += 2
+        } else if a == "--edit-mode" {
+            cfg.edit_mode = parse_edit_mode_flag(next_arg(args, i, a)?)?
+            i += 2
+        } else if a == "--auto-approve" {
+            cfg.auto_approve = true
+            i += 1
+        } else if a == "--cwd" {
+            cfg.cwd = next_arg(args, i, a)?
+            i += 2
+        } else {
+            fail CliError { message: "unknown argument '${a}' for 'acp'" }
+        }
+    }
+    .Acp { config: cfg }
+}
+
+priv fn parse_web_cli(args: Vec<str>) -> CliAction fails { CliError } {
+    let cfg = WebConfig {}
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "--host" {
+            cfg.host = next_arg(args, i, a)?
+            i += 2
+        } else if a == "--port" {
+            let parsed = parse_u64_flag(next_arg(args, i, a)?, a)?
+            if parsed > 65535 { fail CliError { message: "--port must be <= 65535" } }
+            cfg.port = parsed.to_u16()
+            i += 2
+        } else if a == "--base-url" {
+            cfg.base_url = next_arg(args, i, a)?
+            i += 2
+        } else if a == "--model" {
+            cfg.model = next_arg(args, i, a)?
+            i += 2
+        } else if a == "--effort" {
+            cfg.effort = parse_f64_flag(next_arg(args, i, a)?, a)?
+            i += 2
+        } else if a == "--temp" {
+            cfg.temperature = parse_f64_flag(next_arg(args, i, a)?, a)?
+            i += 2
+        } else if a == "--seed" {
+            cfg.seed = .Some(parse_i64_flag(next_arg(args, i, a)?, a)?)
+            i += 2
+        } else if a == "--max-turns" {
+            let parsed = parse_u64_flag(next_arg(args, i, a)?, a)?
+            if parsed == 0 { fail CliError { message: "--max-turns must be >= 1" } }
+            cfg.max_turns = parsed
+            i += 2
+        } else if a == "--max-ctx" {
+            let parsed = parse_u64_flag(next_arg(args, i, a)?, a)?
+            if parsed < 512 { fail CliError { message: "--max-ctx must be >= 512" } }
+            cfg.max_ctx = parsed
+            i += 2
+        } else if a == "--edit-mode" {
+            cfg.edit_mode = parse_edit_mode_flag(next_arg(args, i, a)?)?
+            i += 2
+        } else if a == "--cwd" {
+            cfg.cwd = next_arg(args, i, a)?
+            i += 2
+        } else {
+            fail CliError { message: "unknown argument '${a}' for 'web'" }
+        }
+    }
+    .Web { config: cfg }
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliAction fails { CliError } {
+    if args.is_empty() { return .Help }
+    if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        return .Help
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        return .Version
+    }
+    match args[0] {
+        "run" => parse_run_cli(args)?
+        "acp" => parse_acp_cli(args)?
+        "web" => parse_web_cli(args)?
+        _ => fail CliError { message: "unknown command '${args[0]}'; expected 'run', 'acp', or 'web'" }
+    }
 }
 
 priv fn make_run_id() -> str needs { std.sys.Clock, std.sys.Process } {
@@ -166,7 +286,7 @@ pub fn main() -> u8 {
                 return 2
             }
         }
-        match action {
+        match move action {
             .Help => {
                 write_stdout_line(usage_text())
                 return 0
@@ -199,6 +319,8 @@ pub fn main() -> u8 {
                 }
                 if metrics.outcome is .Completed { 0 } else { 1 }
             }
+            .Acp { config } => run_acp_server(move config)
+            .Web { config } => run_web_server(move config)
         }
     }
 }

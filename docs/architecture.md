@@ -48,16 +48,17 @@ Read-only tool calls (`read`, `search`, `outline`) execute concurrently via `std
 
 ### `crates/cli` (`redquill_swe`)
 
-- `http_client.blood`: Streaming OpenAI-compatible HTTP/1.1 + SSE client over `std.sys.Net` with incremental chunk parsing and mid-stream cancellation when `ThinkingGovernor` trips.
-- `agent.blood`: Transport-agnostic `AgentLoop` emitting typed `AgentEvent`s.
+- `http_client.blood`: Streaming OpenAI-compatible HTTP/1.1 + SSE client over `std.sys.Net` with incremental chunk parsing, cooperative cancellation, and mid-stream abort when `ThinkingGovernor` trips.
+- `agent.blood`: Transport-agnostic multi-turn `AgentSession` + `AgentLoop` preserving conversation history, `ToolContext`, control guards, and KV-cache prefix across prompts, with cooperative cancellation and tool permission hooks.
+- `acp.blood`: ACP v1 + v2 Preview JSON-RPC 2.0 server over `stdin`/`stdout` (`initialize`, `session/new`, `session/resume`, `session/load`, `session/set_mode`, `session/set_model`, `session/set_config_option` with `speed` -> `reasoning_effort`, `session/set_title`, `session/prompt`, `session/cancel`, `session/close`, and `session/request_permission`).
+- `web.blood` & `web_ui.blood`: Single-binary local HTTP/1.1 + SSE cockpit server (`GET /`, `GET /api/health`, `GET/POST /api/sessions`, `GET/PATCH /api/sessions/:id`, `POST /api/sessions/:id/prompt`, `POST /api/sessions/:id/cancel`) with embedded zero-dependency dark/light vanilla HTML/CSS/JS UI.
 - `trace.blood`: Structured per-turn and per-run trace persistence (`.redquill-swe/traces/<run_id>.jsonl` and SQLite database `.redquill-swe/traces/traces.db` via `bsqlite`) recording `cached_tokens`, `prompt_tokens`, `completion_tokens`, `prefill_ms`, `decode_ms`, `edit_ok`, `edit_fail`, `tool_errors`, and outcome.
-- `main.blood`: `redquill-swe run` CLI entrypoint (`--base-url`, `--model`, `--effort`, `--temp`, `--seed`, `--max-turns`, `--max-ctx`, `--edit-mode`, `--json`, `--cwd`).
+- `main.blood`: `redquill-swe {run,acp,web}` CLI entrypoint (`--base-url`, `--model`, `--effort`, `--temp`, `--seed`, `--max-turns`, `--max-ctx`, `--edit-mode`, `--json`, `--auto-approve`, `--host`, `--port`, `--cwd`).
 
 ## Roadmap & A/B Ablation Ladder
 
-- **Stage 0 & 1 (Current):** Workspace scaffold, pure core, 6-tool ACI, KV-cache epoch loop, control guards, structured traces, and `redquill-swe run` headless CLI.
-- **Stage 2:** `redquill-swe acp` speaking ACP v1/v2 over `stdio` JSON-RPC 2.0 (`pkg/jsonrpc`), consuming the same `AgentLoop` and `AgentEvent` stream.
-- **Stage 3:** `redquill-swe web` thin local WebSocket UI over ACP (`pkg/http`) showing live KV-cache hit rate, context gauge, collapsible reasoning, and structured diffs.
+- **Stage 0 & 1 (Complete):** Workspace scaffold, pure core, 6-tool ACI, KV-cache epoch loop, control guards, structured traces, and `redquill-swe run` headless CLI.
+- **Stage 2 (Complete):** `redquill-swe acp` speaking ACP v1 + v2 Preview over `stdio` JSON-RPC 2.0 and `redquill-swe web` single-binary local HTTP/SSE developer cockpit UI, both sharing `AgentSession` and the typed `AgentEvent` stream.
 
 Benchmark ladder against `pi` (`A0`) on matched `redquill.service` runs:
 
