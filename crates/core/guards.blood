@@ -674,7 +674,8 @@ pub fn estimate_context_tokens(messages: Vec<ChatMessage>, tools_chars: u64) -> 
 
 pub const KV_DROP_SWA_TAIL_MARGIN: u64 = 1056
 pub const KV_DROP_TOOL_MIN_CHARS: u64 = 1000
-pub const KV_DROP_TARGET_PCT: u64 = 45
+pub const KV_DROP_MAX_TARGET_RATIO: f64 = 0.45
+pub const KV_DROP_TARGET_SCALE: f64 = 0.75
 pub const HARD_COMPACT_WATERMARK_PCT: u64 = 70
 
 pub fn should_compact_epoch(tokens: u64, max_ctx: u64) -> bool {
@@ -688,9 +689,14 @@ pub fn should_kv_drop(tokens: u64, max_ctx: u64, threshold: f64) -> bool {
     tokens.to_f64() >= max_ctx.to_f64() * threshold
 }
 
-pub fn below_kv_drop_target(tokens: u64, max_ctx: u64) -> bool {
-    if max_ctx == 0 { return true }
-    tokens * 100 <= max_ctx * KV_DROP_TARGET_PCT
+pub fn kv_drop_target_ratio(threshold: f64) -> f64 {
+    let scaled = threshold * KV_DROP_TARGET_SCALE
+    if scaled < KV_DROP_MAX_TARGET_RATIO { scaled } else { KV_DROP_MAX_TARGET_RATIO }
+}
+
+pub fn below_kv_drop_target(tokens: u64, max_ctx: u64, threshold: f64) -> bool {
+    if max_ctx == 0 || threshold <= 0.0 { return true }
+    tokens.to_f64() <= max_ctx.to_f64() * kv_drop_target_ratio(threshold)
 }
 
 pub fn above_hard_compaction_watermark(tokens: u64, max_ctx: u64) -> bool {

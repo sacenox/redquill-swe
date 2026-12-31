@@ -618,8 +618,22 @@ test "kv drop json codecs, KvDropResult parsing, and threshold helpers" {
     assert !should_kv_drop(649, 1000, 0.65)
     assert should_kv_drop(650, 1000, 0.65)
     assert should_kv_drop(500, 1000, 0.50)
-    assert below_kv_drop_target(450, 1000)
-    assert !below_kv_drop_target(451, 1000)
+    assert should_kv_drop(9141, 65536, 0.04)
+    assert kv_drop_target_ratio(0.65) > 0.449 && kv_drop_target_ratio(0.65) < 0.451
+    assert kv_drop_target_ratio(0.50) > 0.374 && kv_drop_target_ratio(0.50) < 0.376
+    assert kv_drop_target_ratio(0.04) > 0.0299 && kv_drop_target_ratio(0.04) < 0.0301
+    assert below_kv_drop_target(450, 1000, 0.65)
+    assert !below_kv_drop_target(451, 1000, 0.65)
+    assert below_kv_drop_target(29491, 65536, 0.65)
+    assert !below_kv_drop_target(29492, 65536, 0.65)
+    assert below_kv_drop_target(375, 1000, 0.50)
+    assert !below_kv_drop_target(376, 1000, 0.50)
+    assert !below_kv_drop_target(9141, 65536, 0.04)
+    assert !below_kv_drop_target(1967, 65536, 0.04)
+    assert below_kv_drop_target(1966, 65536, 0.04)
+    assert below_kv_drop_target(1900, 65536, 0.04)
+    assert below_kv_drop_target(500, 0, 0.04)
+    assert below_kv_drop_target(500, 65536, 0.0)
     assert !above_hard_compaction_watermark(699, 1000)
     assert above_hard_compaction_watermark(700, 1000)
 }

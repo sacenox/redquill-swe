@@ -407,7 +407,7 @@ priv fn run_kv_drop_pass(
         return (0, 0, 0.0, tokens_before.len())
     }
     for i in 2..last_assistant_idx {
-        if redquill_swe_core.below_kv_drop_target(tokens_before.len(), s.max_ctx) { break }
+        if redquill_swe_core.below_kv_drop_target(tokens_before.len(), s.max_ctx, s.kv_drop_threshold) { break }
         if !s.kv_drop_supported || !s.tokenize_supported { break }
         let orig_reasoning = ""
         let orig_content = ""
@@ -459,7 +459,7 @@ priv fn run_kv_drop_pass(
                                 content: orig_content
                                 tool_calls: orig_calls
                             }
-                            break
+                            continue
                         }
                         .Ok(.Unsupported) => {
                             s.messages[i] = .Assistant {
@@ -508,9 +508,9 @@ priv fn run_kv_drop_pass(
             }
         }
     }
-    if s.kv_drop_supported && s.tokenize_supported && !redquill_swe_core.below_kv_drop_target(tokens_before.len(), s.max_ctx) {
+    if s.kv_drop_supported && s.tokenize_supported && !redquill_swe_core.below_kv_drop_target(tokens_before.len(), s.max_ctx, s.kv_drop_threshold) {
         for i in 2..last_assistant_idx {
-            if redquill_swe_core.below_kv_drop_target(tokens_before.len(), s.max_ctx) { break }
+            if redquill_swe_core.below_kv_drop_target(tokens_before.len(), s.max_ctx, s.kv_drop_threshold) { break }
             if !s.kv_drop_supported || !s.tokenize_supported { break }
             let orig_id = ""
             let orig_name = ""
@@ -577,7 +577,6 @@ priv fn run_kv_drop_pass(
                                         spill_path: orig_spill.clone()
                                         masked: false
                                     }
-                                    stop_pass = true
                                     break
                                 }
                                 .Ok(.Unsupported) => {
