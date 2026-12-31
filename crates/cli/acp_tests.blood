@@ -1,6 +1,18 @@
 namespace redquill_swe
 
-test "acp initialize, session/new, set_mode, set_model, set_config_option, set_title, close" {
+priv fn init_acp_state(mut state: AcpState) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    handle_acp_message(
+        mut state,
+        "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}",
+        { _ => false },
+        { _ => () },
+        { _ => () },
+        { _, _, _, _ => .AllowOnce },
+        { _ => () },
+    )
+}
+
+test "acp initialize, session/new, set_mode, set_config_option, set_title, resume, close" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_test")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -12,7 +24,7 @@ test "acp initialize, session/new, set_mode, set_model, set_config_option, set_t
             { _ => false },
             { _ => () },
             { _ => () },
-            { _, _ => .AllowOnce },
+            { _, _, _, _ => .AllowOnce },
             { line => sent.push(line.clone()) },
         )
         assert sent.len() == 1
@@ -20,24 +32,42 @@ test "acp initialize, session/new, set_mode, set_model, set_config_option, set_t
         let init_res = init_v.get("result")?
         assert (init_res.get("protocolVersion")?.as_u64() ?? 0) == 1
         assert (init_res.get("agentInfo")?.get("name")?.as_str() ?? "") == "redquill-swe"
+        assert (init_res.get("agentInfo")?.get("title")?.as_str() ?? "") == "redquill-swe"
+        assert (init_res.get("agentInfo")?.get("version")?.as_str() ?? "") == redquill_swe_core.VERSION
         assert init_res.get("agentCapabilities")?.get("loadSession")?.as_bool() ?? false
         assert init_res.get("agentCapabilities")?.get("promptCapabilities")?.get("image")?.as_bool() ?? false
-        assert init_res.get("configOptions")?.len() == 3
+        assert !(init_res.get("agentCapabilities")?.get("promptCapabilities")?.get("audio")?.as_bool() ?? true)
+        assert init_res.get("agentCapabilities")?.get("promptCapabilities")?.get("embeddedContext")?.as_bool() ?? false
+        assert !(init_res.get("agentCapabilities")?.get("mcpCapabilities")?.get("http")?.as_bool() ?? true)
+        assert !(init_res.get("agentCapabilities")?.get("mcpCapabilities")?.get("sse")?.as_bool() ?? true)
+        let sess_caps = init_res.get("agentCapabilities")?.get("sessionCapabilities")?
+        assert sess_caps.get_view("list").is_some()
+        assert sess_caps.get_view("resume").is_some()
+        assert sess_caps.get_view("close").is_some()
+        assert sess_caps.get_view("title").is_some()
+        assert sess_caps.get_view("fork").is_none()
+        assert sess_caps.get_view("delete").is_none()
+        assert init_res.get_view("configOptions").is_none()
 
         sent.clear()
         handle_acp_message(
             mut state,
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp.path()}\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp.path()}\",\"mcpServers\":[]}}",
             { _ => false },
             { _ => () },
             { _ => () },
-            { _, _ => .AllowOnce },
+            { _, _, _, _ => .AllowOnce },
             { line => sent.push(line.clone()) },
         )
         assert sent.len() == 1
         let new_v = std.json.Value.parse(sent[0])?
-        let sid = new_v.get("result")?.get("sessionId")?.as_str() ?? ""
+        let new_res = new_v.get("result")?
+        let sid = new_res.get("sessionId")?.as_str() ?? ""
         assert sid.starts_with("sess_")
+        assert new_res.get_view("title").is_none()
+        assert new_res.get_view("models").is_none()
+        assert (new_res.get("modes")?.get("currentModeId")?.as_str() ?? "") == "hashline"
+        assert new_res.get("configOptions")?.len() == 3
 
         sent.clear()
         handle_acp_message(
@@ -46,7 +76,7 @@ test "acp initialize, session/new, set_mode, set_model, set_config_option, set_t
             { _ => false },
             { _ => () },
             { _ => () },
-            { _, _ => .AllowOnce },
+            { _, _, _, _ => .AllowOnce },
             { line => sent.push(line.clone()) },
         )
         assert sent.len() == 2
@@ -60,12 +90,16 @@ test "acp initialize, session/new, set_mode, set_model, set_config_option, set_t
             { _ => false },
             { _ => () },
             { _ => () },
-            { _, _ => .AllowOnce },
+            { _, _, _, _ => .AllowOnce },
             { line => sent.push(line.clone()) },
         )
-        assert sent.len() == 2
+        assert sent.len() == 3
         assert sent[0].contains("current_mode_update")
         assert sent[0].contains("str_replace")
+        assert sent[1].contains("config_option_update")
+        assert sent[1].contains("str_replace")
+        let mode_resp = std.json.Value.parse(sent[2])?
+        assert mode_resp.get_view("result").is_some()
 
         sent.clear()
         handle_acp_message(
@@ -74,37 +108,46 @@ test "acp initialize, session/new, set_mode, set_model, set_config_option, set_t
             { _ => false },
             { _ => () },
             { _ => () },
-            { _, _ => .AllowOnce },
+            { _, _, _, _ => .AllowOnce },
             { line => sent.push(line.clone()) },
         )
         assert sent.len() == 1
+        assert sent[0].contains("-32601")
 
         sent.clear()
         handle_acp_message(
             mut state,
-            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/set_title\",\"params\":{\"sessionId\":\"${sid}\",\"title\":\"Fix parser\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/set_title\",\"params\":{\"sessionId\":\"${sid}\",\"title\":\"  Fix\\nparser  \"}}",
             { _ => false },
             { _ => () },
             { _ => () },
-            { _, _ => .AllowOnce },
+            { _, _, _, _ => .AllowOnce },
             { line => sent.push(line.clone()) },
         )
         assert sent.len() == 2
         assert sent[0].contains("session_info_update")
-        assert sent[1].contains("Fix parser")
+        assert sent[0].contains("\"Fix parser\"")
+        assert sent[0].contains("updatedAt")
+        assert sent[1].contains("\"Fix parser\"")
 
         sent.clear()
         handle_acp_message(
             mut state,
-            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"${sid}\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"${sid}\",\"cwd\":\"${tmp.path()}\"}}",
             { _ => false },
             { _ => () },
             { _ => () },
-            { _, _ => .AllowOnce },
+            { _, _, _, _ => .AllowOnce },
             { line => sent.push(line.clone()) },
         )
         assert sent.len() == 1
-        assert sent[0].contains(sid)
+        let resume_v = std.json.Value.parse(sent[0])?
+        let resume_res = resume_v.get("result")?
+        assert resume_res.get_view("sessionId").is_none()
+        assert resume_res.get_view("title").is_none()
+        assert resume_res.get_view("models").is_none()
+        assert (resume_res.get("modes")?.get("currentModeId")?.as_str() ?? "") == "str_replace"
+        assert resume_res.get("configOptions")?.len() == 3
 
         sent.clear()
         handle_acp_message(
@@ -113,16 +156,222 @@ test "acp initialize, session/new, set_mode, set_model, set_config_option, set_t
             { _ => false },
             { _ => () },
             { _ => () },
-            { _, _ => .AllowOnce },
+            { _, _, _, _ => .AllowOnce },
             { line => sent.push(line.clone()) },
         )
         assert sent.len() == 1
         assert !state.sessions.contains(sid)
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/close\",\"params\":{\"sessionId\":\"${sid}\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 1
+        assert sent[0].contains("\"result\":{}")
+    }
+}
+
+test "acp jsonrpc 2.0 framing, pre-init guard, protocol negotiation, and error codes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_rpc")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let state = AcpState.new(move AcpConfig { cwd: tmp.path(), auto_approve: true })
+        let sent: Vec<str> = []
+
+        handle_acp_message(mut state, "{not json", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32700") && sent[0].contains("\"id\":null")
+
+        sent.clear()
+        handle_acp_message(mut state, "[1,2,3]", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32600") && sent[0].contains("\"id\":null")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32600") && sent[0].contains("\"id\":1")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32600") && sent[0].contains("\"id\":null")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":\"req-pre\",\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp.path()}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32600") && sent[0].contains("\"id\":\"req-pre\"")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":\"bad-ver\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32602") && !state.initialized
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":\"ovf-ver\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":70000}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32602") && !state.initialized
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"initialize\",\"params\":{\"protocolVersion\":99}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1
+        let neg_v = std.json.Value.parse(sent[0])?
+        assert neg_v.get("id")?.is_null()
+        assert (neg_v.get("result")?.get("protocolVersion")?.as_u64() ?? 0) == 1
+        assert state.initialized
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":\"auth-1\",\"method\":\"authenticate\",\"params\":{\"methodId\":\"oauth\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32602") && sent[0].contains("\"id\":\"auth-1\"")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/new\",\"params\":{\"cwd\":\"relative/dir\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32602")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp.path()}\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32602")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp.path()}\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"s\",\"url\":\"https://example.com\",\"headers\":[]}]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32602")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"sess_missing\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1
+        let miss_v = std.json.Value.parse(sent[0])?
+        assert (miss_v.get("error")?.get("code")?.as_i64() ?? 0) == -32002
+        assert (miss_v.get("error")?.get("data")?.get("sessionId")?.as_str() ?? "") == "sess_missing"
+
+        let cancelled_sid = ""
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"sess_abc\"}}", { _ => false }, { _ => () }, { s => cancelled_sid = s.clone() }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.is_empty()
+        assert cancelled_sid == "sess_abc"
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"sess_abc\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32600")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"$/cancel_request\",\"params\":{\"requestId\":1}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32600")
+    }
+}
+
+test "acp session/load replays full history before LoadSessionResponse and set_config_option validates types" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_load")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let state = AcpState.new(move AcpConfig { cwd: tmp.path(), effort: 0.6, auto_approve: true })
+        init_acp_state(mut state)
+        let sent: Vec<str> = []
+
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp.path()}\",\"mcpServers\":[]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        let new_v = std.json.Value.parse(sent[0])?
+        let sid = new_v.get("result")?.get("sessionId")?.as_str() ?? ""
+        let speed_opt = new_v.get("result")?.get("configOptions")?.at(1)?
+        assert (speed_opt.get("currentValue")?.as_str() ?? "") == "0.60"
+        assert (speed_opt.get("options")?.at(0)?.get("value")?.as_str() ?? "") == "0.60"
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"speed\",\"value\":0.5}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        assert sent.len() == 1 && sent[0].contains("-32602")
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"speed\",\"type\":\"boolean\",\"value\":true}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        assert sent.len() == 1 && sent[0].contains("-32602")
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/set_title\",\"params\":{\"sessionId\":\"${sid}\",\"title\":\"   \\n\\t  \"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        assert sent.len() == 1 && sent[0].contains("-32602")
+
+        let .Some(entry) = state.sessions.remove(sid) else {
+            assert false
+            return
+        }
+        entry.session.messages.push(.User { content: "Read main.py", images: [] })
+        entry.session.messages.push(.Assistant {
+            reasoning_content: "Let me read it"
+            content: ""
+            tool_calls: [redquill_swe_core.ToolCallData {
+                id: "tc_1"
+                name: "read"
+                arguments: "{\"path\":\"main.py\",\"start_line\":12}"
+            }]
+        })
+        entry.session.messages.push(.Tool {
+            tool_call_id: "tc_1"
+            name: "read"
+            content: "12:ab|print(1)"
+            is_error: false
+            spill_path: ""
+            masked: false
+        })
+        entry.session.messages.push(.Assistant {
+            reasoning_content: ""
+            content: "Done reading."
+            tool_calls: []
+        })
+        state.sessions.insert(sid.clone(), move entry)
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/load\",\"params\":{\"sessionId\":\"${sid}\",\"cwd\":\"${tmp.path()}\",\"mcpServers\":[]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        assert sent.len() == 6
+        assert sent[0].contains("user_message_chunk") && sent[0].contains("Read main.py")
+        assert sent[1].contains("agent_thought_chunk") && sent[1].contains("Let me read it")
+        assert sent[2].contains("\"sessionUpdate\":\"tool_call\"") && sent[2].contains("\"name\":\"read\"") && sent[2].contains("\"line\":12")
+        assert sent[3].contains("\"sessionUpdate\":\"tool_call_update\"") && sent[3].contains("\"status\":\"completed\"") && !sent[3].contains("\"isError\":false,\"content\"")
+        assert sent[4].contains("agent_message_chunk") && sent[4].contains("Done reading.")
+        let load_resp = std.json.Value.parse(sent[5])?
+        assert (load_resp.get("id")?.as_i64() ?? 0) == 5
+        assert load_resp.get("result")?.get_view("sessionId").is_none()
+        assert load_resp.get("result")?.get_view("models").is_none()
+        assert load_resp.get("result")?.get("configOptions")?.len() == 3
     }
 }
 
 test "acp encodes AgentEvents into session/update notifications and permission roundtrip" {
-    let tracker = AcpEventTracker.new("", 0)
+    let tracker = AcpEventTracker.new("/repo", 0)
     let guards: Vec<str> = []
     let t_notif = encode_acp_event_update("s1", 65536, guards, .ThinkingDelta { turn: 1, text: "checking" }, mut tracker)
     assert t_notif is .Some(s) && s.contains("agent_thought_chunk") && s.contains("checking")
@@ -130,14 +379,44 @@ test "acp encodes AgentEvents into session/update notifications and permission r
     let c_notif = encode_acp_event_update("s1", 65536, guards, .ContentDelta { turn: 1, text: "hello" }, mut tracker)
     assert c_notif is .Some(s) && s.contains("agent_message_chunk") && s.contains("hello")
 
+    let read_notif = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .ToolCall { turn: 1, id: "call_read", name: "read", arguments: "{\"path\":\"app.py\",\"start_line\":42}" },
+        mut tracker,
+    )
+    assert read_notif.is_some()
+    let read_v = std.json.Value.parse(read_notif ?? "{}")?
+    let read_u = read_v.get("params")?.get("update")?
+    assert (read_u.get("name")?.as_str() ?? "") == "read"
+    assert (read_u.get("status")?.as_str() ?? "") == "pending"
+    assert (read_u.get("locations")?.at(0)?.get("path")?.as_str() ?? "") == "/repo/app.py"
+    assert (read_u.get("locations")?.at(0)?.get("line")?.as_u64() ?? 0) == 42
+
+    let read_start = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .ToolStart { turn: 1, id: "call_read", name: "read", arguments: "{\"path\":\"app.py\",\"start_line\":42}" },
+        mut tracker,
+    )
+    assert read_start is .Some(s) && s.contains("\"toolCallId\":\"call_read\"") && s.contains("\"status\":\"in_progress\"")
+
     let tc_notif = encode_acp_event_update(
         "s1",
         65536,
         guards,
-        .ToolCall { turn: 1, id: "call_1", name: "edit", arguments: "{\"path\":\"app.py\",\"edits\":[]}" },
+        .ToolCall { turn: 1, id: "call_1", name: "edit", arguments: "{\"path\":\"app.py\",\"edits\":[{\"op\":\"replace\",\"anchor\":\"7:ab\",\"content\":\"x\"}]}" },
         mut tracker,
     )
-    assert tc_notif is .Some(s) && s.contains("\"sessionUpdate\":\"tool_call\"") && s.contains("app.py")
+    let tc_v = std.json.Value.parse(tc_notif ?? "{}")?
+    let tc_u = tc_v.get("params")?.get("update")?
+    assert (tc_u.get("sessionUpdate")?.as_str() ?? "") == "tool_call"
+    assert (tc_u.get("name")?.as_str() ?? "") == "edit"
+    assert (tc_u.get("status")?.as_str() ?? "") == "pending"
+    assert (tc_u.get("locations")?.at(0)?.get("path")?.as_str() ?? "") == "/repo/app.py"
+    assert (tc_u.get("locations")?.at(0)?.get("line")?.as_u64() ?? 0) == 7
 
     let tr_notif = encode_acp_event_update(
         "s1",
@@ -158,7 +437,13 @@ test "acp encodes AgentEvents into session/update notifications and permission r
         },
         mut tracker,
     )
-    assert tr_notif is .Some(s) && s.contains("tool_call_update") && s.contains("\"type\":\"diff\"") && s.contains("\"diagnostics\"") && s.contains("line1\\nold\\nline3\\n") && s.contains("line1\\nnew\\nline3\\n")
+    let tr_v = std.json.Value.parse(tr_notif ?? "{}")?
+    let tr_u = tr_v.get("params")?.get("update")?
+    assert (tr_u.get("sessionUpdate")?.as_str() ?? "") == "tool_call_update"
+    assert tr_u.get_view("isError").is_none()
+    assert (tr_u.get("status")?.as_str() ?? "") == "completed"
+    assert (tr_u.get("locations")?.at(0)?.get("line")?.as_u64() ?? 0) == 2
+    assert (tr_notif ?? "").contains("\"type\":\"diff\"") && (tr_notif ?? "").contains("\"diagnostics\"")
 
     let tr_new = encode_acp_event_update(
         "s1",
@@ -239,43 +524,78 @@ test "acp encodes AgentEvents into session/update notifications and permission r
                 completion_tokens: 50
                 prefill_ms: 12.5
                 decode_ms: 25.0
+                finish_reason: "length"
             }
         },
         mut tracker,
     )
     assert u_notif is .Some(s) && s.contains("usage_update") && s.contains("90.00")
+    assert tracker.last_finish_reason == "length"
+
+    let m_len = redquill_swe_core.RunMetrics {
+        run_id: "r1"
+        model: "Inkling-2-Mini"
+        edit_mode: .Hashline
+        effort: 0.7
+        outcome: .Completed
+    }
+    let pr_len = std.json.Value.parse(encode_prompt_result(m_len, "length", []))?
+    assert (pr_len.get("stopReason")?.as_str() ?? "") == "max_tokens"
+    assert pr_len.get_view("usage").is_none()
+
+    let pr_ref = std.json.Value.parse(encode_prompt_result(m_len, "content_filter", []))?
+    assert (pr_ref.get("stopReason")?.as_str() ?? "") == "refusal"
 
     let perm_req = encode_permission_request(
         7,
         "s1",
-        redquill_swe_core.ToolCallData { id: "call_2", name: "bash", arguments: "{\"command\":\"pytest\"}" },
+        redquill_swe_core.ToolCallData { id: "call_2", name: "edit", arguments: "{\"path\":\"app.py\",\"edits\":[{\"op\":\"replace\",\"anchor\":\"3:cd\",\"content\":\"z\"}]}" },
+        "/repo/app.py",
+        .Some(3),
     )
-    assert perm_req.contains("session/request_permission")
+    let perm_v = std.json.Value.parse(perm_req)?
+    let perm_tc = perm_v.get("params")?.get("toolCall")?
+    assert (perm_v.get("method")?.as_str() ?? "") == "session/request_permission"
+    assert (perm_tc.get("name")?.as_str() ?? "") == "edit"
+    assert (perm_tc.get("status")?.as_str() ?? "") == "pending"
+    assert (perm_tc.get("locations")?.at(0)?.get("path")?.as_str() ?? "") == "/repo/app.py"
+    assert (perm_tc.get("locations")?.at(0)?.get("line")?.as_u64() ?? 0) == 3
+    assert (perm_v.get("params")?.get("options")?.at(1)?.get("name")?.as_str() ?? "") == "Always allow edit"
+
     let allow = parse_permission_response("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}", 7)
     assert allow is .Some("allow_once")
     let deny = parse_permission_response("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}", 7)
     assert deny is .Some("cancelled")
+    let err_cancel = parse_permission_response("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32800,\"message\":\"cancelled\"}}", 7)
+    assert err_cancel is .Some("cancelled")
 }
 
-test "acp extract_prompt_input parses mixed text and image blocks and validates mime types" {
+test "acp content blocks: resource text/blob/image, resource_link, unsupported audio, and zero usage_update guards" {
     let params = std.json.Value.parse("""
     {
         "sessionId": "s1",
         "prompt": [
-            {"type": "text", "text": "Inspect this UI bug"},
+            {"type": "text", "text": "Review these"},
             {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
-            {"type": "text", "text": "Check button alignment"}
+            {"type": "resource", "resource": {"uri": "file:///repo/a.py", "mimeType": "text/x-python", "text": "x = 1"}},
+            {"type": "resource", "resource": {"uri": "file:///repo/data.bin", "mimeType": "application/octet-stream", "blob": "AQIDBA=="}},
+            {"type": "resource", "resource": {"uri": "file:///repo/pic.png", "mimeType": "image/png", "blob": "iVBORw0KGgo="}},
+            {"type": "resource_link", "uri": "file:///repo/doc.md", "name": "doc.md", "mimeType": "text/markdown", "description": "Design notes"}
         ]
     }
     """)?
-    let parsed = extract_prompt_input(params)
-    assert parsed.is_ok()
-    if parsed is .Ok(pi) {
-        assert pi.text == "Inspect this UI bug\nCheck button alignment"
-        assert pi.images.len() == 1
+    let res = extract_prompt_input(params)
+    assert res.is_ok()
+    if res is .Ok(pi) {
+        assert pi.text.contains("Review these")
+        assert pi.text.contains("[resource file:///repo/a.py]\nx = 1")
+        assert pi.text.contains("[resource file:///repo/data.bin (binary application/octet-stream, 4 bytes)]")
+        assert pi.text.contains("[resource_link doc.md: file:///repo/doc.md (text/markdown) - Design notes]")
+        assert pi.images.len() == 2
         assert pi.images[0].mime == "image/png"
         assert pi.images[0].data_url == "data:image/png;base64,iVBORw0KGgo="
         assert pi.images[0].raw_bytes == 8
+        assert pi.images[1].mime == "image/png"
     }
 
     let img_only = std.json.Value.parse("{\"prompt\":[{\"type\":\"image\",\"mimeType\":\"image/webp\",\"data\":\"UklGRgAA\"}]}")?
@@ -287,6 +607,35 @@ test "acp extract_prompt_input parses mixed text and image blocks and validates 
 
     let missing_data = std.json.Value.parse("{\"prompt\":[{\"type\":\"image\",\"mimeType\":\"image/png\"}]}")?
     assert extract_prompt_input(missing_data).is_err()
+
+    let audio_p = std.json.Value.parse("{\"prompt\":[{\"type\":\"audio\",\"mimeType\":\"audio/wav\",\"data\":\"UklGRg==\"}]}")?
+    assert extract_prompt_input(audio_p).is_err()
+
+    let bad_text = std.json.Value.parse("{\"prompt\":[{\"type\":\"text\",\"text\":123}]}")?
+    assert extract_prompt_input(bad_text).is_err()
+
+    let bad_res = std.json.Value.parse("{\"prompt\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x\"}}]}")?
+    assert extract_prompt_input(bad_res).is_err()
+
+    let bad_blob = std.json.Value.parse("{\"prompt\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x.bin\",\"blob\":\"!!!not_b64!!!\"}}]}")?
+    assert extract_prompt_input(bad_blob).is_err()
+
+    let bad_link = std.json.Value.parse("{\"prompt\":[{\"type\":\"resource_link\",\"uri\":\"\"}]}")?
+    assert extract_prompt_input(bad_link).is_err()
+
+    let missing_link_name = std.json.Value.parse("{\"prompt\":[{\"type\":\"resource_link\",\"uri\":\"file:///a.py\"}]}")?
+    assert extract_prompt_input(missing_link_name).is_err()
+
+    let unknown_type = std.json.Value.parse("{\"prompt\":[{\"type\":\"video\",\"data\":\"AA\"}]}")?
+    assert extract_prompt_input(unknown_type).is_err()
+
+    let non_arr = std.json.Value.parse("{\"prompt\":\"plain string\"}")?
+    assert extract_prompt_input(non_arr).is_err()
+
+    let tracker = AcpEventTracker.new("", 0)
+    assert encode_acp_event_update("s1", 65536, [], .TurnEnd { metrics: redquill_swe_core.TurnMetrics { turn: 1, epoch: 1 } }, mut tracker).is_none()
+    assert encode_acp_event_update("s1", 65536, [], .KvDrop { turn: 1, kind: "reasoning", start_pos: 1u32, end_pos: 5u32, dropped: 4, full_kv_len: 0, logical_pos: 0, drop_ms: 1.0 }, mut tracker).is_none()
+    assert encode_acp_event_update("s1", 0, [], .TurnEnd { metrics: redquill_swe_core.TurnMetrics { turn: 1, epoch: 1, prompt_tokens: 500 } }, mut tracker).is_none()
 }
 
 test "acp session/prompt forwards image content blocks to chat completions over loopback" {
@@ -302,24 +651,25 @@ test "acp session/prompt forwards image content blocks to chat completions over 
         let captured: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
         defer std.sync.Shared.release_mutex(move captured)
 
-            let state = AcpState.new(move AcpConfig {
-                base_url
-                cwd: tmp.path()
-                auto_approve: true
-            })
-            let sent: Vec<str> = []
-            handle_acp_message(
-                mut state,
-                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp.path()}\"}}",
-                { _ => false },
-                { _ => () },
-                { _ => () },
-                { _, _ => .AllowOnce },
-                { line => sent.push(line.clone()) },
-            )
-            let new_v = std.json.Value.parse(sent[0])?
-            let sid = new_v.get("result")?.get("sessionId")?.as_str() ?? ""
-            sent.clear()
+        let state = AcpState.new(move AcpConfig {
+            base_url
+            cwd: tmp.path()
+            auto_approve: true
+        })
+        init_acp_state(mut state)
+        let sent: Vec<str> = []
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp.path()}\",\"mcpServers\":[]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        let new_v = std.json.Value.parse(sent[0])?
+        let sid = new_v.get("result")?.get("sessionId")?.as_str() ?? ""
+        sent.clear()
 
         scope {
             let srv = fork {
@@ -351,7 +701,7 @@ test "acp session/prompt forwards image content blocks to chat completions over 
                 { _ => false },
                 { _ => () },
                 { _ => () },
-                { _, _ => .AllowOnce },
+                { _, _, _, _ => .AllowOnce },
                 { line => sent.push(line.clone()) },
             )
             std.tasks.Task.join_ok(move srv)
@@ -361,9 +711,10 @@ test "acp session/prompt forwards image content blocks to chat completions over 
             assert chat_body.contains("data:image/png;base64,iVBORw0KGgo=")
             assert chat_body.contains("What is in this image?")
             assert sent.len() >= 1
-            let last_resp = sent[sent.len() - 1]
-            assert last_resp.contains("\"stopReason\":\"end_turn\"")
-            assert last_resp.contains("\"images_attached\":1")
+            let last_v = std.json.Value.parse(sent[sent.len() - 1])?
+            assert (last_v.get("result")?.get("stopReason")?.as_str() ?? "") == "end_turn"
+            assert last_v.get("result")?.get_view("usage").is_none()
+            assert (last_v.get("result")?.get("_meta")?.get("images_attached")?.as_u64() ?? 0) == 1
         }
     }
 }
@@ -381,6 +732,23 @@ priv fn make_custom_tool_call_json(call_id: str, name: str, args_json: str, prom
     out.push_str(",\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":")
     out.push_u64(prompt_toks)
     out.push_str("}},\"timings\":{\"prompt_ms\":2.0,\"predicted_ms\":8.0}}")
+    out.to_str() ?? "{}"
+}
+
+priv fn make_multi_tool_calls_json(calls_json: str, prompt_toks: u64, reasoning: str = "") -> str {
+    let out = std.bytes.Bytes.with_capacity(calls_json.len() + reasoning.len() + 320)
+    out.push_str("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null")
+    if !reasoning.is_empty() {
+        out.push_str(",\"reasoning_content\":")
+        std.json.push_str(mut out, reasoning)
+    }
+    out.push_str(",\"tool_calls\":")
+    out.push_str(calls_json)
+    out.push_str("},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":")
+    out.push_u64(prompt_toks)
+    out.push_str(",\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":")
+    out.push_u64(prompt_toks)
+    out.push_str("}},\"timings\":{\"prompt_ms\":2.0,\"predicted_ms\":6.0}}")
     out.to_str() ?? "{}"
 }
 
@@ -418,14 +786,15 @@ test "acp issue 1 regression: full-file diff on multi-hunk edit and write, no ze
             cwd: root.clone()
             auto_approve: true
         })
+        init_acp_state(mut state)
         let sent: Vec<str> = []
         handle_acp_message(
             mut state,
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\"}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\",\"mcpServers\":[]}}",
             { _ => false },
             { _ => () },
             { _ => () },
-            { _, _ => .AllowOnce },
+            { _, _, _, _ => .AllowOnce },
             { line => sent.push(line.clone()) },
         )
         let new_v = std.json.Value.parse(sent[0])?
@@ -451,7 +820,7 @@ test "acp issue 1 regression: full-file diff on multi-hunk edit and write, no ze
             { _ => false },
             { _ => () },
             { _ => () },
-            { _, _ => .AllowOnce },
+            { _, _, _, _ => .AllowOnce },
             { line => sent.push(line.clone()) },
         )
         assert sent.len() == 1
@@ -464,7 +833,7 @@ test "acp issue 1 regression: full-file diff on multi-hunk edit and write, no ze
             { _ => false },
             { _ => () },
             { _ => () },
-            { _, _ => .AllowOnce },
+            { _, _, _, _ => .AllowOnce },
             { line => sent.push(line.clone()) },
         )
         assert sent.len() == 2
@@ -532,7 +901,7 @@ test "acp issue 1 regression: full-file diff on multi-hunk edit and write, no ze
                 { _ => false },
                 { _ => () },
                 { _ => () },
-                { _, _ => .AllowOnce },
+                { _, _, _, _ => .AllowOnce },
                 { line => sent.push(line.clone()) },
             )
             std.tasks.Task.join_ok(move srv)
@@ -568,36 +937,38 @@ test "acp issue 1 regression: full-file diff on multi-hunk edit and write, no ze
                     }
                 }
                 if kind == "tool_call_update" {
+                    assert upd.get_view("isError").is_none()
                     let tcid = upd.get("toolCallId")?.as_str() ?? ""
-                    let content_arr = upd.get("content")?
-                    for j in 0..content_arr.len() {
-                        if content_arr.at_view(j) is .Some(item) {
-                            let ctype = if item.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
-                            if ctype == "diff" {
-                                let dpath = if item.get_view("path") is .Some(pv) { pv.as_str() ?? "" } else { "" }
-                                let new_t = if item.get_view("newText") is .Some(nv) { nv.as_str() ?? "" } else { "" }
-                                if tcid == "tc_edit" {
-                                    let old_t = if item.get_view("oldText") is .Some(ov) { ov.as_str() ?? "" } else { "" }
-                                    assert dpath == expected_edit_path
-                                    assert old_t == orig_text
-                                    assert new_t == expected_text
-                                    saw_edit_diff = true
-                                } else if tcid == "tc_wnew" {
-                                    assert dpath == expected_new_path
-                                    assert item.get_view("oldText") is .Some(ov) && ov.is_null()
-                                    assert new_t == "hello new\n"
-                                    saw_write_new_diff = true
-                                } else if tcid == "tc_wover" {
-                                    assert dpath == expected_new_path
-                                    let old_t = if item.get_view("oldText") is .Some(ov) { ov.as_str() ?? "" } else { "" }
-                                    assert old_t == "hello new\n"
-                                    assert new_t == "hello updated\n"
-                                    saw_write_over_diff = true
-                                } else if tcid == "tc_wempty" {
-                                    assert dpath == expected_empty_path
-                                    assert item.get_view("oldText") is .Some(ov) && !ov.is_null() && (ov.as_str() ?? "x") == ""
-                                    assert new_t == "now filled\n"
-                                    saw_write_empty_diff = true
+                    if upd.get_view("content") is .Some(content_arr) {
+                        for j in 0..content_arr.len() {
+                            if content_arr.at_view(j) is .Some(item) {
+                                let ctype = if item.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+                                if ctype == "diff" {
+                                    let dpath = if item.get_view("path") is .Some(pv) { pv.as_str() ?? "" } else { "" }
+                                    let new_t = if item.get_view("newText") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                                    if tcid == "tc_edit" {
+                                        let old_t = if item.get_view("oldText") is .Some(ov) { ov.as_str() ?? "" } else { "" }
+                                        assert dpath == expected_edit_path
+                                        assert old_t == orig_text
+                                        assert new_t == expected_text
+                                        saw_edit_diff = true
+                                    } else if tcid == "tc_wnew" {
+                                        assert dpath == expected_new_path
+                                        assert item.get_view("oldText") is .Some(ov) && ov.is_null()
+                                        assert new_t == "hello new\n"
+                                        saw_write_new_diff = true
+                                    } else if tcid == "tc_wover" {
+                                        assert dpath == expected_new_path
+                                        let old_t = if item.get_view("oldText") is .Some(ov) { ov.as_str() ?? "" } else { "" }
+                                        assert old_t == "hello new\n"
+                                        assert new_t == "hello updated\n"
+                                        saw_write_over_diff = true
+                                    } else if tcid == "tc_wempty" {
+                                        assert dpath == expected_empty_path
+                                        assert item.get_view("oldText") is .Some(ov) && !ov.is_null() && (ov.as_str() ?? "x") == ""
+                                        assert new_t == "now filled\n"
+                                        saw_write_empty_diff = true
+                                    }
                                 }
                             }
                         }
@@ -611,5 +982,615 @@ test "acp issue 1 regression: full-file diff on multi-hunk edit and write, no ze
         assert saw_write_empty_diff
         assert saw_guard_usage
         assert !saw_zero_usage
+    }
+}
+
+test "acp lifecycle: pre-init guard, re-init idempotency, json-rpc errors, string ids, notifications, relative cwd" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_life")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let state = AcpState.new(move AcpConfig { cwd: tmp.path(), auto_approve: true })
+        let sent: Vec<str> = []
+
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp.path()}\",\"mcpServers\":[]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 1
+        let pre_err = std.json.Value.parse(sent[0])?
+        assert (pre_err.get("error")?.get("code")?.as_i64() ?? 0) == -32600
+        assert (pre_err.get("id")?.as_i64() ?? 0) == 1
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/unknown\",\"params\":{}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.is_empty()
+
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":\"init-bad\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 1
+        let bad_init = std.json.Value.parse(sent[0])?
+        assert (bad_init.get("error")?.get("code")?.as_i64() ?? 0) == -32602
+        assert (bad_init.get("id")?.as_str() ?? "") == "init-bad"
+        assert !state.initialized
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 1
+        assert state.initialized
+        let init_caps = std.json.Value.parse(sent[0])?.get("result")?.get("agentCapabilities")?.get("sessionCapabilities")?
+        assert init_caps.get_view("list").is_some()
+        assert init_caps.get_view("title").is_some()
+        assert init_caps.get_view("resume").is_some()
+        assert init_caps.get_view("close").is_some()
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp.path()}\",\"mcpServers\":[]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        let sid = std.json.Value.parse(sent[0])?.get("result")?.get("sessionId")?.as_str() ?? ""
+        assert !sid.is_empty()
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 1
+        assert (std.json.Value.parse(sent[0])?.get("result")?.get("protocolVersion")?.as_u64() ?? 0) == 1
+        assert state.sessions.contains(sid)
+
+        sent.clear()
+        handle_acp_message(mut state, "{not valid json", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        assert sent.len() == 1
+        let parse_err = std.json.Value.parse(sent[0])?
+        assert (parse_err.get("error")?.get("code")?.as_i64() ?? 0) == -32700
+        assert parse_err.get("id")?.is_null()
+
+        sent.clear()
+        handle_acp_message(mut state, "[]", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        handle_acp_message(mut state, "42", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        handle_acp_message(mut state, "{\"jsonrpc\":\"1.0\",\"id\":99,\"method\":\"session/list\"}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"session/list\"}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":98}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        assert sent.len() == 5
+        for i in 0..sent.len() {
+            assert (std.json.Value.parse(sent[i])?.get("error")?.get("code")?.as_i64() ?? 0) == -32600
+        }
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"method\":\"unknown/notify\",\"params\":{}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        assert sent.is_empty()
+
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":\"req-str-1\",\"method\":\"unknown/method\",\"params\":{}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"unknown/method\",\"params\":{}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        assert sent.len() == 2
+        let u1 = std.json.Value.parse(sent[0])?
+        assert (u1.get("error")?.get("code")?.as_i64() ?? 0) == -32601
+        assert (u1.get("id")?.as_str() ?? "") == "req-str-1"
+        let u2 = std.json.Value.parse(sent[1])?
+        assert (u2.get("error")?.get("code")?.as_i64() ?? 0) == -32601
+        assert (u2.get("id")?.as_i64() ?? 0) == 77
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/new\",\"params\":{\"cwd\":\"relative/dir\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"session/list\",\"params\":{\"cwd\":\"rel\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"session/list\",\"params\":{\"cursor\":\"not-a-num\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"session/set_title\",\"params\":{\"sessionId\":\"${sid}\",\"title\":\"  \\n\\t  \"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"session/prompt\",\"params\":[]}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"session/prompt\",\"params\":{\"sessionId\":123,\"prompt\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        assert sent.len() == 6
+        for i in 0..sent.len() {
+            assert (std.json.Value.parse(sent[i])?.get("error")?.get("code")?.as_i64() ?? 0) == -32602
+        }
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"sess_missing\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        assert sent.len() == 1
+        let nf = std.json.Value.parse(sent[0])?
+        assert (nf.get("error")?.get("code")?.as_i64() ?? 0) == -32002
+        assert (nf.get("error")?.get("data")?.get("sessionId")?.as_str() ?? "") == "sess_missing"
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"session/close\",\"params\":{\"sessionId\":\"sess_already_closed\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        assert sent.len() == 1
+        assert std.json.Value.parse(sent[0])?.get("result")?.is_object()
+    }
+}
+
+test "acp tool lifecycle: unique toolCallIds, pending->in_progress->completed/failed, permission policies, binary write, locations" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "a.txt"), "one\ntwo\nthree\n")?
+        std.sys.write_text(std.path.join(root, "b.txt"), "alpha\nbeta\n")?
+        std.sys.Fs.write(std.path.join(root, "raw.bin"), [0xffu8, 0xfeu8, 0x00u8, 0x80u8])?
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let state = AcpState.new(move AcpConfig {
+            base_url
+            cwd: root.clone()
+            auto_approve: false
+        })
+        init_acp_state(mut state)
+        let sent: Vec<str> = []
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        let sid = std.json.Value.parse(sent[0])?.get("result")?.get("sessionId")?.as_str() ?? ""
+        sent.clear()
+
+        let h2 = redquill_swe_core.line_hash("two")
+        let hb = redquill_swe_core.line_hash("beta")
+        let t1_calls = "[{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"start_line\\\":2}\"}},{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}]"
+        let t2_calls = "[{\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\\tthere\\\"}\"}},{\"id\":\"call_b2\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo second\\\"}\"}}]"
+        let t3_calls = "[{\"id\":\"call_e1\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"edits\\\":[{\\\"op\\\":\\\"replace\\\",\\\"anchor\\\":\\\"2:${h2}\\\",\\\"content\\\":\\\"TWO\\\"}]}\"}},{\"id\":\"call_e2\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\",\\\"edits\\\":[{\\\"op\\\":\\\"replace\\\",\\\"anchor\\\":\\\"2:${hb}\\\",\\\"content\\\":\\\"BETA\\\"}]}\"}}]"
+        let t4_calls = "[{\"id\":\"call_wbin\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"raw.bin\\\",\\\"content\\\":\\\"now text\\\\n\\\"}\"}}]"
+
+        let perm_calls: Vec<str> = []
+        scope {
+            let srv = fork {
+                let turn_n: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, _)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 200u16, "OK", "{\"count\":400,\"tokens\":[1,2,3]}")
+                    } else if head.path == "/v1/chat/completions" {
+                        turn_n += 1
+                        if turn_n == 1 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_multi_tool_calls_json(t1_calls, 400, "Reading both files"))
+                        } else if turn_n == 2 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_multi_tool_calls_json(t2_calls, 450))
+                        } else if turn_n == 3 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_multi_tool_calls_json(t3_calls, 500))
+                        } else if turn_n == 4 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_multi_tool_calls_json(t4_calls, 550))
+                        } else if turn_n == 5 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("All edits applied.", 600))
+                        } else {
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("Verified.", 620))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            handle_acp_message(
+                mut state,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"Run tool batch\"}]}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, tc, _, _ =>
+                    perm_calls.push("${tc.name}:${tc.id}")
+                    if tc.name == "bash" {
+                        .RejectAlways
+                    } else if tc.name == "edit" {
+                        .AllowAlways
+                    } else {
+                        .AllowOnce
+                    }
+                },
+                { line => sent.push(line.clone()) },
+            )
+            std.tasks.Task.join_ok(move srv)
+        }
+
+        assert perm_calls.len() == 3
+        assert perm_calls[0].starts_with("bash:")
+        assert perm_calls[1] == "edit:call_e1"
+        assert perm_calls[2] == "write:call_wbin"
+
+        let seen_tc_ids: Map<str, bool> = Map.new()
+        let statuses_by_id: Map<str, Vec<str>> = Map.new()
+        let saw_read_line_2 = false
+        let saw_edit_line_2 = false
+        let saw_bin_diff = false
+        for i in 0..sent.len() {
+            assert !sent[i].contains("\n") && !sent[i].contains("\r")
+            let msg = std.json.Value.parse(sent[i])?
+            if msg.get_view("method") is .Some(mv) && (mv.as_str() ?? "") == "session/update" {
+                let upd = msg.get("params")?.get("update")?
+                let kind = upd.get("sessionUpdate")?.as_str() ?? ""
+                if kind == "tool_call" {
+                    let tcid = upd.get("toolCallId")?.as_str() ?? ""
+                    assert !seen_tc_ids.contains(tcid)
+                    seen_tc_ids.insert(tcid.clone(), true)
+                    assert upd.get("rawInput")?.is_object()
+                    assert !(upd.get("name")?.as_str() ?? "").is_empty()
+                    let st = upd.get("status")?.as_str() ?? ""
+                    assert st == "pending"
+                    statuses_by_id.insert(tcid.clone(), [st])
+                    if (upd.get("name")?.as_str() ?? "") == "read" && upd.get_view("locations") is .Some(locs) {
+                        if locs.at_view(0) is .Some(l0) {
+                            if l0.get_view("line") is .Some(lv) && (lv.as_u64() ?? 0) == 2 {
+                                saw_read_line_2 = true
+                            }
+                        }
+                    }
+                } else if kind == "tool_call_update" {
+                    assert upd.get_view("isError").is_none()
+                    let tcid = upd.get("toolCallId")?.as_str() ?? ""
+                    let st = upd.get("status")?.as_str() ?? ""
+                    let list = statuses_by_id.remove(tcid) ?? []
+                    list.push(st.clone())
+                    statuses_by_id.insert(tcid.clone(), list)
+                    if tcid == "call_e1" && st == "completed" {
+                        if upd.get_view("locations") is .Some(locs) {
+                            if locs.at_view(0) is .Some(l0) && (l0.get_view("line") is .Some(lv) && (lv.as_u64() ?? 0) == 2) {
+                                saw_edit_line_2 = true
+                            }
+                        }
+                    }
+                    if tcid == "call_wbin" && st == "completed" {
+                        if upd.get_view("content") is .Some(carr) {
+                            for j in 0..carr.len() {
+                                if carr.at_view(j) is .Some(item) && item.get_view("type") is .Some(tv) && (tv.as_str() ?? "") == "diff" {
+                                    saw_bin_diff = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert seen_tc_ids.len() == 7
+        assert saw_read_line_2
+        assert saw_edit_line_2
+        assert !saw_bin_diff
+        let b2_seq = statuses_by_id.lookup("call_b2") ?? []
+        assert b2_seq.len() == 2 && b2_seq[0] == "pending" && b2_seq[1] == "failed"
+        let e2_seq = statuses_by_id.lookup("call_e2") ?? []
+        assert e2_seq.len() == 3 && e2_seq[0] == "pending" && e2_seq[1] == "in_progress" && e2_seq[2] == "completed"
+    }
+}
+
+test "acp cancellation on permission returns cancelled stopReason and preserves valid message history for next turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_cancel")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "note.txt"), "hello\n")?
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let state = AcpState.new(move AcpConfig {
+            base_url
+            cwd: root.clone()
+            auto_approve: false
+        })
+        init_acp_state(mut state)
+        let sent: Vec<str> = []
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        let sid = std.json.Value.parse(sent[0])?.get("result")?.get("sessionId")?.as_str() ?? ""
+        sent.clear()
+
+        let batch_calls = "[{\"id\":\"tc_r1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}},{\"id\":\"tc_b1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo nope\\\"}\"}}]"
+        let captured_turn2: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move captured_turn2)
+
+        scope {
+            let srv = fork {
+                let cap_bg = captured_turn2.share()
+                defer std.sync.Shared.release_mutex(move cap_bg)
+                let chat_n: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 200u16, "OK", "{\"count\":350,\"tokens\":[1,2,3]}")
+                    } else if head.path == "/v1/chat/completions" {
+                        chat_n += 1
+                        if chat_n == 1 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_multi_tool_calls_json(batch_calls, 350))
+                        } else if chat_n == 2 {
+                            cap_bg.with_mutex { mut st => st = body.clone() }
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("Recovered cleanly.", 420))
+                        } else {
+                            send_mock_http_json(cfd, 500u16, "Internal Server Error", "upstream exploded")
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let sent1: Vec<str> = []
+            let sent2: Vec<str> = []
+            let sent3: Vec<str> = []
+            handle_acp_message(
+                mut state,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"Read and run bash\"}]}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, _, _, _ => .Cancelled },
+                { line => sent1.push(line.clone()) },
+            )
+            handle_acp_message(
+                mut state,
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"Continue now\"}]}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, _, _, _ => .AllowOnce },
+                { line => sent2.push(line.clone()) },
+            )
+            handle_acp_message(
+                mut state,
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"Trigger upstream 500\"}]}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, _, _, _ => .AllowOnce },
+                { line => sent3.push(line.clone()) },
+            )
+            std.tasks.Task.join_ok(move srv)
+
+            let last1 = std.json.Value.parse(sent1[sent1.len() - 1])?
+            assert (last1.get("result")?.get("stopReason")?.as_str() ?? "") == "cancelled"
+            assert last1.get("result")?.get_view("usage").is_none()
+            let saw_r1_done = false
+            let saw_b1_failed = false
+            for i in 0..sent1.len() {
+                if sent1[i].contains("\"toolCallId\":\"tc_r1\"") && sent1[i].contains("\"status\":\"completed\"") {
+                    saw_r1_done = true
+                }
+                if sent1[i].contains("\"toolCallId\":\"tc_b1\"") && sent1[i].contains("\"status\":\"failed\"") {
+                    saw_b1_failed = true
+                }
+            }
+            assert saw_r1_done
+            assert saw_b1_failed
+
+            let last2 = std.json.Value.parse(sent2[sent2.len() - 1])?
+            assert (last2.get("result")?.get("stopReason")?.as_str() ?? "") == "end_turn"
+
+            let last3 = std.json.Value.parse(sent3[sent3.len() - 1])?
+            assert (last3.get("error")?.get("code")?.as_i64() ?? 0) == -32603
+            assert (last3.get("error")?.get("message")?.as_str() ?? "").contains("500")
+        }
+
+        let t2_body = captured_turn2.with_mutex { mut st => st.clone() }
+        assert t2_body.contains("\"tool_call_id\":\"tc_r1\"")
+        assert t2_body.contains("\"tool_call_id\":\"tc_b1\"")
+        assert t2_body.contains("cancelled by client")
+        assert t2_body.contains("Continue now")
+    }
+}
+
+test "acp persistence: session/list, session/load replay fidelity (images, thoughts, diffs, usage) across restart and cwd change" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp1 = std.r#test.TempDir.with_prefix("rqswe_acp_pers1")?
+        defer std.r#test.TempDir.close_quiet(move tmp1)
+        let tmp2 = std.r#test.TempDir.with_prefix("rqswe_acp_pers2")?
+        defer std.r#test.TempDir.close_quiet(move tmp2)
+        let root1 = tmp1.path()
+        let root2 = tmp2.path()
+        std.sys.write_text(std.path.join(root1, "hello.txt"), "before\n")?
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let state1 = AcpState.new(move AcpConfig {
+            base_url: base_url.clone()
+            cwd: root1.clone()
+            auto_approve: true
+        })
+        init_acp_state(mut state1)
+        let sent: Vec<str> = []
+        handle_acp_message(mut state1, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root1}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        let sid = std.json.Value.parse(sent[0])?.get("result")?.get("sessionId")?.as_str() ?? ""
+
+        sent.clear()
+        handle_acp_message(mut state1, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"edit_mode\",\"value\":\"str_replace\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        assert sent.len() == 3
+        assert sent[0].contains("current_mode_update")
+        assert sent[1].contains("config_option_update")
+
+        sent.clear()
+        handle_acp_message(mut state1, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"speed\",\"value\":\"0.35\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
+        assert sent[1].contains("\"value\":\"0.35\"")
+
+        let edit_call = "[{\"id\":\"tc_sr\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"old_str\\\":\\\"before\\\",\\\"new_str\\\":\\\"after\\\"}\"}}]"
+        let captured_after_load: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move captured_after_load)
+
+        scope {
+            let srv = fork {
+                let cap_bg = captured_after_load.share()
+                defer std.sync.Shared.release_mutex(move cap_bg)
+                let chat_n: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 200u16, "OK", "{\"count\":480,\"tokens\":[1,2,3]}")
+                    } else if head.path == "/v1/chat/completions" {
+                        chat_n += 1
+                        if chat_n == 1 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_multi_tool_calls_json(edit_call, 480, "Replacing before with after"))
+                        } else if chat_n == 2 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("First pass done.", 540))
+                        } else if chat_n == 3 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("Confirmed updated.", 600))
+                        } else {
+                            cap_bg.with_mutex { mut st => st = body.clone() }
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("Continued after load.", 700))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let sent_p1: Vec<str> = []
+            let sent_list: Vec<str> = []
+            let sent_load: Vec<str> = []
+            let sent_p2: Vec<str> = []
+            let sent_resume: Vec<str> = []
+
+            handle_acp_message(
+                mut state1,
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"Update hello file\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}]}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, _, _, _ => .AllowOnce },
+                { line => sent_p1.push(line.clone()) },
+            )
+
+            let state2 = AcpState.new(move AcpConfig {
+                base_url: base_url.clone()
+                cwd: root1.clone()
+                auto_approve: true
+            })
+            init_acp_state(mut state2)
+            handle_acp_message(mut state2, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/list\",\"params\":{\"cwd\":\"${root1}\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent_list.push(line.clone()) })
+            handle_acp_message(mut state2, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session/load\",\"params\":{\"sessionId\":\"${sid}\",\"cwd\":\"${root2}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent_load.push(line.clone()) })
+            handle_acp_message(mut state2, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"Second turn after load\"}]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent_p2.push(line.clone()) })
+
+            let state3 = AcpState.new(move AcpConfig {
+                base_url
+                cwd: root1.clone()
+                auto_approve: true
+            })
+            init_acp_state(mut state3)
+            handle_acp_message(mut state3, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"${sid}\",\"cwd\":\"${root2}\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent_resume.push(line.clone()) })
+
+            std.tasks.Task.join_ok(move srv)
+
+            let saw_auto_title = false
+            for i in 0..sent_p1.len() {
+                if sent_p1[i].contains("session_info_update") && sent_p1[i].contains("Update hello file") && sent_p1[i].contains("updatedAt") {
+                    saw_auto_title = true
+                }
+            }
+            assert saw_auto_title
+
+            let list_v = std.json.Value.parse(sent_list[0])?
+            let sessions_arr = list_v.get("result")?.get("sessions")?
+            assert sessions_arr.len() == 1
+            assert (sessions_arr.at(0)?.get("sessionId")?.as_str() ?? "") == sid
+            assert (sessions_arr.at(0)?.get("title")?.as_str() ?? "") == "Update hello file"
+
+            let saw_user_img = false
+            let saw_user_txt = false
+            let saw_thought = false
+            let saw_msg = false
+            let saw_tc = false
+            let saw_diff = false
+            let saw_usage = false
+            let saw_guard_as_user = false
+            for i in 0..sent_load.len() {
+                if sent_load[i].contains("user_message_chunk") && sent_load[i].contains("\"type\":\"image\"") { saw_user_img = true }
+                if sent_load[i].contains("user_message_chunk") && sent_load[i].contains("Update hello file") { saw_user_txt = true }
+                if sent_load[i].contains("user_message_chunk") && sent_load[i].contains("verification") { saw_guard_as_user = true }
+                if sent_load[i].contains("agent_thought_chunk") && sent_load[i].contains("Replacing before with after") { saw_thought = true }
+                if sent_load[i].contains("agent_message_chunk") && sent_load[i].contains("Confirmed updated.") { saw_msg = true }
+                if sent_load[i].contains("\"sessionUpdate\":\"tool_call\"") && sent_load[i].contains("\"toolCallId\":\"tc_sr\"") { saw_tc = true }
+                if sent_load[i].contains("\"sessionUpdate\":\"tool_call_update\"") && sent_load[i].contains("\"type\":\"diff\"") && sent_load[i].contains("\"oldText\":\"before\\n\"") && sent_load[i].contains("\"newText\":\"after\\n\"") { saw_diff = true }
+                if sent_load[i].contains("\"sessionUpdate\":\"usage_update\"") && !sent_load[i].contains("\"used\":0") { saw_usage = true }
+            }
+            assert saw_user_img
+            assert saw_user_txt
+            assert !saw_guard_as_user
+            assert saw_thought
+            assert saw_msg
+            assert saw_tc
+            assert saw_diff
+            assert saw_usage
+            let load_resp = std.json.Value.parse(sent_load[sent_load.len() - 1])?.get("result")?
+            assert load_resp.get_view("sessionId").is_none()
+            assert load_resp.get_view("models").is_none()
+            assert load_resp.get_view("title").is_none()
+            assert (load_resp.get("modes")?.get("currentModeId")?.as_str() ?? "") == "str_replace"
+            assert load_resp.get("configOptions")?.encode().contains("\"currentValue\":\"0.35\"")
+
+            let after_resp = std.json.Value.parse(sent_p2[sent_p2.len() - 1])?
+            assert (after_resp.get("result")?.get("stopReason")?.as_str() ?? "") == "end_turn"
+            assert after_resp.get("result")?.get_view("usage").is_none()
+
+            assert sent_resume.len() == 1
+            assert !sent_resume[0].contains("session/update")
+            let resume_res = std.json.Value.parse(sent_resume[0])?.get("result")?
+            assert resume_res.get_view("sessionId").is_none()
+            assert resume_res.get_view("models").is_none()
+            assert resume_res.get_view("title").is_none()
+        }
+
+        let req_body = captured_after_load.with_mutex { mut st => st.clone() }
+        assert req_body.contains("Update hello file")
+        assert req_body.contains("Confirmed updated.")
+        assert req_body.contains("Second turn after load")
     }
 }

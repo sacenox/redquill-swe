@@ -1,0 +1,706 @@
+namespace redquill_swe
+
+pub enum AcpReplayItem {
+    UserPrompt { text: str, images: Vec<redquill_swe_core.ImageAttachment> }
+    AgentThought { text: str }
+    AgentMessage { text: str }
+    ToolCall {
+        tool_call_id: str
+        name: str
+        title: str
+        kind: str
+        arguments: str
+        path: str
+        line: Option<u64>
+    }
+    ToolResult {
+        tool_call_id: str
+        name: str
+        is_error: bool
+        output: str
+        spill_path: str
+        file_diff: Option<redquill_swe_core.FileDiff>
+        path: str
+        line: Option<u64>
+    }
+}
+
+pub struct AcpSessionSummary {
+    pub session_id: str
+    pub cwd: str
+    pub title: str
+    pub updated_at: str
+}
+
+pub struct AcpSessionEntry {
+    pub session: AgentSession
+    pub tool_policies: Map<str, bool>
+    pub replay: Vec<AcpReplayItem>
+    pub seen_tool_call_ids: Map<str, bool>
+    pub tool_call_seq: u64
+    pub title_user_set: bool
+    pub updated_at: str
+}
+
+pub fn acp_now_iso8601() -> str needs { std.sys.Clock } {
+    std.time.format_datetime_utc(std.time.utc(std.sys.Clock.wall()))
+}
+
+pub fn append_replay_thought(mut replay: Vec<AcpReplayItem>, text: str) {
+    if text.is_empty() { return }
+    if !replay.is_empty() {
+        let last_idx = replay.len() - 1
+        if replay[last_idx] is .AgentThought { text: prev } {
+            let merged = "${prev}${text}"
+            replay[last_idx] = .AgentThought { text: merged }
+            return
+        }
+    }
+    replay.push(.AgentThought { text: text.clone() })
+}
+
+pub fn append_replay_message(mut replay: Vec<AcpReplayItem>, text: str) {
+    if text.is_empty() { return }
+    if !replay.is_empty() {
+        let last_idx = replay.len() - 1
+        if replay[last_idx] is .AgentMessage { text: prev } {
+            let merged = "${prev}${text}"
+            replay[last_idx] = .AgentMessage { text: merged }
+            return
+        }
+    }
+    replay.push(.AgentMessage { text: text.clone() })
+}
+
+priv fn is_safe_session_id(sid: str) -> bool {
+    if sid.is_empty() || sid.len() > 128 { return false }
+    for i in 0..sid.len() {
+        let b = sid.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn acp_sessions_dir(cwd: str) -> str {
+    std.path.join(std.path.normalize(cwd), ".redquill-swe/acp-sessions")
+}
+
+priv fn acp_session_file_path(cwd: str, sid: str) -> Option<str> {
+    if !is_safe_session_id(sid) { return .None }
+    .Some(std.path.join(acp_sessions_dir(cwd), "${sid}.json"))
+}
+
+priv fn store_json_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(f) { f.as_str() } else { .None }
+}
+
+priv fn store_json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(f) { f.as_u64() } else { .None }
+}
+
+priv fn store_json_f64(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    if f.as_f64() is .Some(n) { return .Some(n) }
+    if f.as_u64() is .Some(u) { return .Some(u.to_f64()) }
+    .None
+}
+
+priv fn store_json_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(f) { f.as_bool() } else { .None }
+}
+
+priv fn push_images_json(mut out: std.bytes.Bytes, images: Vec<redquill_swe_core.ImageAttachment>) {
+    out.push_byte('[')
+    for i in 0..images.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"mime\":")
+        std.json.push_str(mut out, images[i].mime)
+        out.push_str(",\"dataUrl\":")
+        std.json.push_str(mut out, images[i].data_url)
+        out.push_str(",\"label\":")
+        std.json.push_str(mut out, images[i].label)
+        out.push_str(",\"rawBytes\":")
+        out.push_u64(images[i].raw_bytes)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn parse_images_json(v: std.json.Value) -> Vec<redquill_swe_core.ImageAttachment> {
+    let out: Vec<redquill_swe_core.ImageAttachment> = []
+    if !v.is_array() { return out }
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        let mime = store_json_str(item, "mime") ?? ""
+        let data_url = store_json_str(item, "dataUrl") ?? ""
+        let label = store_json_str(item, "label") ?? "image"
+        let raw_bytes = store_json_u64(item, "rawBytes") ?? 0
+        if !mime.is_empty() && !data_url.is_empty() {
+            out.push(redquill_swe_core.ImageAttachment { mime, data_url, label, raw_bytes })
+        }
+    }
+    out
+}
+
+priv fn push_stored_messages_json(mut out: std.bytes.Bytes, messages: Vec<redquill_swe_core.ChatMessage>) {
+    out.push_byte('[')
+    for i in 0..messages.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        match messages[i] {
+            .System { content } => {
+                out.push_str("\"role\":\"system\",\"content\":")
+                std.json.push_str(mut out, content)
+            }
+            .User { content, images } => {
+                out.push_str("\"role\":\"user\",\"content\":")
+                std.json.push_str(mut out, content)
+                out.push_str(",\"images\":")
+                push_images_json(mut out, images)
+            }
+            .Assistant { reasoning_content, content, tool_calls } => {
+                out.push_str("\"role\":\"assistant\",\"reasoningContent\":")
+                std.json.push_str(mut out, reasoning_content)
+                out.push_str(",\"content\":")
+                std.json.push_str(mut out, content)
+                out.push_str(",\"toolCalls\":[")
+                for j in 0..tool_calls.len() {
+                    if j > 0 { out.push_byte(',') }
+                    out.push_str("{\"id\":")
+                    std.json.push_str(mut out, tool_calls[j].id)
+                    out.push_str(",\"name\":")
+                    std.json.push_str(mut out, tool_calls[j].name)
+                    out.push_str(",\"arguments\":")
+                    std.json.push_str(mut out, tool_calls[j].arguments)
+                    out.push_byte('}')
+                }
+                out.push_byte(']')
+            }
+            .Tool { tool_call_id, name, content, is_error, spill_path, masked } => {
+                out.push_str("\"role\":\"tool\",\"toolCallId\":")
+                std.json.push_str(mut out, tool_call_id)
+                out.push_str(",\"name\":")
+                std.json.push_str(mut out, name)
+                out.push_str(",\"content\":")
+                std.json.push_str(mut out, content)
+                out.push_str(",\"isError\":")
+                out.push_str(if is_error { "true" } else { "false" })
+                out.push_str(",\"spillPath\":")
+                std.json.push_str(mut out, spill_path)
+                out.push_str(",\"masked\":")
+                out.push_str(if masked { "true" } else { "false" })
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn parse_stored_messages_json(v: std.json.Value) -> Vec<redquill_swe_core.ChatMessage> {
+    let out: Vec<redquill_swe_core.ChatMessage> = []
+    if !v.is_array() { return out }
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        let role = store_json_str(item, "role") ?? ""
+        if role == "system" {
+            out.push(.System { content: store_json_str(item, "content") ?? "" })
+        } else if role == "user" {
+            let imgs = if item.get_view("images") is .Some(iv) { parse_images_json(iv) } else { [] }
+            out.push(.User { content: store_json_str(item, "content") ?? "", images: imgs })
+        } else if role == "assistant" {
+            let tcs: Vec<redquill_swe_core.ToolCallData> = []
+            if item.get_view("toolCalls") is .Some(tv) && tv.is_array() {
+                for j in 0..tv.len() {
+                    let .Some(tc) = tv.at_view(j) else { continue }
+                    tcs.push(redquill_swe_core.ToolCallData {
+                        id: store_json_str(tc, "id") ?? ""
+                        name: store_json_str(tc, "name") ?? ""
+                        arguments: store_json_str(tc, "arguments") ?? ""
+                    })
+                }
+            }
+            out.push(.Assistant {
+                reasoning_content: store_json_str(item, "reasoningContent") ?? ""
+                content: store_json_str(item, "content") ?? ""
+                tool_calls: tcs
+            })
+        } else if role == "tool" {
+            out.push(.Tool {
+                tool_call_id: store_json_str(item, "toolCallId") ?? ""
+                name: store_json_str(item, "name") ?? ""
+                content: store_json_str(item, "content") ?? ""
+                is_error: store_json_bool(item, "isError") ?? false
+                spill_path: store_json_str(item, "spillPath") ?? ""
+                masked: store_json_bool(item, "masked") ?? false
+            })
+        }
+    }
+    out
+}
+
+priv fn push_replay_items_json(mut out: std.bytes.Bytes, replay: Vec<AcpReplayItem>) {
+    out.push_byte('[')
+    for i in 0..replay.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        match replay[i] {
+            .UserPrompt { text, images } => {
+                out.push_str("\"kind\":\"user_prompt\",\"text\":")
+                std.json.push_str(mut out, text)
+                out.push_str(",\"images\":")
+                push_images_json(mut out, images)
+            }
+            .AgentThought { text } => {
+                out.push_str("\"kind\":\"agent_thought\",\"text\":")
+                std.json.push_str(mut out, text)
+            }
+            .AgentMessage { text } => {
+                out.push_str("\"kind\":\"agent_message\",\"text\":")
+                std.json.push_str(mut out, text)
+            }
+            .ToolCall { tool_call_id, name, title, kind, arguments, path, line } => {
+                out.push_str("\"kind\":\"tool_call\",\"toolCallId\":")
+                std.json.push_str(mut out, tool_call_id)
+                out.push_str(",\"name\":")
+                std.json.push_str(mut out, name)
+                out.push_str(",\"title\":")
+                std.json.push_str(mut out, title)
+                out.push_str(",\"toolKind\":")
+                std.json.push_str(mut out, kind)
+                out.push_str(",\"arguments\":")
+                std.json.push_str(mut out, arguments)
+                out.push_str(",\"path\":")
+                std.json.push_str(mut out, path)
+                if line is .Some(ln) {
+                    out.push_str(",\"line\":")
+                    out.push_u64(ln)
+                }
+            }
+            .ToolResult { tool_call_id, name, is_error, output, spill_path, file_diff, path, line } => {
+                out.push_str("\"kind\":\"tool_result\",\"toolCallId\":")
+                std.json.push_str(mut out, tool_call_id)
+                out.push_str(",\"name\":")
+                std.json.push_str(mut out, name)
+                out.push_str(",\"isError\":")
+                out.push_str(if is_error { "true" } else { "false" })
+                out.push_str(",\"output\":")
+                std.json.push_str(mut out, output)
+                out.push_str(",\"spillPath\":")
+                std.json.push_str(mut out, spill_path)
+                out.push_str(",\"path\":")
+                std.json.push_str(mut out, path)
+                if line is .Some(ln) {
+                    out.push_str(",\"line\":")
+                    out.push_u64(ln)
+                }
+                if file_diff is .Some(fd) {
+                    out.push_str(",\"fileDiff\":{\"path\":")
+                    std.json.push_str(mut out, fd.path)
+                    out.push_str(",\"oldText\":")
+                    match fd.old_text {
+                        .Some(ot) => std.json.push_str(mut out, ot)
+                        .None => out.push_str("null")
+                    }
+                    out.push_str(",\"newText\":")
+                    std.json.push_str(mut out, fd.new_text)
+                    out.push_byte('}')
+                }
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn parse_replay_items_json(v: std.json.Value) -> Vec<AcpReplayItem> {
+    let out: Vec<AcpReplayItem> = []
+    if !v.is_array() { return out }
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        let kind = store_json_str(item, "kind") ?? ""
+        if kind == "user_prompt" {
+            let imgs = if item.get_view("images") is .Some(iv) { parse_images_json(iv) } else { [] }
+            out.push(.UserPrompt { text: store_json_str(item, "text") ?? "", images: imgs })
+        } else if kind == "agent_thought" {
+            out.push(.AgentThought { text: store_json_str(item, "text") ?? "" })
+        } else if kind == "agent_message" {
+            out.push(.AgentMessage { text: store_json_str(item, "text") ?? "" })
+        } else if kind == "tool_call" {
+            out.push(.ToolCall {
+                tool_call_id: store_json_str(item, "toolCallId") ?? ""
+                name: store_json_str(item, "name") ?? ""
+                title: store_json_str(item, "title") ?? ""
+                kind: store_json_str(item, "toolKind") ?? "other"
+                arguments: store_json_str(item, "arguments") ?? "{}"
+                path: store_json_str(item, "path") ?? ""
+                line: store_json_u64(item, "line")
+            })
+        } else if kind == "tool_result" {
+            let fdiff: Option<redquill_swe_core.FileDiff> = if item.get_view("fileDiff") is .Some(fdv) && fdv.is_object() {
+                let dpath = store_json_str(fdv, "path") ?? ""
+                let old_t: Option<str> = if fdv.get_view("oldText") is .Some(ov) && !ov.is_null() {
+                    ov.as_str()
+                } else {
+                    .None
+                }
+                let new_t = store_json_str(fdv, "newText") ?? ""
+                if !dpath.is_empty() {
+                    .Some(redquill_swe_core.FileDiff { path: dpath, old_text: old_t, new_text: new_t })
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            out.push(.ToolResult {
+                tool_call_id: store_json_str(item, "toolCallId") ?? ""
+                name: store_json_str(item, "name") ?? ""
+                is_error: store_json_bool(item, "isError") ?? false
+                output: store_json_str(item, "output") ?? ""
+                spill_path: store_json_str(item, "spillPath") ?? ""
+                file_diff: fdiff
+                path: store_json_str(item, "path") ?? ""
+                line: store_json_u64(item, "line")
+            })
+        }
+    }
+    out
+}
+
+pub fn save_acp_session(entry: AcpSessionEntry) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(file_path) = acp_session_file_path(entry.session.cwd, entry.session.id) else { return }
+    let dir = acp_sessions_dir(entry.session.cwd)
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
+        std.sys.Stdio.eprintln("acp session save mkdir error: ${e.path}")
+        return
+    }
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"version\":1,\"sessionId\":")
+    std.json.push_str(mut out, entry.session.id)
+    out.push_str(",\"cwd\":")
+    std.json.push_str(mut out, entry.session.cwd)
+    out.push_str(",\"title\":")
+    std.json.push_str(mut out, entry.session.title)
+    out.push_str(",\"titleUserSet\":")
+    out.push_str(if entry.title_user_set { "true" } else { "false" })
+    out.push_str(",\"updatedAt\":")
+    std.json.push_str(mut out, entry.updated_at)
+    out.push_str(",\"model\":")
+    std.json.push_str(mut out, entry.session.model)
+    out.push_str(",\"effort\":")
+    redquill_swe_core.push_f64_json(mut out, entry.session.effort)
+    out.push_str(",\"editMode\":")
+    std.json.push_str(mut out, entry.session.edit_mode.as_str())
+    out.push_str(",\"maxCtx\":")
+    out.push_u64(entry.session.max_ctx)
+    out.push_str(",\"lastContextTokens\":")
+    out.push_u64(entry.session.last_context_tokens)
+    out.push_str(",\"totalTurns\":")
+    out.push_u64(entry.session.total_turns)
+    out.push_str(",\"epoch\":")
+    out.push_u64(entry.session.epoch)
+    out.push_str(",\"toolCallSeq\":")
+    out.push_u64(entry.tool_call_seq)
+    out.push_str(",\"seenToolCallIds\":[")
+    let seen_keys = entry.seen_tool_call_ids.keys()
+    for i in 0..seen_keys.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, seen_keys[i])
+    }
+    out.push_str("],\"toolPolicies\":[")
+    let pol_entries = entry.tool_policies.entries()
+    for i in 0..pol_entries.len() {
+        if i > 0 { out.push_byte(',') }
+        let (k, allowed) = pol_entries[i]
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, k)
+        out.push_str(",\"allowed\":")
+        out.push_str(if allowed { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    out.push_str("],\"messages\":")
+    push_stored_messages_json(mut out, entry.session.messages)
+    out.push_str(",\"replay\":")
+    push_replay_items_json(mut out, entry.replay)
+    out.push_byte('}')
+    let text = out.to_str() ?? "{}"
+    if (try std.sys.Fs.write_atomic(file_path, std.bytes.of_str(text))) is .Err(e) {
+        std.sys.Stdio.eprintln("acp session save error: ${e.path}")
+    }
+}
+
+pub fn load_acp_session_from_dir(dir: str, sid: str, cfg: AcpConfig) -> Option<AcpSessionEntry> needs { std.sys.Fs } {
+    let .Some(file_path) = acp_session_file_path(dir, sid) else { return .None }
+    let raw = std.sys.Fs.read_text(file_path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let root = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    if !root.is_object() { return .None }
+    let stored_sid = store_json_str(root, "sessionId") ?? sid
+    let stored_cwd = store_json_str(root, "cwd") ?? dir
+    let model = store_json_str(root, "model") ?? cfg.model
+    let effort = store_json_f64(root, "effort") ?? cfg.effort
+    let edit_mode = match redquill_swe_core.EditMode.parse(store_json_str(root, "editMode") ?? "") {
+        .Some(m) => m
+        .None => cfg.edit_mode
+    }
+    let max_ctx = store_json_u64(root, "maxCtx") ?? cfg.max_ctx
+    let run_cfg = redquill_swe_core.RunConfig {
+        task: ""
+        base_url: cfg.base_url.clone()
+        model
+        effort
+        temperature: cfg.temperature
+        top_p: cfg.top_p
+        seed: cfg.seed
+        max_turns: cfg.max_turns
+        max_ctx
+        edit_mode
+        kv_drop: cfg.kv_drop
+        kv_drop_threshold: cfg.kv_drop_threshold
+        cwd: stored_cwd
+    }
+    let sess = AgentSession.new(stored_sid, run_cfg)
+    sess.title = store_json_str(root, "title") ?? "New session"
+    sess.last_context_tokens = store_json_u64(root, "lastContextTokens") ?? 0
+    sess.total_turns = store_json_u64(root, "totalTurns") ?? 0
+    sess.epoch = store_json_u64(root, "epoch") ?? 1
+    if root.get_view("messages") is .Some(mv) {
+        let parsed_msgs = parse_stored_messages_json(mv)
+        if !parsed_msgs.is_empty() {
+            sess.messages = parsed_msgs
+        }
+    }
+    let tool_policies: Map<str, bool> = Map.new()
+    if root.get_view("toolPolicies") is .Some(pv) && pv.is_array() {
+        for i in 0..pv.len() {
+            let .Some(item) = pv.at_view(i) else { continue }
+            if store_json_str(item, "name") is .Some(k) {
+                if store_json_bool(item, "allowed") is .Some(v) {
+                    tool_policies.insert(k, v)
+                }
+            }
+        }
+    }
+    let seen_ids: Map<str, bool> = Map.new()
+    if root.get_view("seenToolCallIds") is .Some(sv) && sv.is_array() {
+        for i in 0..sv.len() {
+            let .Some(item) = sv.at_view(i) else { continue }
+            if item.as_str() is .Some(k) && !k.is_empty() {
+                seen_ids.insert(k, true)
+            }
+        }
+    }
+    let replay: Vec<AcpReplayItem> = if root.get_view("replay") is .Some(rv) {
+        parse_replay_items_json(rv)
+    } else {
+        []
+    }
+    .Some(AcpSessionEntry {
+        session: sess
+        tool_policies
+        replay
+        seen_tool_call_ids: seen_ids
+        tool_call_seq: store_json_u64(root, "toolCallSeq") ?? 0
+        title_user_set: store_json_bool(root, "titleUserSet") ?? false
+        updated_at: store_json_str(root, "updatedAt") ?? ""
+    })
+}
+
+pub fn list_acp_sessions_in_dir(dir: str) -> Vec<AcpSessionSummary> needs { std.sys.Fs } {
+    let out: Vec<AcpSessionSummary> = []
+    let sdir = acp_sessions_dir(dir)
+    let entries = std.sys.Fs.list(sdir) catch { std.sys.IoError { .. } => return out }
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.ends_with(".json") { continue }
+        let full = std.path.join(sdir, name)
+        let raw = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        let root = std.json.Value.parse(raw) catch { std.json.Bad { .. } => continue }
+        if !root.is_object() { continue }
+        let sid = store_json_str(root, "sessionId") ?? ""
+        let cwd = store_json_str(root, "cwd") ?? ""
+        if sid.is_empty() || cwd.is_empty() { continue }
+        out.push(AcpSessionSummary {
+            session_id: sid
+            cwd: std.path.normalize(cwd)
+            title: store_json_str(root, "title") ?? "New session"
+            updated_at: store_json_str(root, "updatedAt") ?? ""
+        })
+    }
+    out
+}
+
+pub fn replay_acp_entry(
+    session_id: str,
+    entry: AcpSessionEntry,
+    send_line: str -> (),
+) {
+    if !entry.replay.is_empty() {
+        for i in 0..entry.replay.len() {
+            match entry.replay[i] {
+                .UserPrompt { text, images } => {
+                    for j in 0..images.len() {
+                        let b64 = redquill_swe_core.strip_data_url_base64(images[j].data_url)
+                        let u = std.bytes.Bytes.with_capacity(b64.len() + 128)
+                        u.push_str("{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"image\",\"mimeType\":")
+                        std.json.push_str(mut u, images[j].mime)
+                        u.push_str(",\"data\":")
+                        std.json.push_str(mut u, b64)
+                        u.push_str("}}")
+                        send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, u.to_str() ?? "{}")))
+                    }
+                    if !text.is_empty() || images.is_empty() {
+                        let u = std.bytes.Bytes.with_capacity(text.len() + 96)
+                        u.push_str("{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+                        std.json.push_str(mut u, text)
+                        u.push_str("}}")
+                        send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, u.to_str() ?? "{}")))
+                    }
+                }
+                .AgentThought { text } => {
+                    if !text.is_empty() {
+                        let u = std.bytes.Bytes.with_capacity(text.len() + 96)
+                        u.push_str("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+                        std.json.push_str(mut u, text)
+                        u.push_str("}}")
+                        send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, u.to_str() ?? "{}")))
+                    }
+                }
+                .AgentMessage { text } => {
+                    if !text.is_empty() {
+                        let u = std.bytes.Bytes.with_capacity(text.len() + 96)
+                        u.push_str("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+                        std.json.push_str(mut u, text)
+                        u.push_str("}}")
+                        send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, u.to_str() ?? "{}")))
+                    }
+                }
+                .ToolCall { tool_call_id, name, title, kind, arguments, path, line } => {
+                    let upd = encode_tool_call_update_body(AcpToolCallView {
+                        tool_call_id: tool_call_id.clone()
+                        name: name.clone()
+                        title: title.clone()
+                        kind: kind.clone()
+                        arguments: arguments.clone()
+                        path: path.clone()
+                        line
+                    })
+                    send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, upd)))
+                }
+                .ToolResult { tool_call_id, name, is_error, output, spill_path, file_diff, path, line } => {
+                    let upd = encode_tool_result_update_body(AcpToolResultView {
+                        tool_call_id: tool_call_id.clone()
+                        name: name.clone()
+                        is_error
+                        output: output.clone()
+                        spill_path: spill_path.clone()
+                        file_diff: redquill_swe_core.clone_file_diff_opt(file_diff)
+                        path: path.clone()
+                        line
+                    })
+                    send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, upd)))
+                }
+            }
+        }
+    } else {
+        let tool_paths: Map<str, str> = Map.new()
+        let tool_lines: Map<str, u64> = Map.new()
+        let cwd = entry.session.cwd.clone()
+        for i in 0..entry.session.messages.len() {
+            match entry.session.messages[i] {
+                .User { content, images } => {
+                    for j in 0..images.len() {
+                        let b64 = redquill_swe_core.strip_data_url_base64(images[j].data_url)
+                        let u = std.bytes.Bytes.with_capacity(b64.len() + 128)
+                        u.push_str("{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"image\",\"mimeType\":")
+                        std.json.push_str(mut u, images[j].mime)
+                        u.push_str(",\"data\":")
+                        std.json.push_str(mut u, b64)
+                        u.push_str("}}")
+                        send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, u.to_str() ?? "{}")))
+                    }
+                    if !content.is_empty() || images.is_empty() {
+                        let u = std.bytes.Bytes.with_capacity(content.len() + 96)
+                        u.push_str("{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+                        std.json.push_str(mut u, content)
+                        u.push_str("}}")
+                        send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, u.to_str() ?? "{}")))
+                    }
+                }
+                .Assistant { reasoning_content, content, tool_calls } => {
+                    if !reasoning_content.is_empty() {
+                        let u = std.bytes.Bytes.with_capacity(reasoning_content.len() + 96)
+                        u.push_str("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+                        std.json.push_str(mut u, reasoning_content)
+                        u.push_str("}}")
+                        send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, u.to_str() ?? "{}")))
+                    }
+                    if !content.is_empty() {
+                        let u = std.bytes.Bytes.with_capacity(content.len() + 96)
+                        u.push_str("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+                        std.json.push_str(mut u, content)
+                        u.push_str("}}")
+                        send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, u.to_str() ?? "{}")))
+                    }
+                    for j in 0..tool_calls.len() {
+                        let tc = tool_calls[j]
+                        let resolved = match acp_tool_path(tc.arguments) {
+                            .Some(p) => if !cwd.is_empty() {
+                                redquill_swe_tools.resolve_path(cwd, p)
+                            } else {
+                                p
+                            }
+                            .None => ""
+                        }
+                        let line_opt = acp_tool_line(tc.name, tc.arguments)
+                        if !resolved.is_empty() {
+                            tool_paths.insert(tc.id.clone(), resolved.clone())
+                        }
+                        if line_opt is .Some(ln) {
+                            tool_lines.insert(tc.id.clone(), ln)
+                        }
+                        let upd = encode_tool_call_update_body(AcpToolCallView {
+                            tool_call_id: tc.id.clone()
+                            name: tc.name.clone()
+                            title: acp_tool_title(tc.name, tc.arguments)
+                            kind: acp_tool_kind(tc.name)
+                            arguments: tc.arguments.clone()
+                            path: resolved
+                            line: line_opt
+                        })
+                        send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, upd)))
+                    }
+                }
+                .Tool { tool_call_id, name, content, is_error, spill_path, .. } => {
+                    let upd = encode_tool_result_update_body(AcpToolResultView {
+                        tool_call_id: tool_call_id.clone()
+                        name: name.clone()
+                        is_error
+                        output: content.clone()
+                        spill_path: spill_path.clone()
+                        file_diff: .None
+                        path: tool_paths.lookup(tool_call_id) ?? ""
+                        line: tool_lines.lookup(tool_call_id)
+                    })
+                    send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, upd)))
+                }
+                _ => {}
+            }
+        }
+    }
+    if entry.session.last_context_tokens > 0 && entry.session.max_ctx > 0 {
+        let u = std.bytes.Bytes.with_capacity(96)
+        u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":")
+        u.push_u64(entry.session.last_context_tokens)
+        u.push_str(",\"size\":")
+        u.push_u64(entry.session.max_ctx)
+        u.push_byte('}')
+        send_line(encode_rpc_notification("session/update", encode_session_update_params(session_id, u.to_str() ?? "{}")))
+    }
+}

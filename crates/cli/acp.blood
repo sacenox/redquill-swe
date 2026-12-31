@@ -22,24 +22,66 @@ pub enum RpcId {
     Null
 }
 
-pub struct AcpSessionEntry {
-    pub session: AgentSession
-    pub tool_policies: Map<str, bool>
+priv enum RpcIdParse {
+    Absent
+    Valid { id: RpcId }
+    Invalid
 }
 
 pub struct AcpState {
     pub config: AcpConfig
     pub sessions: Map<str, AcpSessionEntry>
+    pub known_dirs: Vec<str>
     pub next_session_seq: u64
     pub initialized: bool
 }
 
 pub fn AcpState.new(move config: AcpConfig) -> AcpState {
+    let dirs: Vec<str> = []
+    if !config.cwd.is_empty() {
+        dirs.push(std.path.normalize(config.cwd))
+    }
     AcpState {
         config
         sessions: Map.new()
+        known_dirs: dirs
         next_session_seq: 1
         initialized: false
+    }
+}
+
+priv fn remember_dir(mut state: AcpState, dir: str) {
+    if dir.is_empty() { return }
+    let norm = std.path.normalize(dir)
+    for i in 0..state.known_dirs.len() {
+        if state.known_dirs[i] == norm { return }
+    }
+    state.known_dirs.push(norm)
+}
+
+priv fn is_absolute_path(p: str) -> bool {
+    !p.is_empty() && p.byte(0) == '/'
+}
+
+priv fn rpc_id_eq(a: RpcId, b: RpcId) -> bool {
+    match a {
+        .Num { value: av } => match b {
+            .Num { value: bv } => av == bv
+            _ => false
+        }
+        .Str { value: av } => match b {
+            .Str { value: bv } => av == bv
+            _ => false
+        }
+        .Null => b is .Null
+    }
+}
+
+priv fn clone_rpc_id(id: RpcId) -> RpcId {
+    match id {
+        .Num { value } => .Num { value }
+        .Str { value } => .Str { value: value.clone() }
+        .Null => .Null
     }
 }
 
@@ -51,12 +93,25 @@ priv fn push_rpc_id(mut out: std.bytes.Bytes, id: RpcId) {
     }
 }
 
-pub fn parse_rpc_id(root: std.json.Value) -> Option<RpcId> {
-    let .Some(idv) = root.get_view("id") else { return .None }
-    if idv.is_null() { return .Some(.Null) }
-    if idv.as_i64() is .Some(n) { return .Some(.Num { value: n }) }
-    if idv.as_str() is .Some(s) { return .Some(.Str { value: s }) }
+priv fn parse_rpc_id_checked(root: std.json.Value) -> RpcIdParse {
+    let .Some(idv) = root.get_view("id") else { return .Absent }
+    if idv.is_null() { return .Valid { id: .Null } }
+    if idv.as_i64() is .Some(n) { return .Valid { id: .Num { value: n } } }
+    if idv.as_str() is .Some(s) { return .Valid { id: .Str { value: s } } }
+    .Invalid
+}
+
+priv fn parse_rpc_id_value(v: std.json.Value) -> Option<RpcId> {
+    if v.as_i64() is .Some(n) { return .Some(.Num { value: n }) }
+    if v.as_str() is .Some(s) { return .Some(.Str { value: s }) }
     .None
+}
+
+pub fn parse_rpc_id(root: std.json.Value) -> Option<RpcId> {
+    match parse_rpc_id_checked(root) {
+        .Valid { id } => .Some(id)
+        .Absent | .Invalid => .None
+    }
 }
 
 pub fn encode_rpc_result(id: RpcId, result_json: str) -> str {
@@ -69,16 +124,36 @@ pub fn encode_rpc_result(id: RpcId, result_json: str) -> str {
     out.to_str() ?? "{}"
 }
 
-pub fn encode_rpc_error(id: RpcId, code: i64, message: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(message.len() + 96)
+pub fn encode_rpc_error_with_data(id: RpcId, code: i64, message: str, data_json: Option<str>) -> str {
+    let extra = match data_json {
+        .Some(d) => d.len() + 16
+        .None => 0
+    }
+    let out = std.bytes.Bytes.with_capacity(message.len() + extra + 96)
     out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     push_rpc_id(mut out, id)
     out.push_str(",\"error\":{\"code\":")
     out.push_i64(code)
     out.push_str(",\"message\":")
     std.json.push_str(mut out, message)
+    if data_json is .Some(d) {
+        out.push_str(",\"data\":")
+        out.push_str(d)
+    }
     out.push_str("}}")
     out.to_str() ?? "{}"
+}
+
+pub fn encode_rpc_error(id: RpcId, code: i64, message: str) -> str {
+    encode_rpc_error_with_data(id, code, message, .None)
+}
+
+priv fn encode_unknown_session_error(id: RpcId, sid: str) -> str {
+    let data = std.bytes.Bytes.with_capacity(sid.len() + 24)
+    data.push_str("{\"sessionId\":")
+    std.json.push_str(mut data, sid)
+    data.push_byte('}')
+    encode_rpc_error_with_data(id, -32002, "unknown session '${sid}'", .Some(data.to_str() ?? "{}"))
 }
 
 pub fn encode_rpc_notification(method: str, params_json: str) -> str {
@@ -116,25 +191,21 @@ priv fn format_effort_str(effort: f64) -> str {
     raw
 }
 
+priv fn is_preset_effort_str(s: str) -> bool {
+    s == "0.0" || s == "0.2" || s == "0.5" || s == "0.7" || s == "0.9" || s == "0.99"
+}
+
 pub fn parse_speed_value(val: std.json.Value) -> Option<f64> {
     if val.as_f64() is .Some(n) {
-        if n >= 0.0 && n <= 1.0 { return .Some(n) }
+        if n == n && n >= 0.0 && n <= 1.0 { return .Some(n) }
         return .None
     }
     let .Some(raw) = val.as_str() else { return .None }
-    let lower = std.text.ascii_lower_str(raw.trim())
-    match lower {
-        "off" | "none" | "minimal" => .Some(0.0)
-        "fast" | "low" => .Some(0.2)
-        "balanced" | "medium" => .Some(0.5)
-        "default" | "standard" => .Some(0.7)
-        "deep" | "high" => .Some(0.9)
-        "max" => .Some(0.99)
-        _ => {
-            let parsed = std.num.parse_f64(lower) catch { std.Malformed { .. } => return .None }
-            if parsed >= 0.0 && parsed <= 1.0 { .Some(parsed) } else { .None }
-        }
-    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed = std.num.parse_f64(trimmed) catch { std.Malformed { .. } => return .None }
+    if parsed != parsed { return .None }
+    if parsed >= 0.0 && parsed <= 1.0 { .Some(parsed) } else { .None }
 }
 
 pub fn encode_config_options(model: str, effort: f64, edit_mode: redquill_swe_core.EditMode) -> str {
@@ -152,48 +223,191 @@ pub fn encode_config_options(model: str, effort: f64, edit_mode: redquill_swe_co
     }
     out.push_str("]},{\"id\":\"speed\",\"name\":\"Reasoning Effort\",\"description\":\"Inkling 2 Mini reasoning_effort (0.0 to 1.0)\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":")
     std.json.push_str(mut out, effort_str)
-    out.push_str(",\"options\":[{\"value\":\"0.0\",\"name\":\"Off (0.0)\"},{\"value\":\"0.2\",\"name\":\"Fast (0.2)\"},{\"value\":\"0.5\",\"name\":\"Balanced (0.5)\"},{\"value\":\"0.7\",\"name\":\"Default (0.7)\"},{\"value\":\"0.9\",\"name\":\"Deep (0.9)\"},{\"value\":\"0.99\",\"name\":\"Max (0.99)\"}]},{\"id\":\"edit_mode\",\"name\":\"Edit Mode\",\"description\":\"File edit anchor mode\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":")
+    out.push_str(",\"options\":[")
+    if !is_preset_effort_str(effort_str) {
+        out.push_str("{\"value\":")
+        std.json.push_str(mut out, effort_str)
+        out.push_str(",\"name\":")
+        std.json.push_str(mut out, "Custom (${effort_str})")
+        out.push_str("},")
+    }
+    out.push_str("{\"value\":\"0.0\",\"name\":\"Off (0.0)\"},{\"value\":\"0.2\",\"name\":\"Fast (0.2)\"},{\"value\":\"0.5\",\"name\":\"Balanced (0.5)\"},{\"value\":\"0.7\",\"name\":\"Default (0.7)\"},{\"value\":\"0.9\",\"name\":\"Deep (0.9)\"},{\"value\":\"0.99\",\"name\":\"Max (0.99)\"}]},{\"id\":\"edit_mode\",\"name\":\"Edit Mode\",\"description\":\"File edit anchor mode\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":")
     std.json.push_str(mut out, edit_mode.as_str())
     out.push_str(",\"options\":[{\"value\":\"hashline\",\"name\":\"Hashline (line:hash)\"},{\"value\":\"str_replace\",\"name\":\"String Replace\"}]}]")
     out.to_str() ?? "[]"
 }
 
-pub fn encode_initialize_result(cfg: AcpConfig) -> str {
-    let out = std.bytes.Bytes.with_capacity(1280)
-    out.push_str("{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"redquill-swe\",\"title\":\"redquill-swe\",\"version\":")
+pub fn encode_initialize_result(protocol_version: u64) -> str {
+    let negotiated: u64 = if protocol_version == 1 { 1 } else { 1 }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"protocolVersion\":")
+    out.push_u64(negotiated)
+    out.push_str(",\"agentInfo\":{\"name\":\"redquill-swe\",\"title\":\"redquill-swe\",\"version\":")
     std.json.push_str(mut out, redquill_swe_core.VERSION)
-    out.push_str("},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true},\"sessionCapabilities\":{\"resume\":{},\"close\":{}}},\"authMethods\":[],\"configOptions\":")
-    out.push_str(encode_config_options(cfg.model, cfg.effort, cfg.edit_mode))
+    out.push_str("},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true},\"mcpCapabilities\":{\"http\":false,\"sse\":false},\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{},\"title\":{}}},\"authMethods\":[]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn push_session_modes_and_config(mut out: std.bytes.Bytes, s: AgentSession) {
+    out.push_str("\"modes\":{\"currentModeId\":")
+    std.json.push_str(mut out, s.edit_mode.as_str())
+    out.push_str(",\"availableModes\":[{\"id\":\"hashline\",\"name\":\"Hashline\",\"description\":\"Atomic batched line:hash edits\"},{\"id\":\"str_replace\",\"name\":\"String Replace\",\"description\":\"Exact string replacement edits\"}]},\"configOptions\":")
+    out.push_str(encode_config_options(s.model, s.effort, s.edit_mode))
+}
+
+pub fn encode_new_session_result(session_id: str, s: AgentSession) -> str {
+    let out = std.bytes.Bytes.with_capacity(1280)
+    out.push_str("{\"sessionId\":")
+    std.json.push_str(mut out, session_id)
+    out.push_byte(',')
+    push_session_modes_and_config(mut out, s)
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
 
-pub fn encode_session_meta(session_id: str, s: AgentSession) -> str {
+pub fn encode_session_state_result(s: AgentSession) -> str {
     let out = std.bytes.Bytes.with_capacity(1280)
-    out.push_str("{\"sessionId\":")
-    std.json.push_str(mut out, session_id)
-    out.push_str(",\"title\":")
-    std.json.push_str(mut out, s.title)
-    out.push_str(",\"modes\":{\"currentModeId\":")
-    std.json.push_str(mut out, s.edit_mode.as_str())
-    out.push_str(",\"availableModes\":[{\"id\":\"hashline\",\"name\":\"Hashline\",\"description\":\"Atomic batched line:hash edits\"},{\"id\":\"str_replace\",\"name\":\"String Replace\",\"description\":\"Exact string replacement edits\"}]},\"models\":{\"currentModelId\":")
-    std.json.push_str(mut out, s.model)
-    out.push_str(",\"availableModels\":[{\"modelId\":")
-    std.json.push_str(mut out, s.model)
-    out.push_str(",\"name\":")
-    std.json.push_str(mut out, s.model)
-    out.push_byte('}')
-    if s.model != "Inkling-2-Mini" {
-        out.push_str(",{\"modelId\":\"Inkling-2-Mini\",\"name\":\"Inkling 2 Mini\"}")
-    }
-    out.push_str("]},\"configOptions\":")
-    out.push_str(encode_config_options(s.model, s.effort, s.edit_mode))
+    out.push_byte('{')
+    push_session_modes_and_config(mut out, s)
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
 
 priv fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
     if v.get_view(key) is .Some(f) { f.as_str() } else { .None }
+}
+
+priv fn require_non_empty_str_field(v: std.json.Value, key: str) -> Result<str, str> {
+    let .Some(f) = v.get_view(key) else {
+        return .Err("missing required string parameter '${key}'")
+    }
+    let .Some(s) = f.as_str() else {
+        return .Err("invalid parameter '${key}'; expected string")
+    }
+    if s.is_empty() {
+        return .Err("invalid parameter '${key}'; must not be empty")
+    }
+    .Ok(s)
+}
+
+priv fn parse_protocol_version(params: std.json.Value) -> Option<u64> {
+    let .Some(pv) = params.get_view("protocolVersion") else { return .None }
+    let .Some(n) = pv.as_u64() else { return .None }
+    if n > 65535 { return .None }
+    .Some(n)
+}
+
+priv fn validate_mcp_servers(params: std.json.Value, required: bool) -> Result<(), str> {
+    let .Some(ms) = params.get_view("mcpServers") else {
+        if required {
+            return .Err("missing required array parameter 'mcpServers'")
+        }
+        return .Ok(())
+    }
+    if ms.is_null() {
+        if required {
+            return .Err("invalid 'mcpServers'; expected array")
+        }
+        return .Ok(())
+    }
+    if !ms.is_array() {
+        return .Err("invalid 'mcpServers'; expected array")
+    }
+    for i in 0..ms.len() {
+        let .Some(item) = ms.at_view(i) else {
+            return .Err("mcpServers[${i}]: expected object")
+        }
+        if !item.is_object() {
+            return .Err("mcpServers[${i}]: expected object")
+        }
+        if item.get_view("type") is .Some(tv) && !tv.is_null() {
+            let .Some(t) = tv.as_str() else {
+                return .Err("mcpServers[${i}]: 'type' must be a string")
+            }
+            if t == "http" || t == "sse" {
+                return .Err("mcpServers[${i}]: unsupported MCP transport '${t}'")
+            }
+            if t != "stdio" {
+                return .Err("mcpServers[${i}]: unknown MCP transport '${t}'")
+            }
+        }
+        let .Some(name) = json_str_field(item, "name") else {
+            return .Err("mcpServers[${i}]: missing required string 'name'")
+        }
+        if name.is_empty() {
+            return .Err("mcpServers[${i}]: 'name' must not be empty")
+        }
+        let .Some(cmd) = json_str_field(item, "command") else {
+            return .Err("mcpServers[${i}]: missing required string 'command'")
+        }
+        if cmd.is_empty() {
+            return .Err("mcpServers[${i}]: 'command' must not be empty")
+        }
+        let .Some(args) = item.get_view("args") else {
+            return .Err("mcpServers[${i}]: missing required array 'args'")
+        }
+        if !args.is_array() {
+            return .Err("mcpServers[${i}]: 'args' must be an array")
+        }
+        for j in 0..args.len() {
+            if args.at_view(j) is .Some(av) {
+                if av.as_str().is_none() {
+                    return .Err("mcpServers[${i}].args[${j}]: expected string")
+                }
+            }
+        }
+        let .Some(env) = item.get_view("env") else {
+            return .Err("mcpServers[${i}]: missing required array 'env'")
+        }
+        if !env.is_array() {
+            return .Err("mcpServers[${i}]: 'env' must be an array")
+        }
+        for j in 0..env.len() {
+            let .Some(ev) = env.at_view(j) else {
+                return .Err("mcpServers[${i}].env[${j}]: expected object")
+            }
+            if !ev.is_object() {
+                return .Err("mcpServers[${i}].env[${j}]: expected object")
+            }
+            if json_str_field(ev, "name").is_none() || json_str_field(ev, "value").is_none() {
+                return .Err("mcpServers[${i}].env[${j}]: expected string 'name' and 'value'")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn normalize_title(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_space = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_ws {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let cleaned = (out.to_str() ?? "").trim()
+    if cleaned.len() <= 120 { return cleaned }
+    let cap = cleaned.floor_char_boundary(120)
+    let slice_v: view str = cleaned[0..cap]
+    slice_v.to_owned().trim()
+}
+
+priv fn auto_title_from_prompt(text: str) -> str {
+    let nl = text.find("\n") catch { NotFound => text.len() }
+    let first_v: view str = text[0..nl]
+    let norm = normalize_title(first_v.to_owned())
+    if norm.len() <= 72 { return norm }
+    let cap = norm.floor_char_boundary(72)
+    let slice_v: view str = norm[0..cap]
+    slice_v.to_owned().trim()
 }
 
 pub struct AcpPromptInput {
@@ -203,59 +417,119 @@ pub struct AcpPromptInput {
 
 pub fn extract_prompt_input(params: std.json.Value) -> Result<AcpPromptInput, str> {
     let .Some(pv) = params.get_view("prompt") else {
-        if json_str_field(params, "text") is .Some(t) && !t.is_empty() {
-            return .Ok(AcpPromptInput { text: t, images: [] })
-        }
-        return .Err("missing prompt text or image")
-    }
-    if pv.as_str() is .Some(s) {
-        if s.is_empty() { return .Err("missing prompt text or image") }
-        return .Ok(AcpPromptInput { text: s, images: [] })
+        return .Err("missing required array parameter 'prompt'")
     }
     if !pv.is_array() {
-        return .Err("invalid 'prompt' field; expected string or content block array")
+        return .Err("invalid 'prompt' field; expected ContentBlock array")
     }
     let parts: Vec<str> = []
     let images: Vec<redquill_swe_core.ImageAttachment> = []
     for i in 0..pv.len() {
-        let .Some(item) = pv.at_view(i) else { continue }
-        let kind = json_str_field(item, "type") ?? ""
+        let .Some(item) = pv.at_view(i) else {
+            return .Err("prompt[${i}]: missing content block")
+        }
+        if !item.is_object() {
+            return .Err("prompt[${i}]: content block must be an object")
+        }
+        let .Some(kind) = json_str_field(item, "type") else {
+            return .Err("prompt[${i}]: missing required string 'type'")
+        }
         if kind == "text" {
-            if json_str_field(item, "text") is .Some(t) {
+            let .Some(t) = json_str_field(item, "text") else {
+                return .Err("prompt[${i}]: text block missing required string 'text'")
+            }
+            if !t.is_empty() {
                 parts.push(t)
             }
         } else if kind == "image" {
             let .Some(data) = json_str_field(item, "data") else {
-                return .Err("prompt[${i}]: image block missing 'data'")
+                return .Err("prompt[${i}]: image block missing required string 'data'")
             }
-            let mime_type = json_str_field(item, "mimeType") ?? (json_str_field(item, "mime_type") ?? "")
-            let label = json_str_field(item, "label") ?? (json_str_field(item, "name") ?? (json_str_field(item, "uri") ?? "image_${images.len() + 1}"))
+            let .Some(mime_type) = json_str_field(item, "mimeType") else {
+                return .Err("prompt[${i}]: image block missing required string 'mimeType'")
+            }
+            let label = json_str_field(item, "uri") ?? "image_${images.len() + 1}"
             match redquill_swe_core.image_attachment_from_base64(mime_type, data, label) {
                 .Ok(att) => images.push(att)
                 .Err(err) => return .Err("prompt[${i}]: ${err}")
             }
+        } else if kind == "audio" {
+            return .Err("prompt[${i}]: audio content blocks are not supported")
         } else if kind == "resource" {
-            if item.get_view("resource") is .Some(res) {
-                let uri = json_str_field(res, "uri") ?? ""
-                if json_str_field(res, "text") is .Some(t) {
-                    if !uri.is_empty() {
-                        parts.push("[resource ${uri}]\n${t}")
-                    } else {
-                        parts.push(t)
+            let .Some(res) = item.get_view("resource") else {
+                return .Err("prompt[${i}]: resource block missing required object 'resource'")
+            }
+            if !res.is_object() {
+                return .Err("prompt[${i}]: 'resource' must be an object")
+            }
+            let .Some(uri) = json_str_field(res, "uri") else {
+                return .Err("prompt[${i}]: embedded resource missing required string 'uri'")
+            }
+            if uri.is_empty() {
+                return .Err("prompt[${i}]: embedded resource 'uri' must not be empty")
+            }
+            let mime_type = json_str_field(res, "mimeType") ?? ""
+            if json_str_field(res, "text") is .Some(t) {
+                parts.push("[resource ${uri}]\n${t}")
+            } else if json_str_field(res, "blob") is .Some(blob) {
+                if !mime_type.is_empty() && redquill_swe_core.normalize_image_mime(mime_type).is_some() {
+                    match redquill_swe_core.image_attachment_from_base64(mime_type, blob, uri) {
+                        .Ok(att) => images.push(att)
+                        .Err(err) => return .Err("prompt[${i}]: ${err}")
+                    }
+                } else {
+                    match redquill_swe_core.validate_base64_bytes(blob) {
+                        .Ok(nbytes) => {
+                            let mime_tag = if mime_type.is_empty() { "application/octet-stream" } else { mime_type }
+                            parts.push("[resource ${uri} (binary ${mime_tag}, ${nbytes} bytes)]")
+                        }
+                        .Err(err) => return .Err("prompt[${i}]: invalid resource blob: ${err}")
                     }
                 }
+            } else {
+                return .Err("prompt[${i}]: embedded resource missing required 'text' or 'blob'")
             }
         } else if kind == "resource_link" {
-            let uri = json_str_field(item, "uri") ?? ""
-            if !uri.is_empty() {
-                parts.push("[resource ${uri}]")
+            let .Some(uri) = json_str_field(item, "uri") else {
+                return .Err("prompt[${i}]: resource_link missing required string 'uri'")
             }
+            let .Some(name) = json_str_field(item, "name") else {
+                return .Err("prompt[${i}]: resource_link missing required string 'name'")
+            }
+            if uri.is_empty() || name.is_empty() {
+                return .Err("prompt[${i}]: resource_link 'uri' and 'name' must not be empty")
+            }
+            let title = json_str_field(item, "title") ?? ""
+            let mime_type = json_str_field(item, "mimeType") ?? ""
+            let desc = json_str_field(item, "description") ?? ""
+            let label = if !title.is_empty() { title } else { name }
+            let buf = std.bytes.Bytes.with_capacity(uri.len() + label.len() + desc.len() + 48)
+            buf.push_str("[resource_link ")
+            if label != uri {
+                buf.push_str(label)
+                buf.push_str(": ")
+            }
+            buf.push_str(uri)
+            if !mime_type.is_empty() {
+                buf.push_str(" (")
+                buf.push_str(mime_type)
+                buf.push_byte(')')
+            }
+            if !desc.is_empty() {
+                buf.push_str(" - ")
+                buf.push_str(desc)
+            }
+            buf.push_byte(']')
+            parts.push(buf.to_str() ?? "[resource_link ${uri}]")
+        } else {
+            return .Err("prompt[${i}]: unsupported content block type '${kind}'")
         }
     }
-    if parts.is_empty() && images.is_empty() {
-        return .Err("missing prompt text or image")
+    let joined = std.text.join(parts, "\n")
+    if joined.is_empty() && images.is_empty() {
+        return .Err("prompt must contain at least one non-empty text or image block")
     }
-    .Ok(AcpPromptInput { text: std.text.join(parts, "\n"), images })
+    .Ok(AcpPromptInput { text: joined, images })
 }
 
 pub fn acp_tool_kind(name: str) -> str {
@@ -270,7 +544,60 @@ pub fn acp_tool_kind(name: str) -> str {
 
 pub fn acp_tool_path(arguments: str) -> Option<str> {
     let parsed = std.json.Value.parse(arguments) catch { std.json.Bad { .. } => return .None }
-    json_str_field(parsed, "path")
+    let .Some(p) = json_str_field(parsed, "path") else { return .None }
+    if p.is_empty() { .None } else { .Some(p) }
+}
+
+pub fn acp_tool_line(name: str, arguments: str) -> Option<u64> {
+    let parsed = std.json.Value.parse(arguments) catch { std.json.Bad { .. } => return .None }
+    if name == "read" {
+        if parsed.get_view("start_line") is .Some(sv) {
+            if sv.as_u64() is .Some(ln) && ln >= 1 && ln <= 4294967295 {
+                return .Some(ln)
+            }
+        }
+        return .None
+    }
+    if name == "edit" {
+        if parsed.get_view("edits") is .Some(ev) && ev.is_array() {
+            let best: Option<u64> = .None
+            for i in 0..ev.len() {
+                let .Some(item) = ev.at_view(i) else { continue }
+                let .Some(anchor) = json_str_field(item, "anchor") else { continue }
+                let .Some((ln, _)) = redquill_swe_core.parse_anchor(anchor) else { continue }
+                if ln >= 1 && ln <= 4294967295 {
+                    match best {
+                        .None => best = .Some(ln)
+                        .Some(prev) => if ln < prev { best = .Some(ln) }
+                    }
+                }
+            }
+            return best
+        }
+    }
+    .None
+}
+
+pub fn first_diff_line(fd: redquill_swe_core.FileDiff) -> Option<u64> {
+    let (new_lines, _) = redquill_swe_core.split_lines_exact(fd.new_text)
+    match fd.old_text {
+        .None => if !new_lines.is_empty() { .Some(1) } else { .None }
+        .Some(ot) => {
+            let (old_lines, _) = redquill_swe_core.split_lines_exact(ot)
+            let min_len = if old_lines.len() < new_lines.len() { old_lines.len() } else { new_lines.len() }
+            for i in 0..min_len {
+                if old_lines[i] != new_lines[i] {
+                    let ln = i + 1
+                    return if ln <= 4294967295 { .Some(ln) } else { .None }
+                }
+            }
+            if old_lines.len() != new_lines.len() {
+                let ln = min_len + 1
+                return if ln <= 4294967295 { .Some(ln) } else { .None }
+            }
+            .None
+        }
+    }
 }
 
 pub fn acp_tool_title(name: str, arguments: str) -> str {
@@ -306,17 +633,112 @@ pub fn extract_unified_diff_section(output: str) -> str {
     v.to_owned()
 }
 
+priv struct ActiveToolSlot {
+    raw_id: str
+    acp_id: str
+    path: str
+    line: Option<u64>
+    start_claimed: bool
+    result_claimed: bool
+}
+
 pub struct AcpEventTracker {
+    pub workspace_root: str
     pub cwd: str
     pub tool_paths: Map<str, str>
     pub last_context_tokens: u64
+    pub last_finish_reason: str
+    pub seen_tool_call_ids: Map<str, bool>
+    pub tool_call_seq: u64
+    active_slots: Vec<ActiveToolSlot>
 }
 
 pub fn AcpEventTracker.new(cwd: str, last_context_tokens: u64) -> AcpEventTracker {
     AcpEventTracker {
+        workspace_root: cwd.clone()
         cwd: cwd.clone()
         tool_paths: Map.new()
         last_context_tokens
+        last_finish_reason: ""
+        seen_tool_call_ids: Map.new()
+        tool_call_seq: 0
+        active_slots: []
+    }
+}
+
+pub fn AcpEventTracker.with_session(
+    workspace_root: str,
+    cwd: str,
+    last_context_tokens: u64,
+    move seen_tool_call_ids: Map<str, bool>,
+    tool_call_seq: u64,
+) -> AcpEventTracker {
+    let t = AcpEventTracker.new(cwd, last_context_tokens)
+    t.workspace_root = workspace_root.clone()
+    t.seen_tool_call_ids = seen_tool_call_ids
+    t.tool_call_seq = tool_call_seq
+    t
+}
+
+priv fn alloc_unique_tool_call_id(mut tracker: AcpEventTracker, raw_id: str) -> str {
+    if !raw_id.is_empty() && !tracker.seen_tool_call_ids.contains(raw_id) {
+        tracker.seen_tool_call_ids.insert(raw_id.clone(), true)
+        return raw_id.clone()
+    }
+    let base = if raw_id.is_empty() { "call" } else { raw_id }
+    loop {
+        tracker.tool_call_seq += 1
+        let cand = "${base}_${tracker.tool_call_seq}"
+        if !tracker.seen_tool_call_ids.contains(cand) {
+            tracker.seen_tool_call_ids.insert(cand.clone(), true)
+            return cand
+        }
+    }
+}
+
+priv fn claim_start_slot(mut tracker: AcpEventTracker, raw_id: str) -> Option<str> {
+    for i in 0..tracker.active_slots.len() {
+        if !tracker.active_slots[i].start_claimed && tracker.active_slots[i].raw_id == raw_id {
+            tracker.active_slots[i].start_claimed = true
+            return .Some(tracker.active_slots[i].acp_id.clone())
+        }
+    }
+    .None
+}
+
+priv fn claim_result_slot(mut tracker: AcpEventTracker, raw_id: str) -> Option<(str, str, Option<u64>)> {
+    for i in 0..tracker.active_slots.len() {
+        if !tracker.active_slots[i].result_claimed && tracker.active_slots[i].raw_id == raw_id {
+            tracker.active_slots[i].result_claimed = true
+            return .Some((
+                tracker.active_slots[i].acp_id.clone(),
+                tracker.active_slots[i].path.clone(),
+                tracker.active_slots[i].line,
+            ))
+        }
+    }
+    .None
+}
+
+priv fn update_cwd_from_bash_output(mut tracker: AcpEventTracker, output: str) {
+    if tracker.workspace_root.is_empty() { return }
+    let nl = output.find("\n") catch { NotFound => output.len() }
+    let head_v: view str = output[0..nl]
+    let head = head_v.to_owned()
+    let marker = " cwd="
+    let idx = head.find(marker) catch { NotFound => return }
+    let after_v: view str = head[idx + marker.len()..]
+    let after = after_v.to_owned()
+    let end = after.find(" ") catch {
+        NotFound => after.find("]") catch { NotFound => after.len() }
+    }
+    if end == 0 { return }
+    let rel_v: view str = after[0..end]
+    let rel = rel_v.to_owned()
+    if rel == "." {
+        tracker.cwd = tracker.workspace_root.clone()
+    } else {
+        tracker.cwd = redquill_swe_tools.resolve_path(tracker.workspace_root, rel)
     }
 }
 
@@ -329,6 +751,17 @@ priv fn push_raw_input_json(mut out: std.bytes.Bytes, arguments: str) {
         std.json.push_str(mut out, arguments)
         out.push_byte('}')
     }
+}
+
+priv fn push_locations_json(mut out: std.bytes.Bytes, path: str, line: Option<u64>) {
+    if !is_absolute_path(path) { return }
+    out.push_str(",\"locations\":[{\"path\":")
+    std.json.push_str(mut out, path)
+    if line is .Some(ln) && ln >= 1 && ln <= 4294967295 {
+        out.push_str(",\"line\":")
+        out.push_u64(ln)
+    }
+    out.push_str("}]")
 }
 
 priv fn push_str_array(mut out: std.bytes.Bytes, items: Vec<str>) {
@@ -358,6 +791,93 @@ pub fn encode_session_update_params(session_id: str, update_json: str) -> str {
     out.to_str() ?? "{}"
 }
 
+pub struct AcpToolCallView {
+    pub tool_call_id: str
+    pub name: str
+    pub title: str
+    pub kind: str
+    pub arguments: str
+    pub path: str
+    pub line: Option<u64>
+}
+
+pub struct AcpToolResultView {
+    pub tool_call_id: str
+    pub name: str
+    pub is_error: bool
+    pub output: str
+    pub spill_path: str
+    pub file_diff: Option<redquill_swe_core.FileDiff>
+    pub path: str
+    pub line: Option<u64>
+}
+
+pub fn encode_tool_call_update_body(tc: AcpToolCallView) -> str {
+    let u = std.bytes.Bytes.with_capacity(tc.arguments.len() + 256)
+    u.push_str("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":")
+    std.json.push_str(mut u, tc.tool_call_id)
+    u.push_str(",\"name\":")
+    std.json.push_str(mut u, tc.name)
+    u.push_str(",\"title\":")
+    std.json.push_str(mut u, tc.title)
+    u.push_str(",\"kind\":")
+    std.json.push_str(mut u, tc.kind)
+    u.push_str(",\"status\":\"pending\",\"rawInput\":")
+    push_raw_input_json(mut u, tc.arguments)
+    push_locations_json(mut u, tc.path, tc.line)
+    u.push_byte('}')
+    u.to_str() ?? "{}"
+}
+
+pub fn encode_tool_result_update_body(tr: AcpToolResultView) -> str {
+    let diag = extract_diagnostics_section(tr.output)
+    let diff = extract_unified_diff_section(tr.output)
+    let u = std.bytes.Bytes.with_capacity(tr.output.len() + 384)
+    u.push_str("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":")
+    std.json.push_str(mut u, tr.tool_call_id)
+    u.push_str(",\"status\":")
+    std.json.push_str(mut u, if tr.is_error { "failed" } else { "completed" })
+    u.push_str(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut u, tr.output)
+    u.push_str("}}")
+    if !tr.is_error && is_absolute_path(tr.path) {
+        if tr.file_diff is .Some(fd) {
+            u.push_str(",{\"type\":\"diff\",\"path\":")
+            std.json.push_str(mut u, tr.path)
+            u.push_str(",\"oldText\":")
+            match fd.old_text {
+                .Some(old_t) => std.json.push_str(mut u, old_t)
+                .None => u.push_str("null")
+            }
+            u.push_str(",\"newText\":")
+            std.json.push_str(mut u, fd.new_text)
+            u.push_byte('}')
+        }
+    }
+    u.push_str("],\"rawOutput\":{\"tool\":")
+    std.json.push_str(mut u, tr.name)
+    u.push_str(",\"output\":")
+    std.json.push_str(mut u, tr.output)
+    u.push_str(",\"isError\":")
+    u.push_str(if tr.is_error { "true" } else { "false" })
+    if !tr.spill_path.is_empty() {
+        u.push_str(",\"spillPath\":")
+        std.json.push_str(mut u, tr.spill_path)
+    }
+    if !diag.is_empty() {
+        u.push_str(",\"diagnostics\":")
+        std.json.push_str(mut u, diag)
+    }
+    if !diff.is_empty() {
+        u.push_str(",\"unifiedDiff\":")
+        std.json.push_str(mut u, diff)
+    }
+    u.push_byte('}')
+    push_locations_json(mut u, tr.path, tr.line)
+    u.push_byte('}')
+    u.to_str() ?? "{}"
+}
+
 pub fn encode_acp_event_update(
     session_id: str,
     max_ctx: u64,
@@ -384,89 +904,79 @@ pub fn encode_acp_event_update(
             u.push_str("}}")
         }
         .ToolCall { id, name, arguments, .. } => {
-            let path_opt = acp_tool_path(arguments)
-            if path_opt is .Some(p) {
-                let resolved = if !tracker.cwd.is_empty() {
+            let acp_id = alloc_unique_tool_call_id(mut tracker, id)
+            let resolved = match acp_tool_path(arguments) {
+                .Some(p) => if !tracker.cwd.is_empty() {
                     redquill_swe_tools.resolve_path(tracker.cwd, p)
                 } else {
                     p
                 }
-                tracker.tool_paths.insert(id.clone(), resolved)
+                .None => ""
             }
-            u.push_str("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":")
-            std.json.push_str(mut u, id)
-            u.push_str(",\"title\":")
-            std.json.push_str(mut u, acp_tool_title(name, arguments))
-            u.push_str(",\"kind\":")
-            std.json.push_str(mut u, acp_tool_kind(name))
-            u.push_str(",\"status\":\"in_progress\",\"rawInput\":")
-            push_raw_input_json(mut u, arguments)
-            if tracker.tool_paths.lookup(id) is .Some(path) {
-                u.push_str(",\"locations\":[{\"path\":")
-                std.json.push_str(mut u, path)
-                u.push_str("}]")
+            let line = acp_tool_line(name, arguments)
+            if !resolved.is_empty() {
+                tracker.tool_paths.insert(acp_id.clone(), resolved.clone())
             }
-            u.push_byte('}')
+            tracker.active_slots.push(ActiveToolSlot {
+                raw_id: id.clone()
+                acp_id: acp_id.clone()
+                path: resolved.clone()
+                line
+                start_claimed: false
+                result_claimed: false
+            })
+            let body = encode_tool_call_update_body(AcpToolCallView {
+                tool_call_id: acp_id
+                name: name.clone()
+                title: acp_tool_title(name, arguments)
+                kind: acp_tool_kind(name)
+                arguments: arguments.clone()
+                path: resolved
+                line
+            })
+            let params = encode_session_update_params(session_id, body)
+            return .Some(encode_rpc_notification("session/update", params))
+        }
+        .ToolStart { id, .. } => {
+            let acp_id = claim_start_slot(mut tracker, id) ?? id.clone()
+            u.push_str("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":")
+            std.json.push_str(mut u, acp_id)
+            u.push_str(",\"status\":\"in_progress\"}")
         }
         .ToolResult { id, name, is_error, output, spill_path, file_diff, .. } => {
-            let diag = extract_diagnostics_section(output)
-            let diff = extract_unified_diff_section(output)
-            let fallback_path = tracker.tool_paths.lookup(id) ?? ""
+            if name == "bash" {
+                update_cwd_from_bash_output(mut tracker, output)
+            }
+            let (acp_id, slot_path, slot_line): (str, str, Option<u64>) = match claim_result_slot(mut tracker, id) {
+                .Some(triple) => triple
+                .None => (id.clone(), tracker.tool_paths.lookup(id) ?? "", Option<u64>.None)
+            }
             let path = match file_diff {
-                .Some(fd) => if !fd.path.is_empty() { fd.path.clone() } else { fallback_path }
-                .None => fallback_path
+                .Some(fd) => if !fd.path.is_empty() { fd.path.clone() } else { slot_path }
+                .None => slot_path
             }
-            u.push_str("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":")
-            std.json.push_str(mut u, id)
-            u.push_str(",\"status\":")
-            std.json.push_str(mut u, if is_error { "failed" } else { "completed" })
-            u.push_str(",\"isError\":")
-            u.push_str(if is_error { "true" } else { "false" })
-            u.push_str(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":")
-            std.json.push_str(mut u, output)
-            u.push_str("}}")
-            if !is_error && !path.is_empty() {
-                if file_diff is .Some(fd) {
-                    u.push_str(",{\"type\":\"diff\",\"path\":")
-                    std.json.push_str(mut u, path)
-                    u.push_str(",\"oldText\":")
-                    match fd.old_text {
-                        .Some(old_t) => std.json.push_str(mut u, old_t)
-                        .None => u.push_str("null")
-                    }
-                    u.push_str(",\"newText\":")
-                    std.json.push_str(mut u, fd.new_text)
-                    u.push_byte('}')
+            let line: Option<u64> = match file_diff {
+                .Some(fd) => match first_diff_line(fd) {
+                    .Some(ln) => .Some(ln)
+                    .None => slot_line
                 }
+                .None => slot_line
             }
-            u.push_str("],\"rawOutput\":{\"tool\":")
-            std.json.push_str(mut u, name)
-            u.push_str(",\"output\":")
-            std.json.push_str(mut u, output)
-            u.push_str(",\"isError\":")
-            u.push_str(if is_error { "true" } else { "false" })
-            if !spill_path.is_empty() {
-                u.push_str(",\"spillPath\":")
-                std.json.push_str(mut u, spill_path)
-            }
-            if !diag.is_empty() {
-                u.push_str(",\"diagnostics\":")
-                std.json.push_str(mut u, diag)
-            }
-            if !diff.is_empty() {
-                u.push_str(",\"unifiedDiff\":")
-                std.json.push_str(mut u, diff)
-            }
-            u.push_byte('}')
-            if !path.is_empty() {
-                u.push_str(",\"locations\":[{\"path\":")
-                std.json.push_str(mut u, path)
-                u.push_str("}]")
-            }
-            u.push_byte('}')
+            let body = encode_tool_result_update_body(AcpToolResultView {
+                tool_call_id: acp_id
+                name: name.clone()
+                is_error
+                output: output.clone()
+                spill_path: spill_path.clone()
+                file_diff: redquill_swe_core.clone_file_diff_opt(file_diff)
+                path
+                line
+            })
+            let params = encode_session_update_params(session_id, body)
+            return .Some(encode_rpc_notification("session/update", params))
         }
         .GuardTriggered { turn, kind, detail } => {
-            if tracker.last_context_tokens == 0 {
+            if tracker.last_context_tokens == 0 || max_ctx == 0 {
                 return .None
             }
             u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":")
@@ -484,11 +994,13 @@ pub fn encode_acp_event_update(
             u.push_str("}}")
         }
         .KvDrop { turn, kind, start_pos, end_pos, dropped, full_kv_len, logical_pos, drop_ms } => {
-            if full_kv_len > 0 {
-                tracker.last_context_tokens = full_kv_len
+            let used_ctx = if full_kv_len > 0 { full_kv_len } else { tracker.last_context_tokens }
+            if used_ctx == 0 || max_ctx == 0 {
+                return .None
             }
+            tracker.last_context_tokens = used_ctx
             u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":")
-            u.push_u64(full_kv_len)
+            u.push_u64(used_ctx)
             u.push_str(",\"size\":")
             u.push_u64(max_ctx)
             u.push_str(",\"_meta\":{\"turn\":")
@@ -510,7 +1022,7 @@ pub fn encode_acp_event_update(
             u.push_str("}}")
         }
         .EpochCompacted { turn, epoch, masked_messages, saved_chars, context_tokens } => {
-            if context_tokens == 0 {
+            if context_tokens == 0 || max_ctx == 0 {
                 return .None
             }
             tracker.last_context_tokens = context_tokens
@@ -529,17 +1041,21 @@ pub fn encode_acp_event_update(
             u.push_str("}}")
         }
         .TurnEnd { metrics } => {
+            if !metrics.finish_reason.is_empty() {
+                tracker.last_finish_reason = metrics.finish_reason.clone()
+            }
             let pct = cache_hit_pct(metrics.prompt_tokens, metrics.cached_tokens)
-            let used_ctx = if metrics.context_tokens > 0 {
-                metrics.context_tokens
-            } else if metrics.prompt_tokens > 0 {
-                metrics.prompt_tokens
+            let used_ctx = if metrics.prompt_tokens > 0 {
+                metrics.prompt_tokens + metrics.completion_tokens
+            } else if metrics.context_tokens > 0 {
+                metrics.context_tokens + metrics.completion_tokens
             } else {
                 tracker.last_context_tokens
             }
-            if used_ctx > 0 {
-                tracker.last_context_tokens = used_ctx
+            if used_ctx == 0 || max_ctx == 0 {
+                return .None
             }
+            tracker.last_context_tokens = used_ctx
             u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":")
             u.push_u64(used_ctx)
             u.push_str(",\"size\":")
@@ -592,28 +1108,41 @@ pub fn encode_permission_request(
     req_id: i64,
     session_id: str,
     tc: redquill_swe_core.ToolCallData,
+    path: str = "",
+    line: Option<u64> = .None,
 ) -> str {
     let params = std.bytes.Bytes.with_capacity(512)
     params.push_str("{\"sessionId\":")
     std.json.push_str(mut params, session_id)
     params.push_str(",\"toolCall\":{\"toolCallId\":")
     std.json.push_str(mut params, tc.id)
+    params.push_str(",\"name\":")
+    std.json.push_str(mut params, tc.name)
     params.push_str(",\"title\":")
     std.json.push_str(mut params, acp_tool_title(tc.name, tc.arguments))
     params.push_str(",\"kind\":")
     std.json.push_str(mut params, acp_tool_kind(tc.name))
     params.push_str(",\"status\":\"pending\",\"rawInput\":")
     push_raw_input_json(mut params, tc.arguments)
-    params.push_str("},\"options\":[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"allow_always\",\"name\":\"Always allow\",\"kind\":\"allow_always\"},{\"optionId\":\"reject_once\",\"name\":\"Reject\",\"kind\":\"reject_once\"},{\"optionId\":\"reject_always\",\"name\":\"Always reject\",\"kind\":\"reject_always\"}]}")
+    push_locations_json(mut params, path, line)
+    params.push_str("},\"options\":[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"allow_always\",\"name\":")
+    std.json.push_str(mut params, "Always allow ${tc.name}")
+    params.push_str(",\"kind\":\"allow_always\"},{\"optionId\":\"reject_once\",\"name\":\"Reject\",\"kind\":\"reject_once\"},{\"optionId\":\"reject_always\",\"name\":")
+    std.json.push_str(mut params, "Always reject ${tc.name}")
+    params.push_str(",\"kind\":\"reject_always\"}]}")
     encode_rpc_request(req_id, "session/request_permission", params.to_str() ?? "{}")
 }
 
 pub fn parse_permission_response(line: str, expected_id: i64) -> Option<str> {
     let root = std.json.Value.parse(line) catch { std.json.Bad { .. } => return .None }
+    if !root.is_object() { return .None }
     let .Some(idv) = root.get_view("id") else { return .None }
     let .Some(num) = idv.as_i64() else { return .None }
     if num != expected_id { return .None }
-    if root.get_view("error") is .Some(_) {
+    if root.get_view("error") is .Some(err) {
+        if err.get_view("code") is .Some(cv) && (cv.as_i64() ?? 0) == -32800 {
+            return .Some("cancelled")
+        }
         return .Some("reject_once")
     }
     let .Some(res) = root.get_view("result") else { return .Some("reject_once") }
@@ -628,9 +1157,21 @@ pub fn parse_permission_response(line: str, expected_id: i64) -> Option<str> {
     .Some("reject_once")
 }
 
-pub fn encode_prompt_result(m: redquill_swe_core.RunMetrics, guard_triggers: Vec<str>) -> str {
+pub fn encode_prompt_result(
+    m: redquill_swe_core.RunMetrics,
+    last_finish_reason: str,
+    guard_triggers: Vec<str>,
+) -> str {
     let stop_reason = match m.outcome {
-        .Completed => "end_turn"
+        .Completed => {
+            if last_finish_reason == "length" {
+                "max_tokens"
+            } else if last_finish_reason == "content_filter" {
+                "refusal"
+            } else {
+                "end_turn"
+            }
+        }
         .MaxTurns => "max_turn_requests"
         .Aborted => "cancelled"
         .Error => "end_turn"
@@ -639,15 +1180,7 @@ pub fn encode_prompt_result(m: redquill_swe_core.RunMetrics, guard_triggers: Vec
     let out = std.bytes.Bytes.with_capacity(512)
     out.push_str("{\"stopReason\":")
     std.json.push_str(mut out, stop_reason)
-    out.push_str(",\"usage\":{\"inputTokens\":")
-    out.push_u64(m.prompt_tokens)
-    out.push_str(",\"outputTokens\":")
-    out.push_u64(m.completion_tokens)
-    out.push_str(",\"cachedReadTokens\":")
-    out.push_u64(m.cached_tokens)
-    out.push_str(",\"totalTokens\":")
-    out.push_u64(m.prompt_tokens + m.completion_tokens)
-    out.push_str("},\"_meta\":{\"turns\":")
+    out.push_str(",\"_meta\":{\"turns\":")
     out.push_u64(m.turns)
     out.push_str(",\"epochs\":")
     out.push_u64(m.epochs)
@@ -655,6 +1188,8 @@ pub fn encode_prompt_result(m: redquill_swe_core.RunMetrics, guard_triggers: Vec
     out.push_u64(m.prompt_tokens)
     out.push_str(",\"cached_tokens\":")
     out.push_u64(m.cached_tokens)
+    out.push_str(",\"completion_tokens\":")
+    out.push_u64(m.completion_tokens)
     out.push_str(",\"cache_hit_pct\":")
     redquill_swe_core.push_f64_json(mut out, pct)
     out.push_str(",\"prefill_ms\":")
@@ -686,55 +1221,16 @@ priv fn make_acp_session_id(seq: u64) -> str needs { std.sys.Clock } {
     "sess_${ts}_${seq}"
 }
 
-priv fn replay_session_history(
-    session_id: str,
-    messages: Vec<redquill_swe_core.ChatMessage>,
-    send_line: str -> (),
-) {
-    for i in 0..messages.len() {
-        match messages[i] {
-            .User { content, images } => {
-                for j in 0..images.len() {
-                    let b64 = redquill_swe_core.strip_data_url_base64(images[j].data_url)
-                    let u = std.bytes.Bytes.with_capacity(b64.len() + 128)
-                    u.push_str("{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"image\",\"mimeType\":")
-                    std.json.push_str(mut u, images[j].mime)
-                    u.push_str(",\"data\":")
-                    std.json.push_str(mut u, b64)
-                    u.push_str("}}")
-                    let params = encode_session_update_params(session_id, u.to_str() ?? "{}")
-                    send_line(encode_rpc_notification("session/update", params))
-                }
-                if !content.is_empty() || images.is_empty() {
-                    let u = std.bytes.Bytes.with_capacity(content.len() + 96)
-                    u.push_str("{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":")
-                    std.json.push_str(mut u, content)
-                    u.push_str("}}")
-                    let params = encode_session_update_params(session_id, u.to_str() ?? "{}")
-                    send_line(encode_rpc_notification("session/update", params))
-                }
-            }
-            .Assistant { reasoning_content, content, .. } => {
-                if !reasoning_content.is_empty() {
-                    let u = std.bytes.Bytes.with_capacity(reasoning_content.len() + 96)
-                    u.push_str("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":")
-                    std.json.push_str(mut u, reasoning_content)
-                    u.push_str("}}")
-                    let params = encode_session_update_params(session_id, u.to_str() ?? "{}")
-                    send_line(encode_rpc_notification("session/update", params))
-                }
-                if !content.is_empty() {
-                    let u = std.bytes.Bytes.with_capacity(content.len() + 96)
-                    u.push_str("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":")
-                    std.json.push_str(mut u, content)
-                    u.push_str("}}")
-                    let params = encode_session_update_params(session_id, u.to_str() ?? "{}")
-                    send_line(encode_rpc_notification("session/update", params))
-                }
-            }
-            _ => {}
-        }
+priv fn encode_session_info_update(title: str, updated_at: str) -> str {
+    let u = std.bytes.Bytes.with_capacity(title.len() + updated_at.len() + 64)
+    u.push_str("{\"sessionUpdate\":\"session_info_update\",\"title\":")
+    std.json.push_str(mut u, title)
+    if !updated_at.is_empty() {
+        u.push_str(",\"updatedAt\":")
+        std.json.push_str(mut u, updated_at)
     }
+    u.push_byte('}')
+    u.to_str() ?? "{}"
 }
 
 @derive(Copy)
@@ -746,18 +1242,115 @@ pub enum PermissionChoice {
     Cancelled
 }
 
+priv struct PendingPermSlot {
+    raw_id: str
+    acp_id: str
+    path: str
+    line: Option<u64>
+    claimed: bool
+}
+
+priv fn record_replay_from_event(
+    mut replay: Vec<AcpReplayItem>,
+    tracker: AcpEventTracker,
+    ev: redquill_swe_core.AgentEvent,
+) {
+    match ev {
+        .ThinkingDelta { text, .. } => append_replay_thought(mut replay, text)
+        .ContentDelta { text, .. } => append_replay_message(mut replay, text)
+        .ToolCall { name, arguments, .. } => {
+            if !tracker.active_slots.is_empty() {
+                let slot = tracker.active_slots[tracker.active_slots.len() - 1]
+                replay.push(.ToolCall {
+                    tool_call_id: slot.acp_id.clone()
+                    name: name.clone()
+                    title: acp_tool_title(name, arguments)
+                    kind: acp_tool_kind(name)
+                    arguments: arguments.clone()
+                    path: slot.path.clone()
+                    line: slot.line
+                })
+            }
+        }
+        .ToolResult { id, name, is_error, output, spill_path, file_diff, .. } => {
+            let acp_id = id.clone()
+            let slot_path = ""
+            let slot_line: Option<u64> = .None
+            let i = tracker.active_slots.len()
+            while i > 0 {
+                i -= 1
+                if tracker.active_slots[i].result_claimed && tracker.active_slots[i].raw_id == id {
+                    acp_id = tracker.active_slots[i].acp_id.clone()
+                    slot_path = tracker.active_slots[i].path.clone()
+                    slot_line = tracker.active_slots[i].line
+                    break
+                }
+            }
+            let path = match file_diff {
+                .Some(fd) => if !fd.path.is_empty() { fd.path.clone() } else { slot_path }
+                .None => slot_path
+            }
+            let line: Option<u64> = match file_diff {
+                .Some(fd) => match first_diff_line(fd) {
+                    .Some(ln) => .Some(ln)
+                    .None => slot_line
+                }
+                .None => slot_line
+            }
+            replay.push(.ToolResult {
+                tool_call_id: acp_id
+                name: name.clone()
+                is_error
+                output: output.clone()
+                spill_path: spill_path.clone()
+                file_diff: redquill_swe_core.clone_file_diff_opt(file_diff)
+                path
+                line
+            })
+        }
+        _ => {}
+    }
+}
+
 priv fn run_acp_prompt(
-    mut sess: AgentSession,
-    mut policies: Map<str, bool>,
+    move entry: AcpSessionEntry,
     sid: str,
     prompt_text: str,
     images: Vec<redquill_swe_core.ImageAttachment>,
     auto_approve: bool,
     is_cancelled: str -> bool,
-    request_permission: (str, redquill_swe_core.ToolCallData) -> PermissionChoice,
+    request_permission: (str, redquill_swe_core.ToolCallData, str, Option<u64>) -> PermissionChoice,
     send_line: str -> (),
-) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
-    let tracker = AcpEventTracker.new(sess.cwd, sess.last_context_tokens)
+) -> (AcpSessionEntry, Result<str, str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let sess = entry.session
+    let policies = entry.tool_policies
+    let replay = entry.replay
+    let seen_ids = entry.seen_tool_call_ids
+    let tool_seq = entry.tool_call_seq
+    let title_user_set = entry.title_user_set
+    let updated_at = entry.updated_at
+    if !title_user_set && sess.title == "New session" {
+        let gen_title = auto_title_from_prompt(prompt_text)
+        if !gen_title.is_empty() {
+            sess.title = gen_title.clone()
+            updated_at = acp_now_iso8601()
+            let upd = encode_session_info_update(gen_title, updated_at)
+            send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, upd)))
+        }
+    }
+    replay.push(.UserPrompt {
+        text: prompt_text.clone()
+        images: redquill_swe_core.clone_image_attachments(images)
+    })
+    let tracker = AcpEventTracker.with_session(
+        sess.cwd,
+        sess.tool_ctx.cwd,
+        sess.last_context_tokens,
+        move seen_ids,
+        tool_seq,
+    )
+    let perm_slots: std.sync.Shared<std.sync.Mutex<Vec<PendingPermSlot>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move perm_slots)
     let max_ctx = sess.max_ctx
     let guards_seen: Vec<str> = []
     let sink = TraceSink.new(sess.cwd, sid)
@@ -766,12 +1359,32 @@ priv fn run_acp_prompt(
         images,
         { => is_cancelled(sid) },
         { _, tc =>
+            let (mapped_id, perm_path, perm_line): (str, str, Option<u64>) = perm_slots.with_mutex { mut slots =>
+                let found_id = tc.id.clone()
+                let found_path = ""
+                let found_line: Option<u64> = .None
+                for i in 0..slots.len() {
+                    if !slots[i].claimed && slots[i].raw_id == tc.id {
+                        slots[i].claimed = true
+                        found_id = slots[i].acp_id.clone()
+                        found_path = slots[i].path.clone()
+                        found_line = slots[i].line
+                        break
+                    }
+                }
+                (found_id, found_path, found_line)
+            }
+            let perm_tc = redquill_swe_core.ToolCallData {
+                id: mapped_id
+                name: tc.name.clone()
+                arguments: tc.arguments.clone()
+            }
             if auto_approve { return .Allow }
             if policies.lookup(tc.name) is .Some(allowed) {
                 if allowed { return .Allow }
                 return .Deny { reason: "always rejected by session policy" }
             }
-            match request_permission(sid, tc) {
+            match request_permission(sid, perm_tc, perm_path, perm_line) {
                 .AllowOnce => .Allow
                 .AllowAlways => {
                     policies.insert(tc.name.clone(), true)
@@ -782,7 +1395,7 @@ priv fn run_acp_prompt(
                     policies.insert(tc.name.clone(), false)
                     .Deny { reason: "always rejected by client" }
                 }
-                .Cancelled => .Deny { reason: "cancelled by client" }
+                .Cancelled => .Cancelled
             }
         },
     ) { ev =>
@@ -793,11 +1406,183 @@ priv fn run_acp_prompt(
         if encode_acp_event_update(sid, max_ctx, guards_seen, ev, mut tracker) is .Some(notif) {
             send_line(notif)
         }
+        if ev is .ToolCall { id, .. } {
+            if !tracker.active_slots.is_empty() {
+                let slot = tracker.active_slots[tracker.active_slots.len() - 1]
+                perm_slots.with_mutex { mut slots =>
+                    slots.push(PendingPermSlot {
+                        raw_id: id.clone()
+                        acp_id: slot.acp_id.clone()
+                        path: slot.path.clone()
+                        line: slot.line
+                        claimed: false
+                    })
+                }
+            }
+        }
+        record_replay_from_event(mut replay, tracker, ev)
+    }
+    updated_at = acp_now_iso8601()
+    if tracker.last_context_tokens > 0 {
+        sess.last_context_tokens = tracker.last_context_tokens
     }
     sink.flush(metrics) catch {
         TraceError { message } => std.sys.Stdio.eprintln("acp trace persistence error: ${message}")
     }
-    encode_prompt_result(metrics, guards_seen)
+    let next_entry = AcpSessionEntry {
+        session: sess
+        tool_policies: policies
+        replay
+        seen_tool_call_ids: tracker.seen_tool_call_ids
+        tool_call_seq: tracker.tool_call_seq
+        title_user_set
+        updated_at
+    }
+    save_acp_session(next_entry)
+    if metrics.outcome is .Error {
+        let msg = if metrics.final_text.is_empty() { "internal error during prompt execution" } else { metrics.final_text.clone() }
+        return (next_entry, .Err(msg))
+    }
+    (next_entry, .Ok(encode_prompt_result(metrics, tracker.last_finish_reason, guards_seen)))
+}
+
+priv fn find_persisted_session(state: AcpState, sid: str, preferred_cwd: Option<str>) -> Option<AcpSessionEntry> needs { std.sys.Fs } {
+    if preferred_cwd is .Some(dir) {
+        if load_acp_session_from_dir(dir, sid, state.config) is .Some(e) {
+            return .Some(e)
+        }
+    }
+    for i in 0..state.known_dirs.len() {
+        if load_acp_session_from_dir(state.known_dirs[i], sid, state.config) is .Some(e) {
+            return .Some(e)
+        }
+    }
+    if !state.config.cwd.is_empty() {
+        if load_acp_session_from_dir(state.config.cwd, sid, state.config) is .Some(e) {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn canonical_dir(dir: str) -> str needs { std.sys.Fs } {
+    std.path.resolve(dir) catch {
+        std.sys.IoError { .. } => std.path.normalize(dir)
+    }
+}
+
+priv fn encode_session_list_result(
+    state: AcpState,
+    cwd_filter: Option<str>,
+    cursor_offset: u64,
+) -> str needs { std.sys.Fs } {
+    let seen: Map<str, bool> = Map.new()
+    let items: Vec<AcpSessionSummary> = []
+    let mem_keys = state.sessions.keys()
+    for i in 0..mem_keys.len() {
+        let sid = mem_keys[i]
+        if (try state.sessions.get(sid)) is .Ok(entry) {
+            seen.insert(sid.clone(), true)
+            items.push(AcpSessionSummary {
+                session_id: sid.clone()
+                cwd: std.path.normalize(entry.session.cwd)
+                title: entry.session.title.clone()
+                updated_at: entry.updated_at.clone()
+            })
+        }
+    }
+    let scan_dirs: Vec<str> = []
+    if cwd_filter is .Some(d) {
+        scan_dirs.push(canonical_dir(d))
+    }
+    for i in 0..state.known_dirs.len() {
+        let nd = std.path.normalize(state.known_dirs[i])
+        let dup = for j in 0..scan_dirs.len() {
+            if scan_dirs[j] == nd { break true }
+        } else {
+            false
+        }
+        if !dup { scan_dirs.push(nd) }
+    }
+    for i in 0..scan_dirs.len() {
+        let found = list_acp_sessions_in_dir(scan_dirs[i])
+        for j in 0..found.len() {
+            if !seen.contains(found[j].session_id) {
+                seen.insert(found[j].session_id.clone(), true)
+                items.push(AcpSessionSummary {
+                    session_id: found[j].session_id.clone()
+                    cwd: found[j].cwd.clone()
+                    title: found[j].title.clone()
+                    updated_at: found[j].updated_at.clone()
+                })
+            }
+        }
+    }
+    let want_norm: Option<str> = match cwd_filter {
+        .Some(want) => .Some(canonical_dir(want))
+        .None => .None
+    }
+    let filtered: Vec<AcpSessionSummary> = []
+    for i in 0..items.len() {
+        let ok = match want_norm {
+            .Some(want) => canonical_dir(items[i].cwd) == want
+            .None => true
+        }
+        if ok {
+            filtered.push(AcpSessionSummary {
+                session_id: items[i].session_id.clone()
+                cwd: items[i].cwd.clone()
+                title: items[i].title.clone()
+                updated_at: items[i].updated_at.clone()
+            })
+        }
+    }
+    filtered.sort_by { a, b =>
+        if a.updated_at > b.updated_at {
+            Ordering.Less
+        } else if a.updated_at < b.updated_at {
+            Ordering.Greater
+        } else if a.session_id > b.session_id {
+            Ordering.Less
+        } else if a.session_id < b.session_id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let page_size: u64 = 50
+    let start = if cursor_offset > filtered.len() { filtered.len() } else { cursor_offset }
+    let end = if start + page_size < filtered.len() { start + page_size } else { filtered.len() }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"sessions\":[")
+    for i in start..end {
+        if i > start { out.push_byte(',') }
+        out.push_str("{\"sessionId\":")
+        std.json.push_str(mut out, filtered[i].session_id)
+        out.push_str(",\"cwd\":")
+        std.json.push_str(mut out, filtered[i].cwd)
+        out.push_str(",\"title\":")
+        std.json.push_str(mut out, filtered[i].title)
+        if !filtered[i].updated_at.is_empty() {
+            out.push_str(",\"updatedAt\":")
+            std.json.push_str(mut out, filtered[i].updated_at)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if end < filtered.len() {
+        out.push_str(",\"nextCursor\":")
+        std.json.push_str(mut out, "${end}")
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{\"sessions\":[]}"
+}
+
+priv fn is_rpc_response_message(root: std.json.Value) -> bool {
+    if !root.is_object() { return false }
+    if root.get_view("method").is_some() { return false }
+    if root.get_view("id").is_none() { return false }
+    root.get_view("result").is_some() || root.get_view("error").is_some()
 }
 
 pub fn handle_acp_message(
@@ -806,7 +1591,7 @@ pub fn handle_acp_message(
     is_cancelled: str -> bool,
     clear_cancel: str -> (),
     mark_cancel: str -> (),
-    request_permission: (str, redquill_swe_core.ToolCallData) -> PermissionChoice,
+    request_permission: (str, redquill_swe_core.ToolCallData, str, Option<u64>) -> PermissionChoice,
     send_line: str -> (),
 ) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let trimmed = raw_line.trim()
@@ -817,85 +1602,273 @@ pub fn handle_acp_message(
             return
         }
     }
-    let id_opt = parse_rpc_id(root)
+    if !root.is_object() {
+        send_line(encode_rpc_error(.Null, -32600, "invalid request: expected JSON object"))
+        return
+    }
+    let id_opt: Option<RpcId> = match parse_rpc_id_checked(root) {
+        .Valid { id } => .Some(id)
+        .Absent => .None
+        .Invalid => {
+            send_line(encode_rpc_error(.Null, -32600, "invalid request: 'id' must be string, integer, or null"))
+            return
+        }
+    }
+    if is_rpc_response_message(root) {
+        return
+    }
+    let err_id: RpcId = match id_opt {
+        .Some(id) => clone_rpc_id(id)
+        .None => .Null
+    }
+    let version_ok = json_str_field(root, "jsonrpc") is .Some("2.0")
+    if !version_ok {
+        send_line(encode_rpc_error(err_id, -32600, "invalid request: missing or invalid 'jsonrpc' version (expected \"2.0\")"))
+        return
+    }
     let .Some(method) = json_str_field(root, "method") else {
+        send_line(encode_rpc_error(err_id, -32600, "invalid request: missing string 'method'"))
+        return
+    }
+    if method.is_empty() {
+        send_line(encode_rpc_error(err_id, -32600, "invalid request: 'method' must not be empty"))
+        return
+    }
+    if root.get_view("params") is .Some(pv) {
+        if !pv.is_object() && !pv.is_null() {
+            if id_opt is .Some(id) {
+                send_line(encode_rpc_error(id, -32602, "invalid params: expected JSON object"))
+            }
+            return
+        }
+    }
+    if !state.initialized && method != "initialize" {
         if id_opt is .Some(id) {
-            send_line(encode_rpc_error(id, -32600, "invalid request: missing method"))
+            send_line(encode_rpc_error(id, -32600, "invalid request: server not initialized; call 'initialize' first"))
         }
         return
     }
-    let has_params = root.get_view("params").is_some()
     match method {
         "initialize" => {
+            let .Some(p) = root.get_view("params") else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
+                return
+            }
+            if !p.is_object() {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid params: expected JSON object")) }
+                return
+            }
+            let .Some(proto_ver) = parse_protocol_version(p) else {
+                if id_opt is .Some(id) {
+                    send_line(encode_rpc_error(id, -32602, "missing or invalid 'protocolVersion'; expected integer 0..=65535"))
+                }
+                return
+            }
             state.initialized = true
             if id_opt is .Some(id) {
-                send_line(encode_rpc_result(id, encode_initialize_result(state.config)))
+                send_line(encode_rpc_result(id, encode_initialize_result(proto_ver)))
+            }
+        }
+        "authenticate" => {
+            let .Some(p) = root.get_view("params") else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
+                return
+            }
+            if !p.is_object() {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid params: expected JSON object")) }
+                return
+            }
+            let method_id = match require_non_empty_str_field(p, "methodId") {
+                .Ok(m) => m
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
+            }
+            if id_opt is .Some(id) {
+                send_line(encode_rpc_error(id, -32602, "unknown auth methodId '${method_id}'; no authentication methods are configured"))
             }
         }
         "session/new" => {
-            let cwd = state.config.cwd.clone()
-            let model = state.config.model.clone()
-            let effort = state.config.effort
-            let edit_mode = state.config.edit_mode
-            if root.get_view("params") is .Some(p) {
-                if json_str_field(p, "cwd") is .Some(c) && !c.is_empty() { cwd = c }
-                if json_str_field(p, "model") is .Some(m) && !m.is_empty() { model = m }
-                if json_str_field(p, "mode") is .Some(md) {
-                    if redquill_swe_core.EditMode.parse(md) is .Some(parsed_mode) { edit_mode = parsed_mode }
+            let .Some(p) = root.get_view("params") else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
+                return
+            }
+            if !p.is_object() {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid params: expected JSON object")) }
+                return
+            }
+            let cwd = match require_non_empty_str_field(p, "cwd") {
+                .Ok(c) => c
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
                 }
-                if p.get_view("effort") is .Some(ev) {
-                    if parse_speed_value(ev) is .Some(pe) { effort = pe }
-                }
+            }
+            if !is_absolute_path(cwd) {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid 'cwd': must be an absolute path")) }
+                return
+            }
+            if validate_mcp_servers(p, true) is .Err(msg) {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                return
             }
             let sid = make_acp_session_id(state.next_session_seq)
             state.next_session_seq += 1
             let cfg = redquill_swe_core.RunConfig {
                 task: ""
                 base_url: state.config.base_url.clone()
-                model
-                effort
+                model: state.config.model.clone()
+                effort: state.config.effort
                 temperature: state.config.temperature
                 top_p: state.config.top_p
                 seed: state.config.seed
                 max_turns: state.config.max_turns
                 max_ctx: state.config.max_ctx
-                edit_mode
+                edit_mode: state.config.edit_mode
                 kv_drop: state.config.kv_drop
                 kv_drop_threshold: state.config.kv_drop_threshold
                 cwd
             }
             let sess = AgentSession.new(sid, cfg)
-            let meta = encode_session_meta(sid, sess)
-            state.sessions.insert(sid, AcpSessionEntry { session: sess, tool_policies: Map.new() })
-            if id_opt is .Some(id) {
-                send_line(encode_rpc_result(id, meta))
+            remember_dir(mut state, sess.cwd)
+            let res_json = encode_new_session_result(sid, sess)
+            let entry = AcpSessionEntry {
+                session: sess
+                tool_policies: Map.new()
+                replay: []
+                seen_tool_call_ids: Map.new()
+                tool_call_seq: 0
+                title_user_set: false
+                updated_at: acp_now_iso8601()
             }
-        }
-        "session/resume" | "session/load" => {
-            let sid = if root.get_view("params") is .Some(p) { json_str_field(p, "sessionId") ?? "" } else { "" }
-            let .Some(entry) = state.sessions.remove(sid) else {
-                if id_opt is .Some(id) {
-                    send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'"))
-                }
-                return
-            }
-            if method == "session/load" {
-                replay_session_history(sid, entry.session.messages, send_line)
-            }
-            let meta = encode_session_meta(sid, entry.session)
+            save_acp_session(entry)
             state.sessions.insert(sid, move entry)
             if id_opt is .Some(id) {
-                send_line(encode_rpc_result(id, meta))
+                send_line(encode_rpc_result(id, res_json))
             }
         }
-        "session/set_mode" => {
-            if !has_params {
+        "session/list" => {
+            let cwd_filter: Option<str> = .None
+            let cursor_offset: u64 = 0
+            if root.get_view("params") is .Some(p) && p.is_object() {
+                if p.get_view("cwd") is .Some(cv) && !cv.is_null() {
+                    let .Some(c) = cv.as_str() else {
+                        if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid 'cwd'; expected string")) }
+                        return
+                    }
+                    if !is_absolute_path(c) {
+                        if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid 'cwd': must be an absolute path")) }
+                        return
+                    }
+                    remember_dir(mut state, c)
+                    cwd_filter = .Some(c)
+                }
+                if p.get_view("cursor") is .Some(curv) && !curv.is_null() {
+                    let .Some(cur_s) = curv.as_str() else {
+                        if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid 'cursor'; expected string")) }
+                        return
+                    }
+                    if !cur_s.is_empty() {
+                        let parsed = std.num.parse_u64(cur_s) catch {
+                            std.Malformed { .. } => {
+                                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid 'cursor' '${cur_s}'")) }
+                                return
+                            }
+                            std.Overflow => {
+                                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid 'cursor' '${cur_s}'")) }
+                                return
+                            }
+                        }
+                        cursor_offset = parsed
+                    }
+                }
+            }
+            if id_opt is .Some(id) {
+                send_line(encode_rpc_result(id, encode_session_list_result(state, cwd_filter, cursor_offset)))
+            }
+        }
+        "session/load" | "session/resume" => {
+            let .Some(p) = root.get_view("params") else {
                 if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
                 return
             }
-            let .Some(p) = root.get_view("params") else { return }
-            let sid = json_str_field(p, "sessionId") ?? ""
-            let mode_raw = json_str_field(p, "modeId") ?? (json_str_field(p, "mode") ?? "")
+            if !p.is_object() {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid params: expected JSON object")) }
+                return
+            }
+            let sid = match require_non_empty_str_field(p, "sessionId") {
+                .Ok(s) => s
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
+            }
+            let cwd = match require_non_empty_str_field(p, "cwd") {
+                .Ok(c) => c
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
+            }
+            if !is_absolute_path(cwd) {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid 'cwd': must be an absolute path")) }
+                return
+            }
+            let require_mcp = method == "session/load"
+            if validate_mcp_servers(p, require_mcp) is .Err(msg) {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                return
+            }
+            remember_dir(mut state, cwd)
+            let entry_opt: Option<AcpSessionEntry> = match state.sessions.remove(sid) {
+                .Some(e) => .Some(e)
+                .None => find_persisted_session(state, sid, .Some(cwd.clone()))
+            }
+            let .Some(entry) = entry_opt else {
+                if id_opt is .Some(id) {
+                    send_line(encode_unknown_session_error(id, sid))
+                }
+                return
+            }
+            let norm_new = canonical_dir(cwd)
+            if canonical_dir(entry.session.cwd) != norm_new {
+                entry.session.set_cwd(norm_new)
+                save_acp_session(entry)
+            }
+            remember_dir(mut state, entry.session.cwd)
+            if method == "session/load" {
+                replay_acp_entry(sid, entry, send_line)
+            }
+            let res_json = encode_session_state_result(entry.session)
+            state.sessions.insert(sid, move entry)
+            if id_opt is .Some(id) {
+                send_line(encode_rpc_result(id, res_json))
+            }
+        }
+        "session/set_mode" => {
+            let .Some(p) = root.get_view("params") else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
+                return
+            }
+            if !p.is_object() {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid params: expected JSON object")) }
+                return
+            }
+            let sid = match require_non_empty_str_field(p, "sessionId") {
+                .Ok(s) => s
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
+            }
+            let mode_raw = match require_non_empty_str_field(p, "modeId") {
+                .Ok(m) => m
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
+            }
             let .Some(mode) = redquill_swe_core.EditMode.parse(mode_raw) else {
                 if id_opt is .Some(id) {
                     send_line(encode_rpc_error(id, -32602, "invalid modeId '${mode_raw}'; expected hashline or str_replace"))
@@ -903,31 +1876,17 @@ pub fn handle_acp_message(
                 return
             }
             let .Some(entry) = state.sessions.remove(sid) else {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'")) }
+                if id_opt is .Some(id) { send_line(encode_unknown_session_error(id, sid)) }
                 return
             }
             entry.session.set_edit_mode(mode)
+            entry.updated_at = acp_now_iso8601()
             let upd = "{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"${mode.as_str()}\"}"
             send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, upd)))
-            state.sessions.insert(sid, move entry)
-            if id_opt is .Some(id) { send_line(encode_rpc_result(id, "{}")) }
-        }
-        "session/set_model" => {
-            let .Some(p) = root.get_view("params") else {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
-                return
-            }
-            let sid = json_str_field(p, "sessionId") ?? ""
-            let model = json_str_field(p, "modelId") ?? (json_str_field(p, "model") ?? "")
-            if model.is_empty() {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing modelId")) }
-                return
-            }
-            let .Some(entry) = state.sessions.remove(sid) else {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'")) }
-                return
-            }
-            entry.session.set_model(model)
+            let opts = encode_config_options(entry.session.model, entry.session.effort, entry.session.edit_mode)
+            let cfg_upd = "{\"sessionUpdate\":\"config_option_update\",\"configOptions\":${opts}}"
+            send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, cfg_upd)))
+            save_acp_session(entry)
             state.sessions.insert(sid, move entry)
             if id_opt is .Some(id) { send_line(encode_rpc_result(id, "{}")) }
         }
@@ -936,16 +1895,45 @@ pub fn handle_acp_message(
                 if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
                 return
             }
-            let sid = json_str_field(p, "sessionId") ?? ""
-            let config_id = json_str_field(p, "configId") ?? ""
+            if !p.is_object() {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid params: expected JSON object")) }
+                return
+            }
+            let sid = match require_non_empty_str_field(p, "sessionId") {
+                .Ok(s) => s
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
+            }
+            let config_id = match require_non_empty_str_field(p, "configId") {
+                .Ok(c) => c
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
+            }
+            if json_str_field(p, "type") is .Some(t) {
+                if t == "boolean" {
+                    if id_opt is .Some(id) {
+                        send_line(encode_rpc_error(id, -32602, "boolean config options are not supported"))
+                    }
+                    return
+                }
+            }
             let .Some(val) = p.get_view("value") else {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing value")) }
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing required parameter 'value'")) }
+                return
+            }
+            if val.as_str().is_none() {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid 'value'; expected string value ID")) }
                 return
             }
             let .Some(entry) = state.sessions.remove(sid) else {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'")) }
+                if id_opt is .Some(id) { send_line(encode_unknown_session_error(id, sid)) }
                 return
             }
+            let mode_changed = false
             if config_id == "model" {
                 let model_raw = val.as_str() ?? ""
                 let model_trimmed = model_raw.trim()
@@ -955,29 +1943,36 @@ pub fn handle_acp_message(
                     return
                 }
                 entry.session.set_model(model_trimmed)
-            } else if config_id == "speed" || config_id == "reasoning_effort" || config_id == "effort" {
+            } else if config_id == "speed" {
                 let .Some(eff) = parse_speed_value(val) else {
                     state.sessions.insert(sid, move entry)
-                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid speed/effort value")) }
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid speed value; expected numeric string in 0.0..=1.0")) }
                     return
                 }
                 entry.session.set_effort(eff)
-            } else if config_id == "edit_mode" || config_id == "mode" {
+            } else if config_id == "edit_mode" {
                 let mode_str = val.as_str() ?? ""
                 let .Some(mode) = redquill_swe_core.EditMode.parse(mode_str) else {
                     state.sessions.insert(sid, move entry)
-                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid edit_mode '${mode_str}'")) }
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid edit_mode '${mode_str}'; expected hashline or str_replace")) }
                     return
                 }
                 entry.session.set_edit_mode(mode)
+                mode_changed = true
             } else {
                 state.sessions.insert(sid, move entry)
                 if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "unknown configId '${config_id}'")) }
                 return
             }
+            entry.updated_at = acp_now_iso8601()
+            if mode_changed {
+                let m_upd = "{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"${entry.session.edit_mode.as_str()}\"}"
+                send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, m_upd)))
+            }
             let opts = encode_config_options(entry.session.model, entry.session.effort, entry.session.edit_mode)
             let upd = "{\"sessionUpdate\":\"config_option_update\",\"configOptions\":${opts}}"
             send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, upd)))
+            save_acp_session(entry)
             state.sessions.insert(sid, move entry)
             if id_opt is .Some(id) {
                 send_line(encode_rpc_result(id, "{\"configOptions\":${opts}}"))
@@ -988,19 +1983,47 @@ pub fn handle_acp_message(
                 if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
                 return
             }
-            let sid = json_str_field(p, "sessionId") ?? ""
-            let title = json_str_field(p, "title") ?? ""
-            let .Some(entry) = state.sessions.remove(sid) else {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'")) }
+            if !p.is_object() {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid params: expected JSON object")) }
+                return
+            }
+            let sid = match require_non_empty_str_field(p, "sessionId") {
+                .Ok(s) => s
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
+            }
+            let raw_title = match require_non_empty_str_field(p, "title") {
+                .Ok(t) => t
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
+            }
+            let title = normalize_title(raw_title)
+            if title.is_empty() {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid 'title'; must not be empty after normalization")) }
+                return
+            }
+            let was_active = state.sessions.contains(sid)
+            let entry_opt: Option<AcpSessionEntry> = match state.sessions.remove(sid) {
+                .Some(e) => .Some(e)
+                .None => find_persisted_session(state, sid, .None)
+            }
+            let .Some(entry) = entry_opt else {
+                if id_opt is .Some(id) { send_line(encode_unknown_session_error(id, sid)) }
                 return
             }
             entry.session.title = title.clone()
-            let u = std.bytes.Bytes.with_capacity(title.len() + 64)
-            u.push_str("{\"sessionUpdate\":\"session_info_update\",\"title\":")
-            std.json.push_str(mut u, title)
-            u.push_byte('}')
-            send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, u.to_str() ?? "{}")))
-            state.sessions.insert(sid, move entry)
+            entry.title_user_set = true
+            entry.updated_at = acp_now_iso8601()
+            save_acp_session(entry)
+            if was_active {
+                let upd = encode_session_info_update(title, entry.updated_at)
+                send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, upd)))
+                state.sessions.insert(sid, move entry)
+            }
             if id_opt is .Some(id) {
                 let res = std.bytes.Bytes.with_capacity(title.len() + 24)
                 res.push_str("{\"title\":")
@@ -1010,15 +2033,40 @@ pub fn handle_acp_message(
             }
         }
         "session/cancel" => {
-            let sid = if root.get_view("params") is .Some(p) { json_str_field(p, "sessionId") ?? "" } else { "" }
-            if !sid.is_empty() { mark_cancel(sid) }
-            if id_opt is .Some(id) { send_line(encode_rpc_result(id, "{}")) }
+            if id_opt is .Some(id) {
+                send_line(encode_rpc_error(id, -32600, "session/cancel is a notification and must not include an id"))
+                return
+            }
+            if root.get_view("params") is .Some(p) {
+                if json_str_field(p, "sessionId") is .Some(sid) && !sid.is_empty() {
+                    mark_cancel(sid)
+                }
+            }
+        }
+        "$/cancel_request" => {
+            if id_opt is .Some(id) {
+                send_line(encode_rpc_error(id, -32600, "$/cancel_request is a notification and must not include an id"))
+            }
         }
         "session/close" => {
-            let sid = if root.get_view("params") is .Some(p) { json_str_field(p, "sessionId") ?? "" } else { "" }
-            if !sid.is_empty() {
-                mark_cancel(sid)
-                let _ = state.sessions.remove(sid)
+            let .Some(p) = root.get_view("params") else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
+                return
+            }
+            if !p.is_object() {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid params: expected JSON object")) }
+                return
+            }
+            let sid = match require_non_empty_str_field(p, "sessionId") {
+                .Ok(s) => s
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
+            }
+            mark_cancel(sid)
+            if state.sessions.remove(sid) is .Some(entry) {
+                save_acp_session(entry)
             }
             if id_opt is .Some(id) { send_line(encode_rpc_result(id, "{}")) }
         }
@@ -1027,7 +2075,17 @@ pub fn handle_acp_message(
                 if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
                 return
             }
-            let sid = json_str_field(p, "sessionId") ?? ""
+            if !p.is_object() {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid params: expected JSON object")) }
+                return
+            }
+            let sid = match require_non_empty_str_field(p, "sessionId") {
+                .Ok(s) => s
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
+            }
             let prompt_input = match extract_prompt_input(p) {
                 .Ok(pi) => pi
                 .Err(msg) => {
@@ -1036,15 +2094,12 @@ pub fn handle_acp_message(
                 }
             }
             let .Some(entry) = state.sessions.remove(sid) else {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'")) }
+                if id_opt is .Some(id) { send_line(encode_unknown_session_error(id, sid)) }
                 return
             }
             clear_cancel(sid)
-            let sess = entry.session
-            let policies = entry.tool_policies
-            let res_json = run_acp_prompt(
-                mut sess,
-                mut policies,
+            let (next_entry, res) = run_acp_prompt(
+                move entry,
                 sid,
                 prompt_input.text,
                 prompt_input.images,
@@ -1053,9 +2108,12 @@ pub fn handle_acp_message(
                 request_permission,
                 send_line,
             )
-            state.sessions.insert(sid, AcpSessionEntry { session: sess, tool_policies: policies })
+            state.sessions.insert(sid, move next_entry)
             if id_opt is .Some(id) {
-                send_line(encode_rpc_result(id, res_json))
+                match res {
+                    .Ok(res_json) => send_line(encode_rpc_result(id, res_json))
+                    .Err(err_msg) => send_line(encode_rpc_error(id, -32603, err_msg))
+                }
             }
         }
         _ => {
@@ -1064,6 +2122,17 @@ pub fn handle_acp_message(
             }
         }
     }
+}
+
+priv struct QueuedRpc {
+    seq: u64
+    line: str
+}
+
+priv struct CancelTracker {
+    cancel_seq: Map<str, u64>
+    active_prompt_sid: str
+    active_prompt_id: Option<RpcId>
 }
 
 priv fn write_acp_stdout_line(out_lock: std.sync.Shared<std.sync.Mutex<u64>>, line: str) needs { std.sys.Stdio } {
@@ -1077,23 +2146,28 @@ priv fn write_acp_stdout_line(out_lock: std.sync.Shared<std.sync.Mutex<u64>>, li
 }
 
 pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
-    let cancel_map: std.sync.Shared<std.sync.Mutex<Map<str, bool>>> = std.sync.Shared.new_mutex(Map.new())
+    let cancel_state: std.sync.Shared<std.sync.Mutex<CancelTracker>> = std.sync.Shared.new_mutex(CancelTracker {
+        cancel_seq: Map.new()
+        active_prompt_sid: ""
+        active_prompt_id: .None
+    })
     let out_lock: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
-    let req_ch: std.sync.Channel<str> = std.sync.Channel.new(0)
+    let req_ch: std.sync.Channel<QueuedRpc> = std.sync.Channel.new(0)
     let perm_ch: std.sync.Channel<str> = std.sync.Channel.new(0)
-    defer std.sync.Shared.release_mutex(move cancel_map)
+    defer std.sync.Shared.release_mutex(move cancel_state)
     defer std.sync.Shared.release_mutex(move out_lock)
     defer std.sync.Channel.release(move req_ch)
     defer std.sync.Channel.release(move perm_ch)
     scope {
         let reader_task = fork {
-            let reader_cancel = cancel_map.share()
+            let reader_cancel = cancel_state.share()
             let reader_req_sink = req_ch.sink()
             let reader_perm_sink = perm_ch.sink()
             defer std.sync.Shared.release_mutex(move reader_cancel)
             defer std.sync.Sink.release(move reader_req_sink)
             defer std.sync.Sink.release(move reader_perm_sink)
             let lr = std.io.StdinLineReader.new(std.io.Options.bounded(32 * 1024 * 1024))
+            let msg_seq: u64 = 0
             loop {
                 let line_opt = lr.next_line() catch {
                     std.sys.IoError { path, .. } => {
@@ -1112,64 +2186,106 @@ pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.
                 let .Some(line) = line_opt else { break }
                 let trimmed = line.trim()
                 if trimmed.is_empty() { continue }
+                msg_seq += 1
+                let cur_seq = msg_seq
                 let parsed_res = try std.json.Value.parse(trimmed)
-                if parsed_res is .Ok(root) {
-                    if json_str_field(root, "method") is .Some(m) {
-                        if m == "session/cancel" {
-                            if root.get_view("params") is .Some(p) {
-                                if json_str_field(p, "sessionId") is .Some(sid) && !sid.is_empty() {
-                                    reader_cancel.with_mutex { mut cm =>
-                                        cm.insert(sid, true)
+                if parsed_res is .Ok(root) && root.is_object() {
+                    if is_rpc_response_message(root) {
+                        let _ = reader_perm_sink.send(trimmed)
+                    } else if json_str_field(root, "jsonrpc") is .Some("2.0") && root.get_view("id").is_none() && json_str_field(root, "method") is .Some("session/cancel") {
+                        let cancel_sid = ""
+                        if root.get_view("params") is .Some(p) && p.is_object() {
+                            if json_str_field(p, "sessionId") is .Some(sid) && !sid.is_empty() {
+                                cancel_sid = sid.clone()
+                                reader_cancel.with_mutex { mut ct =>
+                                    ct.cancel_seq.insert(sid, cur_seq)
+                                }
+                            }
+                        }
+                        if !cancel_sid.is_empty() {
+                            let _ = reader_perm_sink.send("__cancel__:${cancel_sid}")
+                        }
+                    } else if json_str_field(root, "jsonrpc") is .Some("2.0") && root.get_view("id").is_none() && json_str_field(root, "method") is .Some("$/cancel_request") {
+                        let matched_sid = ""
+                        if root.get_view("params") is .Some(p) && p.is_object() {
+                            if p.get_view("requestId") is .Some(rv) {
+                                if parse_rpc_id_value(rv) is .Some(target_id) {
+                                    reader_cancel.with_mutex { mut ct =>
+                                        if ct.active_prompt_id is .Some(active_id) && rpc_id_eq(active_id, target_id) && !ct.active_prompt_sid.is_empty() {
+                                            let active_sid = ct.active_prompt_sid.clone()
+                                            ct.cancel_seq.insert(active_sid.clone(), cur_seq)
+                                            matched_sid = active_sid
+                                        }
                                     }
                                 }
                             }
-                            if root.get_view("id").is_some() {
-                                let _ = reader_req_sink.send(trimmed)
-                            }
-                        } else {
-                            let _ = reader_req_sink.send(trimmed)
                         }
-                    } else if root.get_view("id").is_some() {
-                        let _ = reader_perm_sink.send(trimmed)
+                        if !matched_sid.is_empty() {
+                            let _ = reader_perm_sink.send("__cancel__:${matched_sid}")
+                        }
                     } else {
-                        let _ = reader_req_sink.send(trimmed)
+                        let _ = reader_req_sink.send(QueuedRpc { seq: cur_seq, line: trimmed })
                     }
                 } else {
-                    let _ = reader_req_sink.send(trimmed)
+                    let _ = reader_req_sink.send(QueuedRpc { seq: cur_seq, line: trimmed })
                 }
             }
         }
         let state = AcpState.new(move cfg)
         let next_req_id: i64 = 1
         loop {
-            let line = req_ch.recv() catch {
+            let queued = req_ch.recv() catch {
                 std.sync.ChannelClosed => break
+            }
+            let prompt_seq = queued.seq
+            let tracked_prompt = false
+            if (try std.json.Value.parse(queued.line)) is .Ok(root) && root.is_object() {
+                if json_str_field(root, "method") is .Some("session/prompt") {
+                    if root.get_view("params") is .Some(p) && p.is_object() {
+                        if json_str_field(p, "sessionId") is .Some(psid) && !psid.is_empty() {
+                            let pid_opt = parse_rpc_id(root)
+                            cancel_state.with_mutex { mut ct =>
+                                ct.active_prompt_sid = psid
+                                ct.active_prompt_id = pid_opt
+                            }
+                            tracked_prompt = true
+                        }
+                    }
+                }
             }
             handle_acp_message(
                 mut state,
-                line,
+                queued.line,
                 { sid =>
-                    cancel_map.with_mutex { mut cm =>
-                        cm.lookup(sid) ?? false
+                    cancel_state.with_mutex { mut ct =>
+                        (ct.cancel_seq.lookup(sid) ?? 0) > prompt_seq
                     }
                 },
+                { _ => () },
                 { sid =>
-                    cancel_map.with_mutex { mut cm =>
-                        cm.insert(sid.clone(), false)
+                    cancel_state.with_mutex { mut ct =>
+                        let prev = ct.cancel_seq.lookup(sid) ?? 0
+                        let next_v = if prev > prompt_seq { prev } else { prompt_seq + 1 }
+                        ct.cancel_seq.insert(sid.clone(), next_v)
                     }
                 },
-                { sid =>
-                    cancel_map.with_mutex { mut cm =>
-                        cm.insert(sid.clone(), true)
+                { sid, tc, perm_path, perm_line =>
+                    let already_cancelled = cancel_state.with_mutex { mut ct =>
+                        (ct.cancel_seq.lookup(sid) ?? 0) > prompt_seq
                     }
-                },
-                { sid, tc =>
+                    if already_cancelled { return .Cancelled }
                     let req_id = next_req_id
                     next_req_id += 1
-                    write_acp_stdout_line(out_lock, encode_permission_request(req_id, sid, tc))
+                    write_acp_stdout_line(out_lock, encode_permission_request(req_id, sid, tc, perm_path, perm_line))
                     loop {
                         let resp_line = perm_ch.recv() catch {
                             std.sync.ChannelClosed => return .Cancelled
+                        }
+                        let now_cancelled = cancel_state.with_mutex { mut ct =>
+                            (ct.cancel_seq.lookup(sid) ?? 0) > prompt_seq
+                        }
+                        if now_cancelled {
+                            return .Cancelled
                         }
                         if parse_permission_response(resp_line, req_id) is .Some(choice) {
                             match choice {
@@ -1186,6 +2302,12 @@ pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.
                     write_acp_stdout_line(out_lock, out_line)
                 },
             )
+            if tracked_prompt {
+                cancel_state.with_mutex { mut ct =>
+                    ct.active_prompt_sid = ""
+                    ct.active_prompt_id = .None
+                }
+            }
         }
         std.tasks.Task.join_ok(move reader_task)
     }
