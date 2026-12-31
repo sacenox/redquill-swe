@@ -1,5 +1,17 @@
 namespace redquill_swe_core
 
+const THINKING_NGRAM_LEN: u64 = 10
+const THINKING_MIN_REPEAT_CHARS: u64 = 4000
+const THINKING_REPEAT_LIMIT: u64 = 5
+
+@derive(Copy, Eq)
+priv enum SpanState {
+    Prose
+    Backtick
+    DoubleQuote
+    SingleQuote
+}
+
 pub enum ThinkingVerdict {
     Continue
     Abort { reason: str }
@@ -8,18 +20,30 @@ pub enum ThinkingVerdict {
 pub struct ThinkingGovernor {
     max_chars: u64
     repeat_limit: u64
+    min_repeat_chars: u64
     total_chars: u64
+    span: SpanState
+    escaped: bool
+    prev_was_word: bool
     pending_word: std.bytes.Bytes
     recent_words: Vec<str>
     ngram_counts: Map<str, u64>
     tail_buf: std.bytes.Bytes
 }
 
-pub fn ThinkingGovernor.new(max_chars: u64, repeat_limit: u64 = 4) -> ThinkingGovernor {
+pub fn ThinkingGovernor.new(
+    max_chars: u64,
+    repeat_limit: u64 = THINKING_REPEAT_LIMIT,
+    min_repeat_chars: u64 = THINKING_MIN_REPEAT_CHARS,
+) -> ThinkingGovernor {
     ThinkingGovernor {
         max_chars
         repeat_limit
+        min_repeat_chars
         total_chars: 0
+        span: .Prose
+        escaped: false
+        prev_was_word: false
         pending_word: std.bytes.Bytes.with_capacity(32)
         recent_words: []
         ngram_counts: Map.new()
@@ -38,9 +62,9 @@ priv fn push_completed_word(mut g: ThinkingGovernor) -> ThinkingVerdict {
     let w = std.text.ascii_lower_str(g.pending_word.to_str() ?? "")
     g.pending_word.clear()
     g.recent_words.push(w)
-    if g.recent_words.len() < 6 { return .Continue }
-    let start = g.recent_words.len() - 6
-    let ng = std.bytes.Bytes.with_capacity(64)
+    if g.recent_words.len() < THINKING_NGRAM_LEN { return .Continue }
+    let start = g.recent_words.len() - THINKING_NGRAM_LEN
+    let ng = std.bytes.Bytes.with_capacity(96)
     for i in start..g.recent_words.len() {
         if i > start { ng.push_byte(' ') }
         ng.push_str(g.recent_words[i])
@@ -49,8 +73,8 @@ priv fn push_completed_word(mut g: ThinkingGovernor) -> ThinkingVerdict {
     let prev = g.ngram_counts.lookup(key) ?? 0
     let next = prev + 1
     g.ngram_counts.insert(move key, next)
-    if next >= g.repeat_limit {
-        return .Abort { reason: "repeated 6-gram in reasoning (${next}x)" }
+    if g.total_chars >= g.min_repeat_chars && next >= g.repeat_limit {
+        return .Abort { reason: "repeated ${THINKING_NGRAM_LEN}-gram in reasoning (${next}x at ${g.total_chars} chars)" }
     }
     .Continue
 }
@@ -77,12 +101,63 @@ pub fn ThinkingGovernor.feed(mut g: ThinkingGovernor, delta: str) -> ThinkingVer
     }
     for i in 0..delta.len() {
         let b = delta.byte(i)
-        g.tail_buf.push_byte(b)
-        if is_word_byte(b) {
-            g.pending_word.push_byte(b)
-        } else {
-            let v = push_completed_word(mut g)
-            if v is .Abort { .. } { return v }
+        match g.span {
+            .Backtick => {
+                if b == '`' {
+                    g.span = .Prose
+                    g.prev_was_word = false
+                }
+            }
+            .DoubleQuote => {
+                if g.escaped {
+                    g.escaped = false
+                } else if b == '\\' {
+                    g.escaped = true
+                } else if b == '"' || b == '\n' {
+                    g.span = .Prose
+                    g.prev_was_word = false
+                }
+            }
+            .SingleQuote => {
+                if g.escaped {
+                    g.escaped = false
+                } else if b == '\\' {
+                    g.escaped = true
+                } else if b == '\'' || b == '\n' {
+                    g.span = .Prose
+                    g.prev_was_word = false
+                }
+            }
+            .Prose => {
+                if b == '`' {
+                    let v = push_completed_word(mut g)
+                    if v is .Abort { .. } { return v }
+                    g.span = .Backtick
+                    g.prev_was_word = false
+                } else if b == '"' {
+                    let v = push_completed_word(mut g)
+                    if v is .Abort { .. } { return v }
+                    g.span = .DoubleQuote
+                    g.escaped = false
+                    g.prev_was_word = false
+                } else if b == '\'' && !g.prev_was_word {
+                    let v = push_completed_word(mut g)
+                    if v is .Abort { .. } { return v }
+                    g.span = .SingleQuote
+                    g.escaped = false
+                    g.prev_was_word = false
+                } else {
+                    g.tail_buf.push_byte(b)
+                    if is_word_byte(b) {
+                        g.pending_word.push_byte(b)
+                        g.prev_was_word = true
+                    } else {
+                        let v = push_completed_word(mut g)
+                        if v is .Abort { .. } { return v }
+                        g.prev_was_word = false
+                    }
+                }
+            }
         }
     }
     if g.tail_buf.len() > 384 {
@@ -92,8 +167,8 @@ pub fn ThinkingGovernor.feed(mut g: ThinkingGovernor, delta: str) -> ThinkingVer
         trimmed.push_bytes(raw[keep_from..])
         g.tail_buf = trimmed
     }
-    if has_triple_suffix_repeat(g.tail_buf, 32) {
-        return .Abort { reason: "consecutive 32-byte repetition loop in reasoning" }
+    if g.total_chars >= g.min_repeat_chars && has_triple_suffix_repeat(g.tail_buf, 48) {
+        return .Abort { reason: "consecutive 48-byte repetition loop in reasoning" }
     }
     .Continue
 }

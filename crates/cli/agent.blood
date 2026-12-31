@@ -218,6 +218,77 @@ priv fn execute_approved_batch(
                     bash_command: batch_out[k].bash_command.clone()
                 })
             }
+        } else if calls[i].name == "edit" {
+            let run_start = i
+            let seen_paths: Map<str, bool> = Map.new()
+            while i < calls.len() && calls[i].name == "edit" {
+                let .Some(abs_path) = redquill_swe_tools.edit_call_resolved_path(tool_ctx.cwd, calls[i].arguments) else {
+                    if i == run_start { i += 1 }
+                    break
+                }
+                if seen_paths.contains(abs_path) {
+                    break
+                }
+                seen_paths.insert(abs_path, true)
+                i += 1
+            }
+            let approved_calls: Vec<redquill_swe_core.ToolCallData> = []
+            let slot_approved: Vec<bool> = []
+            let deny_reasons: Vec<str> = []
+            for k in run_start..i {
+                let tc = calls[k]
+                let approval = approve_tool(turn, redquill_swe_core.ToolCallData {
+                    id: tc.id.clone()
+                    name: tc.name.clone()
+                    arguments: tc.arguments.clone()
+                })
+                if is_cancelled() {
+                    return (results, true)
+                }
+                match approval {
+                    .Allow => {
+                        slot_approved.push(true)
+                        deny_reasons.push("")
+                        approved_calls.push(redquill_swe_core.ToolCallData {
+                            id: tc.id.clone()
+                            name: tc.name.clone()
+                            arguments: tc.arguments.clone()
+                        })
+                    }
+                    .Deny { reason } => {
+                        slot_approved.push(false)
+                        deny_reasons.push(reason)
+                    }
+                }
+            }
+            let batch_out = if approved_calls.is_empty() {
+                []
+            } else {
+                redquill_swe_tools.execute_tool_batch(mut tool_ctx, turn, approved_calls)
+            }
+            let ok_idx: u64 = 0
+            for idx in 0..slot_approved.len() {
+                if slot_approved[idx] {
+                    results.push(redquill_swe_tools.ToolOutput {
+                        content: batch_out[ok_idx].content.clone()
+                        is_error: batch_out[ok_idx].is_error
+                        spill_path: batch_out[ok_idx].spill_path.clone()
+                        target: batch_out[ok_idx].target.clone()
+                        mutated_file: batch_out[ok_idx].mutated_file
+                        edit_ok: batch_out[ok_idx].edit_ok
+                        edit_fail: batch_out[ok_idx].edit_fail
+                        bash_command: batch_out[ok_idx].bash_command.clone()
+                    })
+                    ok_idx += 1
+                } else {
+                    let tc = calls[run_start + idx]
+                    results.push(redquill_swe_tools.ToolOutput {
+                        content: "permission denied for ${tc.name}: ${deny_reasons[idx]}"
+                        is_error: true
+                        target: tc.name.clone()
+                    })
+                }
+            }
         } else {
             let tc = calls[i]
             let approval = approve_tool(turn, redquill_swe_core.ToolCallData {
@@ -345,7 +416,7 @@ priv fn run_session_prompt(
             seed: s.seed
         }
         let req_json = redquill_swe_core.encode_chat_request_json(req)
-        let gov = redquill_swe_core.ThinkingGovernor.new(s.max_thinking_chars, 4)
+        let gov = redquill_swe_core.ThinkingGovernor.new(s.max_thinking_chars)
         let base_url = s.base_url.clone()
         let stream_res = try stream_chat_completion(base_url, req_json, turn, mut gov, is_cancelled) { ev =>
             emit_session_event(mut s, ev, on_event)
@@ -367,21 +438,49 @@ priv fn run_session_prompt(
                 return metrics
             }
         }
+        let partial_prompt = if outcome.turn.usage.prompt_tokens > 0 {
+            outcome.turn.usage.prompt_tokens
+        } else if outcome.thinking_aborted {
+            ctx_count.tokens()
+        } else {
+            0
+        }
+        let partial_comp = if outcome.turn.usage.completion_tokens > 0 {
+            outcome.turn.usage.completion_tokens
+        } else if outcome.thinking_aborted {
+            (outcome.turn.reasoning_content.len() + outcome.turn.content.len() + 3) / 4
+        } else {
+            0
+        }
+        let partial_decode = if outcome.turn.usage.decode_ms > 0.0 {
+            outcome.turn.usage.decode_ms
+        } else if outcome.thinking_aborted {
+            outcome.elapsed_ms.to_f64()
+        } else {
+            0.0
+        }
+        let finish_reason = if !outcome.turn.finish_reason.is_empty() {
+            outcome.turn.finish_reason.clone()
+        } else if outcome.thinking_aborted {
+            "thinking_aborted"
+        } else {
+            ""
+        }
         let tm = redquill_swe_core.TurnMetrics {
             attempt: s.attempt
             turn
             epoch: s.epoch
             context_tokens: ctx_count.tokens()
             context_exact: ctx_count.is_exact()
-            prompt_tokens: outcome.turn.usage.prompt_tokens
+            prompt_tokens: partial_prompt
             cached_tokens: outcome.turn.usage.cached_tokens
-            completion_tokens: outcome.turn.usage.completion_tokens
+            completion_tokens: partial_comp
             prefill_ms: outcome.turn.usage.prefill_ms
-            decode_ms: outcome.turn.usage.decode_ms
+            decode_ms: partial_decode
             tool_calls: outcome.turn.tool_calls.len()
             thinking_chars: outcome.turn.reasoning_content.len()
             thinking_aborted: outcome.thinking_aborted
-            finish_reason: outcome.turn.finish_reason.clone()
+            finish_reason
         }
         metrics.turns = local_turn
         metrics.prompt_tokens += tm.prompt_tokens
@@ -408,13 +507,18 @@ priv fn run_session_prompt(
                 kind: "thinking_governor"
                 detail: outcome.abort_reason.clone()
             }, on_event)
+            let safe_content = if outcome.turn.content.is_empty() {
+                "[reasoning interrupted: ${outcome.abort_reason}]"
+            } else {
+                outcome.turn.content
+            }
             s.messages.push(.Assistant {
-                reasoning_content: outcome.turn.reasoning_content
-                content: outcome.turn.content
+                reasoning_content: ""
+                content: safe_content
                 tool_calls: []
             })
             s.messages.push(.User {
-                content: "Reasoning loop interrupted (${outcome.abort_reason}). Execute the next concrete tool call or provide the final answer."
+                content: "Reasoning loop detected; stop re-checking and immediately emit your next tool call or final answer."
             })
             emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
             continue
