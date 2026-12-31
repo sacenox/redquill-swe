@@ -270,14 +270,18 @@ priv fn feed_stream_bytes(
     data: [u8],
     turn: u64,
     mut gov: redquill_swe_core.ThinkingGovernor,
+    mut first_token_ns: Option<u64>,
     on_event: redquill_swe_core.AgentEvent -> (),
-) -> Option<str> fails { HttpError } {
+) -> Option<str> needs { std.sys.Clock } fails { HttpError } {
     if data.is_empty() { return .None }
     let evs = parser.feed_bytes(data) catch {
         std.json.Bad { at, .. } => fail HttpError { message: "malformed JSON in SSE event at byte ${at}", retryable: true }
     }
     for i in 0..evs.len() {
         let ev = evs[i]
+        if ev.has_token && first_token_ns.is_none() {
+            first_token_ns = .Some(std.sys.Clock.now())
+        }
         if !ev.reasoning_delta.is_empty() {
             on_event(.ThinkingDelta { turn, text: ev.reasoning_delta.clone() })
             let verdict = gov.feed(ev.reasoning_delta)
@@ -387,6 +391,7 @@ pub fn stream_chat_completion(
     let hdr_text = std.text.from_utf8_slice(rx.view_of()[0..hdr_end]) catch {
         std.Malformed { .. } => fail HttpError { message: "HTTP response headers are not valid UTF-8" }
     }
+    let t_headers = std.sys.Clock.now()
     let meta = parse_response_meta(hdr_text)?
     let initial_body = std.bytes.Bytes.with_capacity(rx.len() - hdr_end)
     initial_body.push_bytes(rx.view_of()[hdr_end..])
@@ -412,6 +417,7 @@ pub fn stream_chat_completion(
     let aborted = false
     let cancelled = false
     let abort_reason = ""
+    let first_token_ns: Option<u64> = .None
     if meta.chunked {
         chunk_decoder_push(mut dec, initial_body, mut decoded)?
     } else {
@@ -421,7 +427,7 @@ pub fn stream_chat_completion(
         cancelled = true
         abort_reason = "cancelled"
     } else if meta.is_sse {
-        if feed_stream_bytes(mut parser, decoded, turn, mut gov, on_event)? is .Some(reason) {
+        if feed_stream_bytes(mut parser, decoded, turn, mut gov, mut first_token_ns, on_event)? is .Some(reason) {
             aborted = true
             abort_reason = reason
         }
@@ -455,7 +461,7 @@ pub fn stream_chat_completion(
         }
         if meta.is_sse {
             if !parser.is_done() {
-                if feed_stream_bytes(mut parser, decoded, turn, mut gov, on_event)? is .Some(reason) {
+                if feed_stream_bytes(mut parser, decoded, turn, mut gov, mut first_token_ns, on_event)? is .Some(reason) {
                     aborted = true
                     abort_reason = reason
                 }
@@ -498,7 +504,34 @@ pub fn stream_chat_completion(
         }
         parsed
     }
-    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let t_end = std.sys.Clock.now()
+    let wall_total_ms = if t_end > t0 { (t_end - t0).to_f64() / 1_000_000.0 } else { 0.0 }
+    if !cancelled {
+        let wall_prefill_ms = match first_token_ns {
+            .Some(ft) => if ft > t0 { (ft - t0).to_f64() / 1_000_000.0 } else { 0.0 }
+            .None => if t_headers > t0 { (t_headers - t0).to_f64() / 1_000_000.0 } else { 0.0 }
+        }
+        let wall_decode_ms = match first_token_ns {
+            .Some(ft) => if t_end > ft { (t_end - ft).to_f64() / 1_000_000.0 } else { wall_total_ms }
+            .None => {
+                let after_hdr = if t_end > t_headers { (t_end - t_headers).to_f64() / 1_000_000.0 } else { 0.0 }
+                if after_hdr > 0.0 { after_hdr } else { wall_total_ms }
+            }
+        }
+        if !assistant_turn.usage.has_prompt_ms {
+            assistant_turn.usage.prefill_ms = wall_prefill_ms
+        }
+        if !assistant_turn.usage.has_predicted_ms {
+            assistant_turn.usage.decode_ms = wall_decode_ms
+        }
+        if assistant_turn.usage.prompt_tps <= 0.0 && assistant_turn.usage.prefill_ms > 0.0 && assistant_turn.usage.prompt_tokens > 0 {
+            assistant_turn.usage.prompt_tps = (assistant_turn.usage.prompt_tokens.to_f64() * 1000.0) / assistant_turn.usage.prefill_ms
+        }
+        if assistant_turn.usage.decode_tps <= 0.0 && assistant_turn.usage.decode_ms > 0.0 && assistant_turn.usage.completion_tokens > 0 {
+            assistant_turn.usage.decode_tps = (assistant_turn.usage.completion_tokens.to_f64() * 1000.0) / assistant_turn.usage.decode_ms
+        }
+    }
+    let elapsed_ms = if t_end > t0 { (t_end - t0) / 1_000_000u64 } else { 0u64 }
     StreamOutcome { turn: assistant_turn, thinking_aborted: aborted, cancelled, abort_reason, elapsed_ms }
 }
 

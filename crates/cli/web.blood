@@ -141,6 +141,10 @@ pub struct WebSessionSummary {
     pub context_exact: bool
     pub prefill_ms: f64
     pub decode_ms: f64
+    pub prompt_tps: f64
+    pub decode_tps: f64
+    pub draft_accept_rate: f64
+    pub thinking_capped_turns: u64
     pub edit_ok: u64
     pub edit_fail: u64
     pub tool_errors: u64
@@ -222,6 +226,10 @@ pub fn encode_web_summary_json(s: WebSessionSummary) -> str {
     push_web_kv_bool(mut out, "context_exact", s.context_exact, true)
     push_web_kv_f64(mut out, "prefill_ms", s.prefill_ms, true)
     push_web_kv_f64(mut out, "decode_ms", s.decode_ms, true)
+    push_web_kv_f64(mut out, "prompt_tps", s.prompt_tps, true)
+    push_web_kv_f64(mut out, "decode_tps", s.decode_tps, true)
+    push_web_kv_f64(mut out, "draft_accept_rate", s.draft_accept_rate, true)
+    push_web_kv_u64(mut out, "thinking_capped_turns", s.thinking_capped_turns, true)
     push_web_kv_u64(mut out, "edit_ok", s.edit_ok, true)
     push_web_kv_u64(mut out, "edit_fail", s.edit_fail, true)
     push_web_kv_u64(mut out, "tool_errors", s.tool_errors, true)
@@ -358,6 +366,10 @@ pub fn web_create_session(mut state: WebState, body: str) -> Result<str, str> ne
         context_exact: false
         prefill_ms: 0.0
         decode_ms: 0.0
+        prompt_tps: 0.0
+        decode_tps: 0.0
+        draft_accept_rate: 0.0
+        thinking_capped_turns: 0
         edit_ok: 0
         edit_fail: 0
         tool_errors: 0
@@ -673,8 +685,28 @@ priv fn handle_prompt_sse(
                             slot.summary.context_tokens = tm.context_tokens
                             slot.summary.context_exact = tm.context_exact
                         }
+                        let prev_decode_ms = slot.summary.decode_ms
+                        let prev_decode_tps = slot.summary.decode_tps
                         slot.summary.prefill_ms += tm.prefill_ms
                         slot.summary.decode_ms += tm.decode_ms
+                        if tm.prompt_tps > 0.0 {
+                            slot.summary.prompt_tps = tm.prompt_tps
+                        }
+                        if tm.decode_tps > 0.0 {
+                            if prev_decode_tps > 0.0 && prev_decode_ms > 0.0 && tm.decode_ms > 0.0 {
+                                slot.summary.decode_tps = (prev_decode_tps * prev_decode_ms + tm.decode_tps * tm.decode_ms) / (prev_decode_ms + tm.decode_ms)
+                            } else {
+                                slot.summary.decode_tps = tm.decode_tps
+                            }
+                        } else if slot.summary.decode_ms > 0.0 && slot.summary.completion_tokens > 0 {
+                            slot.summary.decode_tps = (slot.summary.completion_tokens.to_f64() * 1000.0) / slot.summary.decode_ms
+                        }
+                        if tm.draft_accept_rate > 0.0 {
+                            slot.summary.draft_accept_rate = tm.draft_accept_rate
+                        }
+                        if tm.thinking_capped {
+                            slot.summary.thinking_capped_turns += 1
+                        }
                         slot.summary.edit_ok += tm.edit_ok
                         slot.summary.edit_fail += tm.edit_fail
                         slot.summary.tool_errors += tm.tool_errors
@@ -694,6 +726,12 @@ priv fn handle_prompt_sse(
             slot.summary.turns = sess.total_turns
             slot.summary.epochs = sess.epoch
             slot.summary.prefix_locked = sess.is_prefix_locked()
+            slot.summary.prefill_ms = sess.metrics.total_prefill_ms
+            slot.summary.decode_ms = sess.metrics.total_decode_ms
+            if sess.metrics.avg_decode_tps > 0.0 {
+                slot.summary.decode_tps = sess.metrics.avg_decode_tps
+            }
+            slot.summary.thinking_capped_turns = sess.metrics.thinking_capped_turns
             slot.session = .Some(sess)
             st.slots.insert(id.clone(), move slot)
         }

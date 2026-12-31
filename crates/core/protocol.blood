@@ -271,14 +271,21 @@ pub fn parse_kv_drop_response_json(status: u16, body: str) -> Option<KvDropResul
     .Some(.Dropped { dropped, full_kv_len, logical_pos, drop_ms })
 }
 
-@derive(Copy)
 pub struct StreamUsage {
     pub prompt_tokens: u64 = 0
     pub cached_tokens: u64 = 0
     pub completion_tokens: u64 = 0
     pub prefill_ms: f64 = 0.0
     pub decode_ms: f64 = 0.0
+    pub prompt_tps: f64 = 0.0
+    pub decode_tps: f64 = 0.0
+    pub draft_accept_rate: f64 = 0.0
+    pub avg_tok_per_step: f64 = 0.0
+    pub thinking_tokens: u64 = 0
+    pub thinking_capped: bool = false
     pub has_usage: bool = false
+    pub has_prompt_ms: bool = false
+    pub has_predicted_ms: bool = false
 }
 
 pub struct AssistantTurn {
@@ -292,6 +299,7 @@ pub struct AssistantTurn {
 pub struct SseDeltaEvent {
     pub reasoning_delta: str = ""
     pub content_delta: str = ""
+    pub has_token: bool = false
     pub done: bool = false
 }
 
@@ -337,19 +345,19 @@ priv fn get_u64_field(v: std.json.Value, key: str) -> Option<u64> {
     }
 }
 
-priv fn get_f64_field(v: std.json.Value, key: str) -> Option<f64> {
-    if v.get_view(key) is .Some(fv) {
-        fv.as_f64()
-    } else {
-        .None
-    }
-}
-
 priv fn get_f64_or_u64_field(v: std.json.Value, key: str) -> Option<f64> {
     let .Some(fv) = v.get_view(key) else { return .None }
     if fv.as_f64() is .Some(f) { return .Some(f) }
     if fv.as_u64() is .Some(u) { return .Some(u.to_f64()) }
     .None
+}
+
+priv fn get_bool_field(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(fv) {
+        fv.as_bool()
+    } else {
+        .None
+    }
 }
 
 priv fn get_str_field(v: std.json.Value, key: str) -> Option<str> {
@@ -403,8 +411,38 @@ priv fn apply_usage_and_timings(mut p: SseStreamParser, root: std.json.Value) {
     }
     if root.get_view("timings") is .Some(t) {
         if !t.is_null() {
-            if get_f64_field(t, "prompt_ms") is .Some(pm) { p.usage.prefill_ms = pm }
-            if get_f64_field(t, "predicted_ms") is .Some(dm) { p.usage.decode_ms = dm }
+            if get_u64_field(t, "prompt_n") is .Some(pn) && p.usage.prompt_tokens == 0 {
+                p.usage.prompt_tokens = pn
+            }
+            if get_u64_field(t, "predicted_n") is .Some(cn) && p.usage.completion_tokens == 0 {
+                p.usage.completion_tokens = cn
+            }
+            if get_f64_or_u64_field(t, "prompt_ms") is .Some(pm) && pm >= 0.0 {
+                p.usage.prefill_ms = pm
+                p.usage.has_prompt_ms = true
+            }
+            if get_f64_or_u64_field(t, "predicted_ms") is .Some(dm) && dm > 0.0 {
+                p.usage.decode_ms = dm
+                p.usage.has_predicted_ms = true
+            }
+            if get_f64_or_u64_field(t, "prompt_per_second") is .Some(ptps) && ptps >= 0.0 {
+                p.usage.prompt_tps = ptps
+            }
+            if get_f64_or_u64_field(t, "predicted_per_second") is .Some(dtps) && dtps >= 0.0 {
+                p.usage.decode_tps = dtps
+            }
+            if get_f64_or_u64_field(t, "draft_accept_rate") is .Some(dar) && dar >= 0.0 {
+                p.usage.draft_accept_rate = dar
+            }
+            if get_f64_or_u64_field(t, "avg_tok_per_step") is .Some(atps) && atps >= 0.0 {
+                p.usage.avg_tok_per_step = atps
+            }
+            if get_u64_field(t, "thinking_tokens") is .Some(tt) {
+                p.usage.thinking_tokens = tt
+            }
+            if get_bool_field(t, "thinking_capped") is .Some(tc) {
+                p.usage.thinking_capped = tc
+            }
             if get_u64_field(t, "cache_n") is .Some(cn) && p.usage.cached_tokens == 0 {
                 p.usage.cached_tokens = cn
             }
@@ -423,6 +461,7 @@ priv fn process_sse_payload(mut p: SseStreamParser, payload: str) -> SseDeltaEve
     apply_usage_and_timings(mut p, root)
     let reasoning_delta = ""
     let content_delta = ""
+    let has_tool_delta = false
     if root.get_view("choices") is .Some(choices) {
         if choices.at_view(0) is .Some(c0) {
             if get_str_field(c0, "finish_reason") is .Some(fr) && !fr.is_empty() {
@@ -443,6 +482,7 @@ priv fn process_sse_payload(mut p: SseStreamParser, payload: str) -> SseDeltaEve
                 if delta.get_view("tool_calls") is .Some(tcs) {
                     for i in 0..tcs.len() {
                         if tcs.at_view(i) is .Some(tc) {
+                            has_tool_delta = true
                             apply_tool_call_delta(mut p, tc)
                         }
                     }
@@ -462,6 +502,7 @@ priv fn process_sse_payload(mut p: SseStreamParser, payload: str) -> SseDeltaEve
                 if msg.get_view("tool_calls") is .Some(tcs) {
                     for i in 0..tcs.len() {
                         if tcs.at_view(i) is .Some(tc) {
+                            has_tool_delta = true
                             apply_tool_call_delta(mut p, tc)
                         }
                     }
@@ -469,7 +510,8 @@ priv fn process_sse_payload(mut p: SseStreamParser, payload: str) -> SseDeltaEve
             }
         }
     }
-    SseDeltaEvent { reasoning_delta, content_delta, done: false }
+    let has_token = !reasoning_delta.is_empty() || !content_delta.is_empty() || has_tool_delta
+    SseDeltaEvent { reasoning_delta, content_delta, has_token, done: false }
 }
 
 priv fn flush_sse_event(mut p: SseStreamParser) -> Option<SseDeltaEvent> fails { std.json.Bad } {
@@ -543,7 +585,22 @@ pub fn SseStreamParser.finish(mut p: SseStreamParser) -> AssistantTurn fails { s
         content: p.content.to_str() ?? ""
         tool_calls: out_tools
         finish_reason: fr
-        usage: p.usage
+        usage: StreamUsage {
+            prompt_tokens: p.usage.prompt_tokens
+            cached_tokens: p.usage.cached_tokens
+            completion_tokens: p.usage.completion_tokens
+            prefill_ms: p.usage.prefill_ms
+            decode_ms: p.usage.decode_ms
+            prompt_tps: p.usage.prompt_tps
+            decode_tps: p.usage.decode_tps
+            draft_accept_rate: p.usage.draft_accept_rate
+            avg_tok_per_step: p.usage.avg_tok_per_step
+            thinking_tokens: p.usage.thinking_tokens
+            thinking_capped: p.usage.thinking_capped
+            has_usage: p.usage.has_usage
+            has_prompt_ms: p.usage.has_prompt_ms
+            has_predicted_ms: p.usage.has_predicted_ms
+        }
     }
 }
 

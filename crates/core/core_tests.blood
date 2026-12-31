@@ -954,3 +954,97 @@ test "thinking_tail_excerpt and format_thinking_budget_interrupted preserve UTF-
     assert thinking_tail_excerpt("🚀", 2) == ""
     assert thinking_tail_excerpt("a🚀", 4) == "...🚀"
 }
+
+test "sse and non-streaming parsers extract full redquill timings and default cleanly when absent" {
+    let p = SseStreamParser.new()
+    let c1 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"check \"}}]}\n\n"
+    let c2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixed.\"},\"finish_reason\":\"stop\"}]}\n\n"
+    let c3 = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1234,\"completion_tokens\":128,\"prompt_tokens_details\":{\"cached_tokens\":1000}},\"timings\":{\"prompt_n\":1234,\"prompt_ms\":42.1,\"prompt_per_second\":29311.2,\"predicted_n\":128,\"predicted_ms\":6210.4,\"predicted_per_second\":20.61,\"draft_accepted\":45,\"draft_attempted\":72,\"draft_accept_rate\":62.5,\"avg_tok_per_step\":2.15,\"thinking_tokens\":64,\"thinking_capped\":true}}\n\n"
+    let c4 = "data: [DONE]\n\n"
+    let e1 = p.feed_bytes(c1)?
+    assert e1.len() == 1 && e1[0].has_token
+    let e2 = p.feed_bytes(c2)?
+    assert e2.len() == 1 && e2[0].has_token
+    let e3 = p.feed_bytes(c3)?
+    assert e3.len() == 1 && !e3[0].has_token
+    let _ = p.feed_bytes(c4)?
+    let turn = p.finish()?
+    assert turn.usage.has_prompt_ms
+    assert turn.usage.has_predicted_ms
+    assert turn.usage.prefill_ms > 42.09 && turn.usage.prefill_ms < 42.11
+    assert turn.usage.decode_ms > 6210.39 && turn.usage.decode_ms < 6210.41
+    assert turn.usage.prompt_tps > 29311.1 && turn.usage.prompt_tps < 29311.3
+    assert turn.usage.decode_tps > 20.60 && turn.usage.decode_tps < 20.62
+    assert turn.usage.draft_accept_rate > 62.49 && turn.usage.draft_accept_rate < 62.51
+    assert turn.usage.avg_tok_per_step > 2.14 && turn.usage.avg_tok_per_step < 2.16
+    assert turn.usage.thinking_tokens == 64
+    assert turn.usage.thinking_capped
+
+    let non_stream = """
+    {"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20},"timings":{"prompt_ms":10,"predicted_ms":500,"prompt_per_second":10000,"predicted_per_second":40,"draft_accept_rate":50,"avg_tok_per_step":2,"thinking_tokens":12,"thinking_capped":false}}
+    """
+    let ns_turn = parse_non_streaming_response(non_stream)?
+    assert ns_turn.usage.has_prompt_ms && ns_turn.usage.has_predicted_ms
+    assert ns_turn.usage.prefill_ms > 9.99 && ns_turn.usage.prefill_ms < 10.01
+    assert ns_turn.usage.decode_ms > 499.99 && ns_turn.usage.decode_ms < 500.01
+    assert ns_turn.usage.prompt_tps > 9999.9 && ns_turn.usage.prompt_tps < 10000.1
+    assert ns_turn.usage.decode_tps > 39.99 && ns_turn.usage.decode_tps < 40.01
+    assert ns_turn.usage.draft_accept_rate > 49.99 && ns_turn.usage.draft_accept_rate < 50.01
+    assert ns_turn.usage.avg_tok_per_step > 1.99 && ns_turn.usage.avg_tok_per_step < 2.01
+    assert ns_turn.usage.thinking_tokens == 12
+    assert !ns_turn.usage.thinking_capped
+
+    let generic = parse_non_streaming_response("{\"choices\":[{\"message\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}")?
+    assert !generic.usage.has_prompt_ms
+    assert !generic.usage.has_predicted_ms
+    assert generic.usage.prefill_ms == 0.0
+    assert generic.usage.decode_ms == 0.0
+    assert generic.usage.prompt_tps == 0.0
+    assert generic.usage.decode_tps == 0.0
+    assert generic.usage.draft_accept_rate == 0.0
+    assert generic.usage.avg_tok_per_step == 0.0
+    assert generic.usage.thinking_tokens == 0
+    assert !generic.usage.thinking_capped
+
+    let te_json = encode_event_json(.TurnEnd {
+        metrics: TurnMetrics {
+            turn: 1
+            epoch: 1
+            prefill_ms: 42.1
+            decode_ms: 6210.4
+            prompt_tps: 29311.2
+            decode_tps: 20.61
+            draft_accept_rate: 62.5
+            avg_tok_per_step: 2.15
+            thinking_tokens: 64
+            thinking_capped: true
+        }
+    })
+    let te_v = std.json.Value.parse(te_json)?
+    assert (te_v.get("prefill_ms")?.as_f64() ?? 0.0) > 42.0 && (te_v.get("decode_tps")?.as_f64() ?? 0.0) > 20.6
+    assert (te_v.get("draft_accept_rate")?.as_f64() ?? 0.0) > 62.4
+    assert (te_v.get("avg_tok_per_step")?.as_f64() ?? 0.0) > 2.14
+    assert (te_v.get("thinking_tokens")?.as_u64() ?? 0) == 64
+    assert te_v.get("thinking_capped")?.as_bool() ?? false
+
+    let re_json = encode_event_json(.RunEnd {
+        metrics: RunMetrics {
+            run_id: "r_timings"
+            model: "Inkling-2-Mini"
+            edit_mode: .Hashline
+            effort: 0.7
+            outcome: .Completed
+            prefill_ms: 42.1
+            decode_ms: 6210.4
+            total_prefill_ms: 42.1
+            total_decode_ms: 6210.4
+            avg_decode_tps: 20.61
+            thinking_capped_turns: 1
+        }
+    })
+    let re_v = std.json.Value.parse(re_json)?
+    assert (re_v.get("total_prefill_ms")?.as_f64() ?? 0.0) > 42.0
+    assert (re_v.get("total_decode_ms")?.as_f64() ?? 0.0) > 6210.0
+    assert (re_v.get("avg_decode_tps")?.as_f64() ?? 0.0) > 20.6
+    assert (re_v.get("thinking_capped_turns")?.as_u64() ?? 0) == 1
+}

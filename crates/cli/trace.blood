@@ -35,6 +35,12 @@ pub fn TraceSink.record_event(mut sink: TraceSink, ev: redquill_swe_core.AgentEv
             completion_tokens: metrics.completion_tokens
             prefill_ms: metrics.prefill_ms
             decode_ms: metrics.decode_ms
+            prompt_tps: metrics.prompt_tps
+            decode_tps: metrics.decode_tps
+            draft_accept_rate: metrics.draft_accept_rate
+            avg_tok_per_step: metrics.avg_tok_per_step
+            thinking_tokens: metrics.thinking_tokens
+            thinking_capped: metrics.thinking_capped
             tool_calls: metrics.tool_calls
             tool_errors: metrics.tool_errors
             edit_ok: metrics.edit_ok
@@ -51,6 +57,32 @@ pub fn TraceSink.record_event(mut sink: TraceSink, ev: redquill_swe_core.AgentEv
 
 priv fn val_text(s: str) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn ensure_table_columns(
+    mut db: bsqlite.Database,
+    table: str,
+    specs: Vec<(str, str)>,
+) needs { std.sys.Fs } fails { TraceError } {
+    let rows = db.query("PRAGMA table_info(${table})") catch {
+        e => fail TraceError { message: "failed to inspect '${table}' columns: ${bsqlite.error_text(e)}" }
+    }
+    let existing: Map<str, bool> = Map.new()
+    for i in 0..rows.len() {
+        if rows.cell(i, 1) is .Some(cv) {
+            if cv.as_str() is .Some(name) {
+                existing.insert(name, true)
+            }
+        }
+    }
+    for i in 0..specs.len() {
+        let (col, col_def) = specs[i]
+        if !existing.contains(col) {
+            let _ = db.exec("ALTER TABLE ${table} ADD COLUMN ${col} ${col_def}") catch {
+                e => fail TraceError { message: "failed to migrate '${table}.${col}': ${bsqlite.error_text(e)}" }
+            }
+        }
+    }
 }
 
 priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, turns: Vec<redquill_swe_core.TurnMetrics>) needs { std.sys.Fs } fails { TraceError } {
@@ -73,6 +105,10 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         completion_tokens INTEGER NOT NULL,
         prefill_ms REAL NOT NULL,
         decode_ms REAL NOT NULL,
+        total_prefill_ms REAL NOT NULL DEFAULT 0.0,
+        total_decode_ms REAL NOT NULL DEFAULT 0.0,
+        avg_decode_tps REAL NOT NULL DEFAULT 0.0,
+        thinking_capped_turns INTEGER NOT NULL DEFAULT 0,
         edit_ok INTEGER NOT NULL,
         edit_fail INTEGER NOT NULL,
         tool_errors INTEGER NOT NULL,
@@ -94,6 +130,12 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         completion_tokens INTEGER NOT NULL,
         prefill_ms REAL NOT NULL,
         decode_ms REAL NOT NULL,
+        prompt_tps REAL NOT NULL DEFAULT 0.0,
+        decode_tps REAL NOT NULL DEFAULT 0.0,
+        draft_accept_rate REAL NOT NULL DEFAULT 0.0,
+        avg_tok_per_step REAL NOT NULL DEFAULT 0.0,
+        thinking_tokens INTEGER NOT NULL DEFAULT 0,
+        thinking_capped INTEGER NOT NULL DEFAULT 0,
         tool_calls INTEGER NOT NULL,
         tool_errors INTEGER NOT NULL,
         edit_ok INTEGER NOT NULL,
@@ -109,6 +151,20 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
     let _ = db.exec(schema_sql) catch {
         e => fail TraceError { message: "failed to initialize trace schema: ${bsqlite.error_text(e)}" }
     }
+    ensure_table_columns(mut db, "runs", [
+        ("total_prefill_ms", "REAL NOT NULL DEFAULT 0.0")
+        ("total_decode_ms", "REAL NOT NULL DEFAULT 0.0")
+        ("avg_decode_tps", "REAL NOT NULL DEFAULT 0.0")
+        ("thinking_capped_turns", "INTEGER NOT NULL DEFAULT 0")
+    ])?
+    ensure_table_columns(mut db, "turns", [
+        ("prompt_tps", "REAL NOT NULL DEFAULT 0.0")
+        ("decode_tps", "REAL NOT NULL DEFAULT 0.0")
+        ("draft_accept_rate", "REAL NOT NULL DEFAULT 0.0")
+        ("avg_tok_per_step", "REAL NOT NULL DEFAULT 0.0")
+        ("thinking_tokens", "INTEGER NOT NULL DEFAULT 0")
+        ("thinking_capped", "INTEGER NOT NULL DEFAULT 0")
+    ])?
     let run_params: Vec<bsqlite.OwnedVal> = [
         val_text(metrics.run_id)
         val_text(metrics.model)
@@ -123,6 +179,10 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         .Int(metrics.completion_tokens.to_i64())
         .Real(metrics.prefill_ms)
         .Real(metrics.decode_ms)
+        .Real(metrics.total_prefill_ms)
+        .Real(metrics.total_decode_ms)
+        .Real(metrics.avg_decode_tps)
+        .Int(metrics.thinking_capped_turns.to_i64())
         .Int(metrics.edit_ok.to_i64())
         .Int(metrics.edit_fail.to_i64())
         .Int(metrics.tool_errors.to_i64())
@@ -133,7 +193,7 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         .Int(metrics.elapsed_ms.to_i64())
     ]
     let _ = db.exec_params(
-        "INSERT OR REPLACE INTO runs (run_id, model, edit_mode, effort, outcome, attempts, turns, epochs, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, edit_ok, edit_fail, tool_errors, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, images_attached, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO runs (run_id, model, edit_mode, effort, outcome, attempts, turns, epochs, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, total_prefill_ms, total_decode_ms, avg_decode_tps, thinking_capped_turns, edit_ok, edit_fail, tool_errors, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, images_attached, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         run_params,
     ) catch {
         e => fail TraceError { message: "failed to insert run trace row: ${bsqlite.error_text(e)}" }
@@ -141,6 +201,7 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
     for i in 0..turns.len() {
         let t = turns[i]
         let aborted_i64: i64 = if t.thinking_aborted { 1 } else { 0 }
+        let capped_i64: i64 = if t.thinking_capped { 1 } else { 0 }
         let exact_i64: i64 = if t.context_exact { 1 } else { 0 }
         let turn_params: Vec<bsqlite.OwnedVal> = [
             val_text(metrics.run_id)
@@ -154,6 +215,12 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
             .Int(t.completion_tokens.to_i64())
             .Real(t.prefill_ms)
             .Real(t.decode_ms)
+            .Real(t.prompt_tps)
+            .Real(t.decode_tps)
+            .Real(t.draft_accept_rate)
+            .Real(t.avg_tok_per_step)
+            .Int(t.thinking_tokens.to_i64())
+            .Int(capped_i64)
             .Int(t.tool_calls.to_i64())
             .Int(t.tool_errors.to_i64())
             .Int(t.edit_ok.to_i64())
@@ -166,7 +233,7 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
             val_text(t.finish_reason)
         ]
         let _ = db.exec_params(
-            "INSERT INTO turns (run_id, attempt, turn, epoch, context_tokens, context_exact, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, tool_calls, tool_errors, edit_ok, edit_fail, thinking_chars, thinking_aborted, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, finish_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO turns (run_id, attempt, turn, epoch, context_tokens, context_exact, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, prompt_tps, decode_tps, draft_accept_rate, avg_tok_per_step, thinking_tokens, thinking_capped, tool_calls, tool_errors, edit_ok, edit_fail, thinking_chars, thinking_aborted, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, finish_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             turn_params,
         ) catch {
             e => fail TraceError { message: "failed to insert turn trace row: ${bsqlite.error_text(e)}" }

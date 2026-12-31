@@ -194,3 +194,107 @@ test "web prompt endpoint forwards multimodal images to upstream and stores meta
         }
     }
 }
+
+test "web session summary surfaces live decode_tps, prefill_ms, decode_ms from redquill SSE timings" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_web_timings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let up_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let up_listener = std.sys.Net.listen(up_addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let up_port = std.sys.Net.local_port(up_listener)?
+        let up_base_url = "http://127.0.0.1:${up_port}/v1"
+
+        let web_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let web_listener = std.sys.Net.listen(web_addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move web_listener)
+        let web_port = std.sys.Net.local_port(web_listener)?
+
+        let st = WebState.new(move WebConfig {
+            base_url: up_base_url
+            cwd: tmp.path()
+        })
+        let .Ok(created_json) = web_create_session(mut st, "{\"title\":\"Timings\"}") else {
+            assert false
+            return
+        }
+        let sid = std.json.Value.parse(created_json)?.get("id")?.as_str() ?? ""
+        let web_state: std.sync.Shared<std.sync.Mutex<WebState>> = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move web_state)
+        let client_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", web_port)?
+
+        scope {
+            let up_srv = fork {
+                loop {
+                    let cfd = std.sys.Net.accept(up_listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, _)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    } else if head.path == "/v1/chat/completions" {
+                        let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Web timings ok.\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1234,\"completion_tokens\":128,\"prompt_tokens_details\":{\"cached_tokens\":1000}},\"timings\":{\"prompt_n\":1234,\"prompt_ms\":42.1,\"prompt_per_second\":29311.2,\"predicted_n\":128,\"predicted_ms\":6210.4,\"predicted_per_second\":20.61,\"draft_accepted\":45,\"draft_attempted\":72,\"draft_accept_rate\":62.5,\"avg_tok_per_step\":2.15,\"thinking_tokens\":64,\"thinking_capped\":true}}\n\ndata: [DONE]\n\n"
+                        send_mock_sse_raw(cfd, sse)
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let web_srv = fork {
+                let ws_bg = web_state.share()
+                defer std.sync.Shared.release_mutex(move ws_bg)
+                if (try std.sys.Net.accept(web_listener)) is .Ok(cfd) {
+                    handle_web_connection(cfd, ws_bg)
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let resp_buf = std.bytes.Bytes.with_capacity(4096)
+            if (try std.sys.Net.connect(client_addr, .None)) is .Ok(client_fd) {
+                defer std.sys.Net.close_quiet(move client_fd)
+                let req_body = "{\"prompt\":\"Check timings\"}"
+                let wire = std.bytes.Bytes.with_capacity(req_body.len() + 192)
+                wire.push_str("POST /api/sessions/")
+                wire.push_str(sid)
+                wire.push_str("/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+                wire.push_u64(req_body.len())
+                wire.push_str("\r\n\r\n")
+                wire.push_str(req_body)
+                let _ = try std.sys.Net.send(client_fd, wire)
+                loop {
+                    let n = std.sys.Net.recv(client_fd, mut resp_buf) catch { std.sys.IoError { .. } => break }
+                    if n == 0 { break }
+                }
+            }
+            std.tasks.Task.join_ok(move web_srv)
+            std.tasks.Task.join_ok(move up_srv)
+
+            let sse_resp = resp_buf.to_str() ?? ""
+            assert sse_resp.contains("\"decode_tps\":20.61")
+            assert sse_resp.contains("\"prefill_ms\":42.10")
+            assert sse_resp.contains("\"decode_ms\":6210.40")
+
+            let detail_json = web_state.with_mutex { mut ws =>
+                if ws.slots.get_view(sid) is .Some(slot) {
+                    encode_web_session_detail_json(slot.summary)
+                } else {
+                    ""
+                }
+            }
+            let detail_v = std.json.Value.parse(detail_json)?
+            let sess_v = detail_v.get("session")?
+            assert (sess_v.get("prefill_ms")?.as_f64() ?? 0.0) > 42.09
+            assert (sess_v.get("decode_ms")?.as_f64() ?? 0.0) > 6210.39
+            assert (sess_v.get("decode_tps")?.as_f64() ?? 0.0) > 20.60
+            assert (sess_v.get("prompt_tps")?.as_f64() ?? 0.0) > 29311.1
+            assert (sess_v.get("draft_accept_rate")?.as_f64() ?? 0.0) > 62.49
+            assert (sess_v.get("thinking_capped_turns")?.as_u64() ?? 0) == 1
+        }
+    }
+}

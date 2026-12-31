@@ -1756,3 +1756,110 @@ test "acp truncated SSE exhausting retries returns JSON-RPC -32603 error instead
         assert (resp.get("error")?.get("message")?.as_str() ?? "").contains("truncated SSE stream")
     }
 }
+
+test "acp redquill SSE timings stay strictly inside _meta without leaking top-level schema keys" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_timings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let state = AcpState.new(move AcpConfig { base_url, cwd: root.clone(), auto_approve: true })
+        init_acp_state(mut state)
+        let sent: Vec<str> = []
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\",\"mcpServers\":[]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        let sid = std.json.Value.parse(sent[0])?.get("result")?.get("sessionId")?.as_str() ?? ""
+        sent.clear()
+
+        scope {
+            let srv = fork {
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, _)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    } else if head.path == "/v1/chat/completions" {
+                        let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Telemetry ok.\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1234,\"completion_tokens\":128,\"prompt_tokens_details\":{\"cached_tokens\":1000}},\"timings\":{\"prompt_n\":1234,\"prompt_ms\":42.1,\"prompt_per_second\":29311.2,\"predicted_n\":128,\"predicted_ms\":6210.4,\"predicted_per_second\":20.61,\"draft_accepted\":45,\"draft_attempted\":72,\"draft_accept_rate\":62.5,\"avg_tok_per_step\":2.15,\"thinking_tokens\":64,\"thinking_capped\":true}}\n\ndata: [DONE]\n\n"
+                        send_mock_sse_raw(cfd, sse)
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            handle_acp_message(
+                mut state,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"check timings\"}]}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, _, _, _ => .AllowOnce },
+                { l => sent.push(l.clone()) },
+            )
+            std.tasks.Task.join_ok(move srv)
+        }
+
+        let found_usage = false
+        for i in 0..sent.len() {
+            let v = std.json.Value.parse(sent[i])?
+            if v.get_view("method") is .Some(mv) && (mv.as_str() ?? "") == "session/update" {
+                let upd = v.get("params")?.get("update")?
+                if (upd.get("sessionUpdate")?.as_str() ?? "") == "usage_update" {
+                    found_usage = true
+                    assert upd.get_view("prefill_ms").is_none()
+                    assert upd.get_view("decode_ms").is_none()
+                    assert upd.get_view("prompt_tps").is_none()
+                    assert upd.get_view("decode_tps").is_none()
+                    assert upd.get_view("draft_accept_rate").is_none()
+                    assert upd.get_view("avg_tok_per_step").is_none()
+                    assert upd.get_view("thinking_tokens").is_none()
+                    assert upd.get_view("thinking_capped").is_none()
+                    let meta = upd.get("_meta")?
+                    assert (meta.get("prefill_ms")?.as_f64() ?? 0.0) > 42.09
+                    assert (meta.get("decode_ms")?.as_f64() ?? 0.0) > 6210.39
+                    assert (meta.get("prompt_tps")?.as_f64() ?? 0.0) > 29311.1
+                    assert (meta.get("decode_tps")?.as_f64() ?? 0.0) > 20.60
+                    assert (meta.get("draft_accept_rate")?.as_f64() ?? 0.0) > 62.49
+                    assert (meta.get("avg_tok_per_step")?.as_f64() ?? 0.0) > 2.14
+                    assert (meta.get("thinking_tokens")?.as_u64() ?? 0) == 64
+                    assert meta.get("thinking_capped")?.as_bool() ?? false
+                }
+            }
+        }
+        assert found_usage
+
+        let last_v = std.json.Value.parse(sent[sent.len() - 1])?
+        let res = last_v.get("result")?
+        assert (res.get("stopReason")?.as_str() ?? "") == "end_turn"
+        assert res.get_view("prefill_ms").is_none()
+        assert res.get_view("decode_ms").is_none()
+        assert res.get_view("total_prefill_ms").is_none()
+        assert res.get_view("total_decode_ms").is_none()
+        assert res.get_view("avg_decode_tps").is_none()
+        assert res.get_view("thinking_capped_turns").is_none()
+        let res_meta = res.get("_meta")?
+        assert (res_meta.get("total_prefill_ms")?.as_f64() ?? 0.0) > 42.09
+        assert (res_meta.get("total_decode_ms")?.as_f64() ?? 0.0) > 6210.39
+        assert (res_meta.get("avg_decode_tps")?.as_f64() ?? 0.0) > 20.60
+        assert (res_meta.get("thinking_capped_turns")?.as_u64() ?? 0) == 1
+    }
+}

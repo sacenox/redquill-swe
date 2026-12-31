@@ -943,8 +943,8 @@ select.cfg-select:disabled {
 
     var decodeMs = s.decode_ms || 0;
     var compTok = s.completion_tokens || 0;
-    var tps = decodeMs > 0 ? ((compTok * 1000) / decodeMs).toFixed(1) : '0.0';
-    el.mDecode.textContent = tps + ' tok/s';
+    var tpsVal = (s.decode_tps && s.decode_tps > 0) ? s.decode_tps : (decodeMs > 0 ? ((compTok * 1000) / decodeMs) : 0);
+    el.mDecode.textContent = Number(tpsVal).toFixed(1) + ' tok/s';
 
     var ok = s.edit_ok || 0;
     var fail = s.edit_fail || 0;
@@ -1394,8 +1394,26 @@ select.cfg-select:disabled {
           state.currentSession.context_tokens = ev.context_tokens;
           state.currentSession.context_exact = Boolean(ev.context_exact);
         }
+        var prevDecodeMs = state.currentSession.decode_ms || 0;
+        var prevDecodeTps = state.currentSession.decode_tps || 0;
         state.currentSession.prefill_ms = (state.currentSession.prefill_ms || 0) + (ev.prefill_ms || 0);
-        state.currentSession.decode_ms = (state.currentSession.decode_ms || 0) + (ev.decode_ms || 0);
+        state.currentSession.decode_ms = prevDecodeMs + (ev.decode_ms || 0);
+        if (ev.prompt_tps && ev.prompt_tps > 0) {
+          state.currentSession.prompt_tps = ev.prompt_tps;
+        }
+        if (ev.decode_tps && ev.decode_tps > 0) {
+          if (prevDecodeTps > 0 && prevDecodeMs > 0 && ev.decode_ms && ev.decode_ms > 0) {
+            state.currentSession.decode_tps = (prevDecodeTps * prevDecodeMs + ev.decode_tps * ev.decode_ms) / (prevDecodeMs + ev.decode_ms);
+          } else {
+            state.currentSession.decode_tps = ev.decode_tps;
+          }
+        }
+        if (ev.draft_accept_rate && ev.draft_accept_rate > 0) {
+          state.currentSession.draft_accept_rate = ev.draft_accept_rate;
+        }
+        if (ev.thinking_capped) {
+          state.currentSession.thinking_capped_turns = (state.currentSession.thinking_capped_turns || 0) + 1;
+        }
         state.currentSession.edit_ok = (state.currentSession.edit_ok || 0) + (ev.edit_ok || 0);
         state.currentSession.edit_fail = (state.currentSession.edit_fail || 0) + (ev.edit_fail || 0);
         updateTelemetry(state.currentSession);

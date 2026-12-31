@@ -44,6 +44,8 @@ pub struct AgentSession {
     pub last_verify_failed: bool
     pub last_verify_summary: str
     pub last_doom_summary: str
+    pub decode_tps_weighted: f64
+    pub decode_tps_weight: f64
     pub metrics: redquill_swe_core.RunMetrics
     pub guard_triggers: Vec<str>
     pub event_log: Vec<str>
@@ -93,6 +95,8 @@ pub fn AgentSession.new(id: str, cfg: redquill_swe_core.RunConfig) -> AgentSessi
         last_verify_failed: false
         last_verify_summary: ""
         last_doom_summary: ""
+        decode_tps_weighted: 0.0
+        decode_tps_weight: 0.0
         metrics: redquill_swe_core.RunMetrics {
             run_id: id.clone()
             model: cfg.model.clone()
@@ -151,6 +155,10 @@ pub fn clone_run_metrics(m: redquill_swe_core.RunMetrics) -> redquill_swe_core.R
         completion_tokens: m.completion_tokens
         prefill_ms: m.prefill_ms
         decode_ms: m.decode_ms
+        total_prefill_ms: m.total_prefill_ms
+        total_decode_ms: m.total_decode_ms
+        avg_decode_tps: m.avg_decode_tps
+        thinking_capped_turns: m.thinking_capped_turns
         edit_ok: m.edit_ok
         edit_fail: m.edit_fail
         tool_errors: m.tool_errors
@@ -831,6 +839,8 @@ priv fn run_session_prompt(
         epochs: s.epoch
         images_attached: img_count
     }
+    let decode_tps_weighted: f64 = 0.0
+    let decode_tps_weight: f64 = 0.0
     s.metrics.images_attached += img_count
     if emit_run_bounds {
         emit_session_event(mut s, .RunStart {
@@ -971,6 +981,20 @@ priv fn run_session_prompt(
         } else {
             0.0
         }
+        let turn_prompt_tps = if outcome.turn.usage.prompt_tps > 0.0 {
+            outcome.turn.usage.prompt_tps
+        } else if outcome.turn.usage.prefill_ms > 0.0 && partial_prompt > 0 {
+            (partial_prompt.to_f64() * 1000.0) / outcome.turn.usage.prefill_ms
+        } else {
+            0.0
+        }
+        let turn_decode_tps = if outcome.turn.usage.decode_tps > 0.0 {
+            outcome.turn.usage.decode_tps
+        } else if partial_decode > 0.0 && partial_comp > 0 {
+            (partial_comp.to_f64() * 1000.0) / partial_decode
+        } else {
+            0.0
+        }
         let finish_reason = if !outcome.turn.finish_reason.is_empty() {
             outcome.turn.finish_reason.clone()
         } else if outcome.thinking_aborted {
@@ -989,6 +1013,12 @@ priv fn run_session_prompt(
             completion_tokens: partial_comp
             prefill_ms: outcome.turn.usage.prefill_ms
             decode_ms: partial_decode
+            prompt_tps: turn_prompt_tps
+            decode_tps: turn_decode_tps
+            draft_accept_rate: outcome.turn.usage.draft_accept_rate
+            avg_tok_per_step: outcome.turn.usage.avg_tok_per_step
+            thinking_tokens: outcome.turn.usage.thinking_tokens
+            thinking_capped: outcome.turn.usage.thinking_capped
             tool_calls: outcome.turn.tool_calls.len()
             thinking_chars: outcome.turn.reasoning_content.len()
             thinking_aborted: outcome.thinking_aborted
@@ -1003,12 +1033,41 @@ priv fn run_session_prompt(
         metrics.completion_tokens += tm.completion_tokens
         metrics.prefill_ms += tm.prefill_ms
         metrics.decode_ms += tm.decode_ms
+        metrics.total_prefill_ms = metrics.prefill_ms
+        metrics.total_decode_ms = metrics.decode_ms
+        if tm.thinking_capped {
+            metrics.thinking_capped_turns += 1
+            s.metrics.thinking_capped_turns += 1
+        }
+        if tm.decode_tps > 0.0 {
+            let weight = if tm.decode_ms > 0.0 { tm.decode_ms } else { 1.0 }
+            decode_tps_weighted += tm.decode_tps * weight
+            decode_tps_weight += weight
+            s.decode_tps_weighted += tm.decode_tps * weight
+            s.decode_tps_weight += weight
+        }
+        metrics.avg_decode_tps = if decode_tps_weight > 0.0 {
+            decode_tps_weighted / decode_tps_weight
+        } else if metrics.total_decode_ms > 0.0 && metrics.completion_tokens > 0 {
+            (metrics.completion_tokens.to_f64() * 1000.0) / metrics.total_decode_ms
+        } else {
+            0.0
+        }
         s.metrics.turns = s.total_turns
         s.metrics.prompt_tokens += tm.prompt_tokens
         s.metrics.cached_tokens += tm.cached_tokens
         s.metrics.completion_tokens += tm.completion_tokens
         s.metrics.prefill_ms += tm.prefill_ms
         s.metrics.decode_ms += tm.decode_ms
+        s.metrics.total_prefill_ms = s.metrics.prefill_ms
+        s.metrics.total_decode_ms = s.metrics.decode_ms
+        s.metrics.avg_decode_tps = if s.decode_tps_weight > 0.0 {
+            s.decode_tps_weighted / s.decode_tps_weight
+        } else if s.metrics.total_decode_ms > 0.0 && s.metrics.completion_tokens > 0 {
+            (s.metrics.completion_tokens.to_f64() * 1000.0) / s.metrics.total_decode_ms
+        } else {
+            0.0
+        }
         if tm.prompt_tokens > 0 {
             s.last_context_tokens = tm.prompt_tokens + tm.completion_tokens
         } else if tm.context_tokens > 0 {
@@ -1477,6 +1536,8 @@ pub fn run_agent(
     let tokenize_supported = true
     let chat_tokenize_supported = true
     let kv_drop_supported = true
+    let total_decode_tps_weighted: f64 = 0.0
+    let total_decode_tps_weight: f64 = 0.0
     for attempt in 1..=max_attempts {
         let attempt_seed: Option<i64> = match cfg.seed {
             .Some(base) => .Some(base + (attempt - 1).to_i64())
@@ -1523,6 +1584,21 @@ pub fn run_agent(
         total_metrics.completion_tokens += m.completion_tokens
         total_metrics.prefill_ms += m.prefill_ms
         total_metrics.decode_ms += m.decode_ms
+        total_metrics.total_prefill_ms = total_metrics.prefill_ms
+        total_metrics.total_decode_ms = total_metrics.decode_ms
+        total_metrics.thinking_capped_turns += m.thinking_capped_turns
+        if m.avg_decode_tps > 0.0 {
+            let weight = if m.total_decode_ms > 0.0 { m.total_decode_ms } else { 1.0 }
+            total_decode_tps_weighted += m.avg_decode_tps * weight
+            total_decode_tps_weight += weight
+        }
+        total_metrics.avg_decode_tps = if total_decode_tps_weight > 0.0 {
+            total_decode_tps_weighted / total_decode_tps_weight
+        } else if total_metrics.total_decode_ms > 0.0 && total_metrics.completion_tokens > 0 {
+            (total_metrics.completion_tokens.to_f64() * 1000.0) / total_metrics.total_decode_ms
+        } else {
+            0.0
+        }
         total_metrics.edit_ok += m.edit_ok
         total_metrics.edit_fail += m.edit_fail
         total_metrics.tool_errors += m.tool_errors

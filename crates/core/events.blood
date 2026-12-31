@@ -77,6 +77,12 @@ pub struct TurnMetrics {
     pub completion_tokens: u64 = 0
     pub prefill_ms: f64 = 0.0
     pub decode_ms: f64 = 0.0
+    pub prompt_tps: f64 = 0.0
+    pub decode_tps: f64 = 0.0
+    pub draft_accept_rate: f64 = 0.0
+    pub avg_tok_per_step: f64 = 0.0
+    pub thinking_tokens: u64 = 0
+    pub thinking_capped: bool = false
     pub tool_calls: u64 = 0
     pub tool_errors: u64 = 0
     pub edit_ok: u64 = 0
@@ -103,6 +109,10 @@ pub struct RunMetrics {
     pub completion_tokens: u64 = 0
     pub prefill_ms: f64 = 0.0
     pub decode_ms: f64 = 0.0
+    pub total_prefill_ms: f64 = 0.0
+    pub total_decode_ms: f64 = 0.0
+    pub avg_decode_tps: f64 = 0.0
+    pub thinking_capped_turns: u64 = 0
     pub edit_ok: u64 = 0
     pub edit_fail: u64 = 0
     pub tool_errors: u64 = 0
@@ -214,6 +224,12 @@ pub fn encode_turn_metrics_fields(mut out: std.bytes.Bytes, m: TurnMetrics) {
     push_json_kv_u64(mut out, "completion_tokens", m.completion_tokens, true)
     push_json_kv_f64(mut out, "prefill_ms", m.prefill_ms, true)
     push_json_kv_f64(mut out, "decode_ms", m.decode_ms, true)
+    push_json_kv_f64(mut out, "prompt_tps", m.prompt_tps, true)
+    push_json_kv_f64(mut out, "decode_tps", m.decode_tps, true)
+    push_json_kv_f64(mut out, "draft_accept_rate", m.draft_accept_rate, true)
+    push_json_kv_f64(mut out, "avg_tok_per_step", m.avg_tok_per_step, true)
+    push_json_kv_u64(mut out, "thinking_tokens", m.thinking_tokens, true)
+    push_json_kv_bool(mut out, "thinking_capped", m.thinking_capped, true)
     push_json_kv_u64(mut out, "tool_calls", m.tool_calls, true)
     push_json_kv_u64(mut out, "tool_errors", m.tool_errors, true)
     push_json_kv_u64(mut out, "edit_ok", m.edit_ok, true)
@@ -357,6 +373,10 @@ pub fn encode_event_json(ev: AgentEvent) -> str {
             push_json_kv_u64(mut out, "completion_tokens", metrics.completion_tokens, true)
             push_json_kv_f64(mut out, "prefill_ms", metrics.prefill_ms, true)
             push_json_kv_f64(mut out, "decode_ms", metrics.decode_ms, true)
+            push_json_kv_f64(mut out, "total_prefill_ms", metrics.total_prefill_ms, true)
+            push_json_kv_f64(mut out, "total_decode_ms", metrics.total_decode_ms, true)
+            push_json_kv_f64(mut out, "avg_decode_tps", metrics.avg_decode_tps, true)
+            push_json_kv_u64(mut out, "thinking_capped_turns", metrics.thinking_capped_turns, true)
             push_json_kv_u64(mut out, "edit_ok", metrics.edit_ok, true)
             push_json_kv_u64(mut out, "edit_fail", metrics.edit_fail, true)
             push_json_kv_u64(mut out, "tool_errors", metrics.tool_errors, true)

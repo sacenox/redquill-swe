@@ -1752,3 +1752,271 @@ test "kv drop e2e: skips micro spans below MIN_KV_DROP_TOKENS while dropping >= 
         }
     }
 }
+
+test "redquill SSE timings e2e populates TurnMetrics, RunMetrics, JSONL, and SQLite including legacy migration" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_timings_e2e")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let trace_dir = std.path.join(root, ".redquill-swe/traces")
+        std.sys.Fs.make_dir_all(trace_dir)?
+        {
+            let legacy_db = bsqlite.Database.open_rw(std.path.join(trace_dir, "traces.db"))?
+            defer legacy_db.close()
+            let _ = legacy_db.exec("""
+                CREATE TABLE runs (
+                    run_id TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    edit_mode TEXT NOT NULL,
+                    effort REAL NOT NULL,
+                    outcome TEXT NOT NULL,
+                    attempts INTEGER NOT NULL,
+                    turns INTEGER NOT NULL,
+                    epochs INTEGER NOT NULL,
+                    prompt_tokens INTEGER NOT NULL,
+                    cached_tokens INTEGER NOT NULL,
+                    completion_tokens INTEGER NOT NULL,
+                    prefill_ms REAL NOT NULL,
+                    decode_ms REAL NOT NULL,
+                    edit_ok INTEGER NOT NULL,
+                    edit_fail INTEGER NOT NULL,
+                    tool_errors INTEGER NOT NULL,
+                    kv_drops_count INTEGER NOT NULL,
+                    kv_tokens_dropped INTEGER NOT NULL,
+                    kv_drop_ms_total REAL NOT NULL,
+                    images_attached INTEGER NOT NULL,
+                    elapsed_ms INTEGER NOT NULL
+                );
+                CREATE TABLE turns (
+                    run_id TEXT NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    turn INTEGER NOT NULL,
+                    epoch INTEGER NOT NULL,
+                    context_tokens INTEGER NOT NULL,
+                    context_exact INTEGER NOT NULL,
+                    prompt_tokens INTEGER NOT NULL,
+                    cached_tokens INTEGER NOT NULL,
+                    completion_tokens INTEGER NOT NULL,
+                    prefill_ms REAL NOT NULL,
+                    decode_ms REAL NOT NULL,
+                    tool_calls INTEGER NOT NULL,
+                    tool_errors INTEGER NOT NULL,
+                    edit_ok INTEGER NOT NULL,
+                    edit_fail INTEGER NOT NULL,
+                    thinking_chars INTEGER NOT NULL,
+                    thinking_aborted INTEGER NOT NULL,
+                    kv_drops_count INTEGER NOT NULL,
+                    kv_tokens_dropped INTEGER NOT NULL,
+                    kv_drop_ms_total REAL NOT NULL,
+                    finish_reason TEXT NOT NULL
+                );
+            """)?
+        }
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        scope {
+            let srv = fork {
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, _)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    } else if head.path == "/v1/chat/completions" {
+                        let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"All done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1234,\"completion_tokens\":128,\"prompt_tokens_details\":{\"cached_tokens\":1000}},\"timings\":{\"prompt_n\":1234,\"prompt_ms\":42.1,\"prompt_per_second\":29311.2,\"predicted_n\":128,\"predicted_ms\":6210.4,\"predicted_per_second\":20.61,\"draft_accepted\":45,\"draft_attempted\":72,\"draft_accept_rate\":62.5,\"avg_tok_per_step\":2.15,\"thinking_tokens\":64,\"thinking_capped\":true}}\n\ndata: [DONE]\n\n"
+                        send_mock_sse_raw(cfd, sse)
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg = redquill_swe_core.RunConfig {
+                task: "verify timings telemetry"
+                base_url
+                model: "Inkling-2-Mini"
+                max_turns: 4
+                cwd: root.clone()
+            }
+            let sink = TraceSink.new(root, "run_redquill_timings")
+            let captured_turn: Option<redquill_swe_core.TurnMetrics> = .None
+            let metrics = run_agent(cfg, "run_redquill_timings") { ev =>
+                sink.record_event(ev)
+                if ev is .TurnEnd { metrics: tm } {
+                    captured_turn = .Some(redquill_swe_core.TurnMetrics {
+                        attempt: tm.attempt
+                        turn: tm.turn
+                        epoch: tm.epoch
+                        prompt_tokens: tm.prompt_tokens
+                        cached_tokens: tm.cached_tokens
+                        completion_tokens: tm.completion_tokens
+                        prefill_ms: tm.prefill_ms
+                        decode_ms: tm.decode_ms
+                        prompt_tps: tm.prompt_tps
+                        decode_tps: tm.decode_tps
+                        draft_accept_rate: tm.draft_accept_rate
+                        avg_tok_per_step: tm.avg_tok_per_step
+                        thinking_tokens: tm.thinking_tokens
+                        thinking_capped: tm.thinking_capped
+                    })
+                }
+            }
+            std.tasks.Task.join_ok(move srv)
+            sink.flush(metrics)?
+
+            assert metrics.outcome is .Completed
+            assert metrics.prefill_ms > 42.09 && metrics.prefill_ms < 42.11
+            assert metrics.decode_ms > 6210.39 && metrics.decode_ms < 6210.41
+            assert metrics.total_prefill_ms > 42.09 && metrics.total_prefill_ms < 42.11
+            assert metrics.total_decode_ms > 6210.39 && metrics.total_decode_ms < 6210.41
+            assert metrics.avg_decode_tps > 20.60 && metrics.avg_decode_tps < 20.62
+            assert metrics.thinking_capped_turns == 1
+
+            let .Some(tm) = captured_turn else {
+                assert false
+                return
+            }
+            assert tm.prefill_ms > 42.09 && tm.prefill_ms < 42.11
+            assert tm.decode_ms > 6210.39 && tm.decode_ms < 6210.41
+            assert tm.prompt_tps > 29311.1 && tm.prompt_tps < 29311.3
+            assert tm.decode_tps > 20.60 && tm.decode_tps < 20.62
+            assert tm.draft_accept_rate > 62.49 && tm.draft_accept_rate < 62.51
+            assert tm.avg_tok_per_step > 2.14 && tm.avg_tok_per_step < 2.16
+            assert tm.thinking_tokens == 64
+            assert tm.thinking_capped
+
+            let jsonl_text = std.sys.Fs.read_text(sink.jsonl_path)?
+            assert jsonl_text.contains("\"prefill_ms\":42.10")
+            assert jsonl_text.contains("\"decode_ms\":6210.40")
+            assert jsonl_text.contains("\"prompt_tps\":29311.20")
+            assert jsonl_text.contains("\"decode_tps\":20.61")
+            assert jsonl_text.contains("\"draft_accept_rate\":62.50")
+            assert jsonl_text.contains("\"avg_tok_per_step\":2.15")
+            assert jsonl_text.contains("\"thinking_tokens\":64")
+            assert jsonl_text.contains("\"thinking_capped\":true")
+            assert jsonl_text.contains("\"total_prefill_ms\":42.10")
+            assert jsonl_text.contains("\"total_decode_ms\":6210.40")
+            assert jsonl_text.contains("\"avg_decode_tps\":20.61")
+            assert jsonl_text.contains("\"thinking_capped_turns\":1")
+
+            let db = bsqlite.Database.open(sink.db_path)?
+            defer db.close()
+            let r_rows = db.query("SELECT prefill_ms, decode_ms, total_prefill_ms, total_decode_ms, avg_decode_tps, thinking_capped_turns FROM runs WHERE run_id = 'run_redquill_timings'")?
+            assert r_rows.len() == 1
+            assert r_rows.cell(0, 2) is .Some(v) && (v.as_f64() ?? 0.0) > 42.09
+            assert r_rows.cell(0, 3) is .Some(v) && (v.as_f64() ?? 0.0) > 6210.39
+            assert r_rows.cell(0, 4) is .Some(v) && (v.as_f64() ?? 0.0) > 20.60
+            assert r_rows.cell(0, 5) is .Some(v) && (v.as_i64() ?? 0) == 1
+            let t_rows = db.query("SELECT prefill_ms, decode_ms, prompt_tps, decode_tps, draft_accept_rate, avg_tok_per_step, thinking_tokens, thinking_capped FROM turns WHERE run_id = 'run_redquill_timings'")?
+            assert t_rows.len() == 1
+            assert t_rows.cell(0, 0) is .Some(v) && (v.as_f64() ?? 0.0) > 42.09
+            assert t_rows.cell(0, 1) is .Some(v) && (v.as_f64() ?? 0.0) > 6210.39
+            assert t_rows.cell(0, 2) is .Some(v) && (v.as_f64() ?? 0.0) > 29311.1
+            assert t_rows.cell(0, 3) is .Some(v) && (v.as_f64() ?? 0.0) > 20.60
+            assert t_rows.cell(0, 4) is .Some(v) && (v.as_f64() ?? 0.0) > 62.49
+            assert t_rows.cell(0, 5) is .Some(v) && (v.as_f64() ?? 0.0) > 2.14
+            assert t_rows.cell(0, 6) is .Some(v) && (v.as_i64() ?? 0) == 64
+            assert t_rows.cell(0, 7) is .Some(v) && (v.as_i64() ?? 0) == 1
+        }
+    }
+}
+
+test "generic OpenAI SSE without timings falls back to client wall-clock timers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_wall_fallback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let got_first_ch: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move got_first_ch)
+        let got_first_sink = got_first_ch.sink()
+        defer std.sync.Sink.release(move got_first_sink)
+
+        scope {
+            let srv = fork {
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, _)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    } else if head.path == "/v1/chat/completions" {
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                        let _ = try std.sys.Net.send(cfd, std.bytes.of_str(hdr))
+                        let c1 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"},\"finish_reason\":null}]}\n\n"
+                        let _ = try std.sys.Net.send(cfd, std.bytes.of_str(c1))
+                        let _ = try got_first_ch.recv()
+                        let c2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":20}}\n\ndata: [DONE]\n\n"
+                        let _ = try std.sys.Net.send(cfd, std.bytes.of_str(c2))
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg = redquill_swe_core.RunConfig {
+                task: "test wall fallback"
+                base_url
+                model: "gpt-generic"
+                max_turns: 4
+                cwd: root
+            }
+            let signalled = false
+            let turn_prefill: f64 = 0.0
+            let turn_decode: f64 = 0.0
+            let turn_decode_tps: f64 = 0.0
+            let turn_draft: f64 = -1.0
+            let turn_thinking_toks: u64 = 99
+            let turn_thinking_capped: bool = true
+            let metrics = run_agent(cfg, "run_generic_wall") { ev =>
+                if ev is .ContentDelta { .. } && !signalled {
+                    signalled = true
+                    let _ = got_first_sink.send(true)
+                }
+                if ev is .TurnEnd { metrics: tm } {
+                    turn_prefill = tm.prefill_ms
+                    turn_decode = tm.decode_ms
+                    turn_decode_tps = tm.decode_tps
+                    turn_draft = tm.draft_accept_rate
+                    turn_thinking_toks = tm.thinking_tokens
+                    turn_thinking_capped = tm.thinking_capped
+                }
+            }
+            std.tasks.Task.join_ok(move srv)
+
+            assert metrics.outcome is .Completed
+            assert turn_prefill > 0.0
+            assert turn_decode > 0.0
+            assert turn_decode_tps > 0.0
+            assert turn_draft == 0.0
+            assert turn_thinking_toks == 0
+            assert !turn_thinking_capped
+            assert metrics.total_prefill_ms > 0.0
+            assert metrics.total_decode_ms > 0.0
+            assert metrics.avg_decode_tps > 0.0
+            assert metrics.thinking_capped_turns == 0
+        }
+    }
+}
