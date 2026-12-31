@@ -1,6 +1,7 @@
 namespace redquill_swe_core
 
 pub const VERSION: str = "0.1.0"
+pub const DEFAULT_KV_DROP_THRESHOLD: f64 = 0.65
 
 @derive(Copy, Eq)
 pub enum EditMode {
@@ -55,6 +56,8 @@ pub struct RunConfig {
     pub json_output: bool = false
     pub reset_kv: bool = false
     pub retry: u64 = 1
+    pub kv_drop: bool = true
+    pub kv_drop_threshold: f64 = DEFAULT_KV_DROP_THRESHOLD
     pub cwd: str = "."
 }
 
@@ -75,6 +78,9 @@ pub struct TurnMetrics {
     pub edit_fail: u64 = 0
     pub thinking_chars: u64 = 0
     pub thinking_aborted: bool = false
+    pub kv_drops_count: u64 = 0
+    pub kv_tokens_dropped: u64 = 0
+    pub kv_drop_ms_total: f64 = 0.0
     pub finish_reason: str = ""
 }
 
@@ -95,6 +101,9 @@ pub struct RunMetrics {
     pub edit_ok: u64 = 0
     pub edit_fail: u64 = 0
     pub tool_errors: u64 = 0
+    pub kv_drops_count: u64 = 0
+    pub kv_tokens_dropped: u64 = 0
+    pub kv_drop_ms_total: f64 = 0.0
     pub elapsed_ms: u64 = 0
     pub final_text: str = ""
 }
@@ -109,6 +118,7 @@ pub enum AgentEvent {
     ToolCall { turn: u64, id: str, name: str, arguments: str }
     ToolResult { turn: u64, id: str, name: str, is_error: bool, output: str, spill_path: str }
     GuardTriggered { turn: u64, kind: str, detail: str }
+    KvDrop { turn: u64, kind: str, start_pos: u32, end_pos: u32, dropped: u64, full_kv_len: u64, logical_pos: u64, drop_ms: f64 }
     EpochCompacted { turn: u64, epoch: u64, masked_messages: u64, saved_chars: u64 }
     TurnEnd { metrics: TurnMetrics }
     RunEnd { metrics: RunMetrics }
@@ -177,6 +187,9 @@ pub fn encode_turn_metrics_fields(mut out: std.bytes.Bytes, m: TurnMetrics) {
     push_json_kv_u64(mut out, "edit_fail", m.edit_fail, true)
     push_json_kv_u64(mut out, "thinking_chars", m.thinking_chars, true)
     push_json_kv_bool(mut out, "thinking_aborted", m.thinking_aborted, true)
+    push_json_kv_u64(mut out, "kv_drops_count", m.kv_drops_count, true)
+    push_json_kv_u64(mut out, "kv_tokens_dropped", m.kv_tokens_dropped, true)
+    push_json_kv_f64(mut out, "kv_drop_ms_total", m.kv_drop_ms_total, true)
     push_json_kv_str(mut out, "finish_reason", m.finish_reason, true)
 }
 
@@ -251,6 +264,17 @@ pub fn encode_event_json(ev: AgentEvent) -> str {
             push_json_kv_str(mut out, "kind", kind, true)
             push_json_kv_str(mut out, "detail", detail, true)
         }
+        .KvDrop { turn, kind, start_pos, end_pos, dropped, full_kv_len, logical_pos, drop_ms } => {
+            push_json_kv_str(mut out, "type", "kv_drop", false)
+            push_json_kv_u64(mut out, "turn", turn, true)
+            push_json_kv_str(mut out, "kind", kind, true)
+            push_json_kv_u64(mut out, "start_pos", start_pos.to_u64(), true)
+            push_json_kv_u64(mut out, "end_pos", end_pos.to_u64(), true)
+            push_json_kv_u64(mut out, "dropped", dropped, true)
+            push_json_kv_u64(mut out, "full_kv_len", full_kv_len, true)
+            push_json_kv_u64(mut out, "logical_pos", logical_pos, true)
+            push_json_kv_f64(mut out, "drop_ms", drop_ms, true)
+        }
         .EpochCompacted { turn, epoch, masked_messages, saved_chars } => {
             push_json_kv_str(mut out, "type", "epoch_compacted", false)
             push_json_kv_u64(mut out, "turn", turn, true)
@@ -280,6 +304,9 @@ pub fn encode_event_json(ev: AgentEvent) -> str {
             push_json_kv_u64(mut out, "edit_ok", metrics.edit_ok, true)
             push_json_kv_u64(mut out, "edit_fail", metrics.edit_fail, true)
             push_json_kv_u64(mut out, "tool_errors", metrics.tool_errors, true)
+            push_json_kv_u64(mut out, "kv_drops_count", metrics.kv_drops_count, true)
+            push_json_kv_u64(mut out, "kv_tokens_dropped", metrics.kv_tokens_dropped, true)
+            push_json_kv_f64(mut out, "kv_drop_ms_total", metrics.kv_drop_ms_total, true)
             push_json_kv_u64(mut out, "elapsed_ms", metrics.elapsed_ms, true)
             push_json_kv_str(mut out, "final_text", metrics.final_text, true)
         }

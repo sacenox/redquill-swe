@@ -610,9 +610,84 @@ pub fn estimate_context_tokens(messages: Vec<ChatMessage>, tools_chars: u64) -> 
     (chars + 3) / 4
 }
 
+pub const KV_DROP_SWA_TAIL_MARGIN: u64 = 1056
+pub const KV_DROP_TOOL_MIN_CHARS: u64 = 1000
+pub const KV_DROP_TARGET_PCT: u64 = 45
+pub const HARD_COMPACT_WATERMARK_PCT: u64 = 70
+
 pub fn should_compact_epoch(tokens: u64, max_ctx: u64) -> bool {
     if max_ctx == 0 { return false }
     tokens * 100 >= max_ctx * 65
+}
+
+pub fn should_kv_drop(tokens: u64, max_ctx: u64, threshold: f64) -> bool {
+    if max_ctx == 0 { return false }
+    if threshold <= 0.0 || threshold >= 1.0 { return false }
+    tokens.to_f64() >= max_ctx.to_f64() * threshold
+}
+
+pub fn below_kv_drop_target(tokens: u64, max_ctx: u64) -> bool {
+    if max_ctx == 0 { return true }
+    tokens * 100 <= max_ctx * KV_DROP_TARGET_PCT
+}
+
+pub fn above_hard_compaction_watermark(tokens: u64, max_ctx: u64) -> bool {
+    if max_ctx == 0 { return false }
+    tokens * 100 >= max_ctx * HARD_COMPACT_WATERMARK_PCT
+}
+
+pub fn find_exact_single_span_drop(
+    before: [u32],
+    after: [u32],
+    min_tail_tokens: u64 = KV_DROP_SWA_TAIL_MARGIN,
+) -> Option<(u32, u32)> {
+    let n = before.len()
+    let m = after.len()
+    if m == 0 || m >= n { return .None }
+    let s: u64 = 0
+    while s < m && before[s] == after[s] {
+        s += 1
+    }
+    if s == 0 { return .None }
+    let max_suf = m - s
+    let l_suf: u64 = 0
+    while l_suf < max_suf && before[n - 1 - l_suf] == after[m - 1 - l_suf] {
+        l_suf += 1
+    }
+    if s + l_suf != m { return .None }
+    let e = n - l_suf
+    if e <= s { return .None }
+    if e + min_tail_tokens > n { return .None }
+    if e > 4294967295u64 { return .None }
+    .Some((s.to_u32(), e.to_u32()))
+}
+
+pub fn kv_drop_tool_prefix_candidates(content: str, max_lines: u64 = 3) -> Vec<str> {
+    let out: Vec<str> = []
+    if content.len() <= KV_DROP_TOOL_MIN_CHARS || max_lines == 0 {
+        return out
+    }
+    let cap_lines = if max_lines > 3 { 3 } else { max_lines }
+    let nls: Vec<u64> = []
+    for i in 0..content.len() {
+        if content.byte(i) == '\n' {
+            if i > 0 && i < content.len() {
+                nls.push(i)
+                if nls.len() >= cap_lines { break }
+            }
+        }
+    }
+    if nls.is_empty() { return out }
+    let idx = nls.len()
+    while idx > 0 {
+        idx -= 1
+        let cut = nls[idx]
+        if content.len() - cut >= 200 {
+            let v: view str = content[0..cut]
+            out.push(v.to_owned())
+        }
+    }
+    out
 }
 
 pub fn mask_epoch_observations(mut messages: Vec<ChatMessage>, keep_recent: u64 = 6) -> CompactionResult {

@@ -462,4 +462,155 @@ test "attempt and turn events encode cleanly to json" {
     assert (v3.get("attempt")?.as_u64() ?? 0) == 2
     assert (v3.get("context_tokens")?.as_u64() ?? 0) == 1500
     assert v3.get("context_exact")?.as_bool() ?? false
+
+    let s4 = encode_event_json(.KvDrop {
+        turn: 3
+        kind: "reasoning"
+        start_pos: 40u32
+        end_pos: 240u32
+        dropped: 200
+        full_kv_len: 1253
+        logical_pos: 1453
+        drop_ms: 1.11
+    })
+    let v4 = std.json.Value.parse(s4)?
+    assert (v4.get("type")?.as_str() ?? "") == "kv_drop"
+    assert (v4.get("kind")?.as_str() ?? "") == "reasoning"
+    assert (v4.get("start_pos")?.as_u64() ?? 0) == 40
+    assert (v4.get("end_pos")?.as_u64() ?? 0) == 240
+    assert (v4.get("dropped")?.as_u64() ?? 0) == 200
+    assert (v4.get("full_kv_len")?.as_u64() ?? 0) == 1253
+    assert (v4.get("logical_pos")?.as_u64() ?? 0) == 1453
+}
+
+priv fn make_seq_tokens(count: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..count {
+        out.push((100 + i).to_u32())
+    }
+    out
+}
+
+priv fn splice_drop_span(src: [u32], s: u64, e: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..s {
+        out.push(src[i])
+    }
+    for i in e..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+test "find_exact_single_span_drop handles middle drop, sequential drops, mutations, S==0, and SWA guard" {
+    let v0 = make_seq_tokens(1300)
+    let v1 = splice_drop_span(v0, 20, 80)
+    assert find_exact_single_span_drop(v0, v1) is .Some((20u32, 80u32))
+
+    let v2 = splice_drop_span(v1, 100, 160)
+    assert find_exact_single_span_drop(v1, v2) is .Some((100u32, 160u32))
+
+    let v3 = splice_drop_span(v2, 30, 70)
+    assert find_exact_single_span_drop(v2, v3) is .Some((30u32, 70u32))
+
+    let v1_changed = splice_drop_span(v0, 20, 80)
+    v1_changed[20] = 999999u32
+    assert find_exact_single_span_drop(v0, v1_changed) is .None
+
+    let v1_inserted: Vec<u32> = []
+    for i in 0..20 { v1_inserted.push(v0[i]) }
+    v1_inserted.push(888888u32)
+    for i in 80..v0.len() { v1_inserted.push(v0[i]) }
+    assert find_exact_single_span_drop(v0, v1_inserted) is .None
+
+    assert find_exact_single_span_drop(v0, v0) is .None
+
+    let v_no_bos = splice_drop_span(v0, 0, 10)
+    assert find_exact_single_span_drop(v0, v_no_bos) is .None
+
+    let v_swa_exact = splice_drop_span(v0, 200, 244)
+    assert find_exact_single_span_drop(v0, v_swa_exact) is .Some((200u32, 244u32))
+
+    let v_swa_overlap = splice_drop_span(v0, 200, 245)
+    assert find_exact_single_span_drop(v0, v_swa_overlap) is .None
+    assert find_exact_single_span_drop(v0, v_swa_overlap, 0) is .Some((200u32, 245u32))
+}
+
+test "kv_drop_tool_prefix_candidates builds pure prefixes and trims newline boundaries" {
+    assert kv_drop_tool_prefix_candidates("short\ntext\nonly\n").is_empty()
+    let body = std.bytes.Bytes.with_capacity(1400)
+    body.push_str("[lines 1-80 of 80]\n")
+    body.push_str("1:aa|fn header() {\n")
+    body.push_str("2:bb|    let x = 1\n")
+    for k in 3..45 {
+        body.push_str("${k}:cc|    let line_payload_chunk = ${k}\n")
+    }
+    let full = body.to_str() ?? ""
+    assert full.len() > 1000
+    let cands = kv_drop_tool_prefix_candidates(full, 3)
+    assert cands.len() == 3
+    assert cands[0] == "[lines 1-80 of 80]\n1:aa|fn header() {\n2:bb|    let x = 1"
+    assert cands[1] == "[lines 1-80 of 80]\n1:aa|fn header() {"
+    assert cands[2] == "[lines 1-80 of 80]"
+    for i in 0..cands.len() {
+        assert full.starts_with(cands[i])
+        assert !cands[i].contains("[masked")
+    }
+}
+
+test "kv drop json codecs, KvDropResult parsing, and threshold helpers" {
+    assert encode_kv_drop_request_json(42u32, 242u32) == "{\"start_pos\":42,\"end_pos\":242}"
+
+    let ok_res = parse_kv_drop_response_json(
+        200u16,
+        "{\"status\":\"ok\",\"dropped\":200,\"full_kv_len\":1253,\"logical_pos\":1453,\"drop_ms\":1.11}",
+    )
+    match ok_res {
+        .Some(.Dropped { dropped, full_kv_len, logical_pos, drop_ms }) => {
+            assert dropped == 200
+            assert full_kv_len == 1253
+            assert logical_pos == 1453
+            assert drop_ms > 1.10 && drop_ms < 1.12
+        }
+        _ => assert false
+    }
+
+    let ok_int_ms = parse_kv_drop_response_json(
+        200u16,
+        "{\"status\":\"ok\",\"dropped\":50,\"full_kv_len\":1100,\"logical_pos\":1150,\"drop_ms\":0}",
+    )
+    assert ok_int_ms is .Some(.Dropped { dropped: 50, .. })
+
+    let bad_req = parse_kv_drop_response_json(
+        400u16,
+        "{\"error\":{\"message\":\"end_pos overlaps SWA tail\",\"type\":\"invalid_request_error\"}}",
+    )
+    match bad_req {
+        .Some(.Rejected { message }) => assert message == "end_pos overlaps SWA tail"
+        _ => assert false
+    }
+
+    assert parse_kv_drop_response_json(404u16, "not found") is .Some(.Unsupported)
+    assert parse_kv_drop_response_json(405u16, "") is .Some(.Unsupported)
+    assert parse_kv_drop_response_json(200u16, "{\"status\":\"error\"}") is .None
+    assert parse_kv_drop_response_json(500u16, "internal error") is .None
+
+    let tok_json = encode_tokenize_messages_json(
+        [.System { content: "sys" }, .User { content: "hi" }],
+        .Hashline,
+        0.7,
+    )
+    let tok_v = std.json.Value.parse(tok_json)?
+    assert tok_v.get("messages")?.len() == 2
+    assert tok_v.get("tools")?.len() == 6
+    let eff = tok_v.get("reasoning_effort")?.as_f64() ?? 0.0
+    assert eff > 0.69 && eff < 0.71
+
+    assert !should_kv_drop(649, 1000, 0.65)
+    assert should_kv_drop(650, 1000, 0.65)
+    assert should_kv_drop(500, 1000, 0.50)
+    assert below_kv_drop_target(450, 1000)
+    assert !below_kv_drop_target(451, 1000)
+    assert !above_hard_compaction_watermark(699, 1000)
+    assert above_hard_compaction_watermark(700, 1000)
 }

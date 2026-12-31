@@ -103,27 +103,12 @@ pub struct ChatRequest {
     pub max_tokens: u64 = 16384
 }
 
-pub fn encode_chat_request_json(req: ChatRequest) -> str {
-    let out = std.bytes.Bytes.with_capacity(4096)
-    out.push_byte('{')
-    push_json_kv_str(mut out, "model", req.model, false)
-    push_json_kv_bool(mut out, "stream", true, true)
-    out.push_str(",\"stream_options\":{\"include_usage\":true}")
-    push_json_kv_f64(mut out, "reasoning_effort", req.reasoning_effort, true)
-    push_json_kv_f64(mut out, "temperature", req.temperature, true)
-    push_json_kv_f64(mut out, "top_p", req.top_p, true)
-    if req.seed is .Some(seed_val) {
-        out.push_str(",\"seed\":")
-        out.push_i64(seed_val)
-    }
-    push_json_kv_u64(mut out, "max_tokens", req.max_tokens, true)
-    out.push_str(",\"tools\":")
-    out.push_str(tools_schema_json(req.edit_mode))
-    out.push_str(",\"messages\":[")
-    for i in 0..req.messages.len() {
+priv fn push_chat_messages_json(mut out: std.bytes.Bytes, messages: Vec<ChatMessage>) {
+    out.push_byte('[')
+    for i in 0..messages.len() {
         if i > 0 { out.push_byte(',') }
         out.push_byte('{')
-        match req.messages[i] {
+        match messages[i] {
             .System { content } => {
                 push_json_kv_str(mut out, "role", "system", false)
                 push_json_kv_str(mut out, "content", content, true)
@@ -170,8 +155,98 @@ pub fn encode_chat_request_json(req: ChatRequest) -> str {
         }
         out.push_byte('}')
     }
-    out.push_str("]}")
+    out.push_byte(']')
+}
+
+pub fn encode_tokenize_messages_json(
+    messages: Vec<ChatMessage>,
+    edit_mode: EditMode,
+    reasoning_effort: f64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\"messages\":")
+    push_chat_messages_json(mut out, messages)
+    out.push_str(",\"tools\":")
+    out.push_str(tools_schema_json(edit_mode))
+    push_json_kv_f64(mut out, "reasoning_effort", reasoning_effort, true)
+    out.push_byte('}')
     out.to_str() ?? "{}"
+}
+
+pub fn encode_chat_request_json(req: ChatRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_byte('{')
+    push_json_kv_str(mut out, "model", req.model, false)
+    push_json_kv_bool(mut out, "stream", true, true)
+    out.push_str(",\"stream_options\":{\"include_usage\":true}")
+    push_json_kv_f64(mut out, "reasoning_effort", req.reasoning_effort, true)
+    push_json_kv_f64(mut out, "temperature", req.temperature, true)
+    push_json_kv_f64(mut out, "top_p", req.top_p, true)
+    if req.seed is .Some(seed_val) {
+        out.push_str(",\"seed\":")
+        out.push_i64(seed_val)
+    }
+    push_json_kv_u64(mut out, "max_tokens", req.max_tokens, true)
+    out.push_str(",\"tools\":")
+    out.push_str(tools_schema_json(req.edit_mode))
+    out.push_str(",\"messages\":")
+    push_chat_messages_json(mut out, req.messages)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub enum KvDropResult {
+    Dropped {
+        dropped: u64
+        full_kv_len: u64
+        logical_pos: u64
+        drop_ms: f64
+    }
+    Rejected {
+        message: str
+    }
+    Unsupported
+}
+
+pub fn encode_kv_drop_request_json(start_pos: u32, end_pos: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(48)
+    out.push_str("{\"start_pos\":")
+    out.push_u64(start_pos.to_u64())
+    out.push_str(",\"end_pos\":")
+    out.push_u64(end_pos.to_u64())
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn parse_kv_drop_response_json(status: u16, body: str) -> Option<KvDropResult> {
+    if status == 404u16 || status == 405u16 {
+        return .Some(.Unsupported)
+    }
+    let trimmed = body.trim()
+    if status == 400u16 {
+        let msg = if (try std.json.Value.parse(trimmed)) is .Ok(root) {
+            if root.get_view("error") is .Some(err_obj) {
+                get_str_field(err_obj, "message") ?? trimmed
+            } else {
+                get_str_field(root, "message") ?? trimmed
+            }
+        } else {
+            trimmed
+        }
+        return .Some(.Rejected { message: msg })
+    }
+    if status < 200u16 || status >= 300u16 {
+        return .None
+    }
+    let root = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => return .None }
+    if get_str_field(root, "status") is .Some(st) && st != "ok" {
+        return .None
+    }
+    let .Some(dropped) = get_u64_field(root, "dropped") else { return .None }
+    let .Some(full_kv_len) = get_u64_field(root, "full_kv_len") else { return .None }
+    let .Some(logical_pos) = get_u64_field(root, "logical_pos") else { return .None }
+    let .Some(drop_ms) = get_f64_or_u64_field(root, "drop_ms") else { return .None }
+    .Some(.Dropped { dropped, full_kv_len, logical_pos, drop_ms })
 }
 
 @derive(Copy)
@@ -246,6 +321,13 @@ priv fn get_f64_field(v: std.json.Value, key: str) -> Option<f64> {
     } else {
         .None
     }
+}
+
+priv fn get_f64_or_u64_field(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(fv) = v.get_view(key) else { return .None }
+    if fv.as_f64() is .Some(f) { return .Some(f) }
+    if fv.as_u64() is .Some(u) { return .Some(u.to_f64()) }
+    .None
 }
 
 priv fn get_str_field(v: std.json.Value, key: str) -> Option<str> {
