@@ -105,3 +105,46 @@ test "tools handle hashline mismatch recovery, str_replace mode, file outline, a
         assert fail_bash.content.contains("exit_code=7")
     }
 }
+
+test "execute_tool_batch parallelizes distinct-file edits and serializes same-file edits with syntax diagnostics" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_par_edit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "a.py"), "x = 1\n")?
+        std.sys.write_text(std.path.join(root, "b.py"), "y = 2\n")?
+        std.sys.write_text(std.path.join(root, "cfg.json"), "{\"ok\": true}\n")?
+        let ctx = ToolContext.new(root, .StrReplace)
+        let batch: Vec<redquill_swe_core.ToolCallData> = [
+            redquill_swe_core.ToolCallData {
+                id: "e1"
+                name: "edit"
+                arguments: "{\"path\":\"a.py\",\"old_str\":\"x = 1\",\"new_str\":\"x = 10\"}"
+            }
+            redquill_swe_core.ToolCallData {
+                id: "e2"
+                name: "edit"
+                arguments: "{\"path\":\"b.py\",\"old_str\":\"y = 2\",\"new_str\":\"y = 20\"}"
+            }
+            redquill_swe_core.ToolCallData {
+                id: "e3"
+                name: "edit"
+                arguments: "{\"path\":\"cfg.json\",\"old_str\":\"true\",\"new_str\":\":broken\"}"
+            }
+            redquill_swe_core.ToolCallData {
+                id: "e4"
+                name: "edit"
+                arguments: "{\"path\":\"./a.py\",\"old_str\":\"x = 10\",\"new_str\":\"x = 100\"}"
+            }
+        ]
+        let outs = execute_tool_batch(mut ctx, 1, batch)
+        assert outs.len() == 4
+        assert !outs[0].is_error && outs[0].edit_ok
+        assert !outs[1].is_error && outs[1].edit_ok
+        assert !outs[2].is_error && outs[2].edit_ok
+        assert outs[2].content.contains("[syntax diagnostic]")
+        assert !outs[3].is_error && outs[3].edit_ok
+        assert (std.sys.Fs.read_text(std.path.join(root, "a.py"))?) == "x = 100\n"
+        assert (std.sys.Fs.read_text(std.path.join(root, "b.py"))?) == "y = 20\n"
+    }
+}

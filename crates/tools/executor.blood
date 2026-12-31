@@ -38,6 +38,13 @@ pub fn is_read_only_tool(name: str) -> bool {
     }
 }
 
+pub fn edit_call_resolved_path(cwd: str, arguments: str) -> Option<str> {
+    let args = std.json.Value.parse(arguments) catch { std.json.Bad { .. } => return .None }
+    let .Some(path_raw) = arg_str(args, "path") else { return .None }
+    if path_raw.is_empty() { return .None }
+    .Some(resolve_path(cwd, path_raw))
+}
+
 pub fn resolve_path(cwd: str, raw: str) -> str {
     if raw.is_empty() { return std.path.normalize(cwd) }
     if raw.byte(0) == '/' {
@@ -401,6 +408,45 @@ priv struct ReadJob {
     call: redquill_swe_core.ToolCallData
 }
 
+priv struct EditJob {
+    workspace_root: str
+    cwd: str
+    edit_mode: redquill_swe_core.EditMode
+    spill_dir: str
+    call: redquill_swe_core.ToolCallData
+}
+
+priv fn execute_edit_job(job: EditJob) -> ToolOutput needs { std.sys.Fs, std.sys.Process } {
+    let ctx = ToolContext {
+        workspace_root: job.workspace_root.clone()
+        cwd: job.cwd.clone()
+        edit_mode: job.edit_mode
+        spill_dir: job.spill_dir.clone()
+    }
+    let args = std.json.Value.parse(job.call.arguments) catch {
+        std.json.Bad { at, .. } => return ToolOutput {
+            content: "edit failed: malformed JSON arguments at byte ${at}"
+            is_error: true
+            target: "edit"
+            edit_fail: true
+        }
+    }
+    exec_edit(ctx, args)
+}
+
+priv fn clone_tool_output(o: ToolOutput) -> ToolOutput {
+    ToolOutput {
+        content: o.content.clone()
+        is_error: o.is_error
+        spill_path: o.spill_path.clone()
+        target: o.target.clone()
+        mutated_file: o.mutated_file
+        edit_ok: o.edit_ok
+        edit_fail: o.edit_fail
+        bash_command: o.bash_command.clone()
+    }
+}
+
 pub fn execute_tool_batch(
     mut ctx: ToolContext,
     turn: u64,
@@ -434,16 +480,46 @@ pub fn execute_tool_batch(
                     execute_read_only_call(job.workspace_root, job.cwd, job.call)
                 }
                 for k in 0..batch_out.len() {
-                    results.push(ToolOutput {
-                        content: batch_out[k].content.clone()
-                        is_error: batch_out[k].is_error
-                        spill_path: batch_out[k].spill_path.clone()
-                        target: batch_out[k].target.clone()
-                        mutated_file: batch_out[k].mutated_file
-                        edit_ok: batch_out[k].edit_ok
-                        edit_fail: batch_out[k].edit_fail
-                        bash_command: batch_out[k].bash_command.clone()
+                    results.push(clone_tool_output(batch_out[k]))
+                }
+            }
+        } else if calls[i].name == "edit" {
+            let run_start = i
+            let seen_paths: Map<str, bool> = Map.new()
+            while i < calls.len() && calls[i].name == "edit" {
+                let .Some(abs_path) = edit_call_resolved_path(ctx.cwd, calls[i].arguments) else {
+                    if i == run_start { i += 1 }
+                    break
+                }
+                if seen_paths.contains(abs_path) {
+                    break
+                }
+                seen_paths.insert(abs_path, true)
+                i += 1
+            }
+            let count = i - run_start
+            if count == 1 {
+                results.push(execute_tool_call(mut ctx, turn, calls[run_start]))
+            } else {
+                let jobs: Vec<EditJob> = []
+                for k in run_start..i {
+                    jobs.push(EditJob {
+                        workspace_root: ctx.workspace_root.clone()
+                        cwd: ctx.cwd.clone()
+                        edit_mode: ctx.edit_mode
+                        spill_dir: ctx.spill_dir.clone()
+                        call: redquill_swe_core.ToolCallData {
+                            id: calls[k].id.clone()
+                            name: calls[k].name.clone()
+                            arguments: calls[k].arguments.clone()
+                        }
                     })
+                }
+                let batch_out = std.tasks.par_map(jobs) { job =>
+                    execute_edit_job(job)
+                }
+                for k in 0..batch_out.len() {
+                    results.push(clone_tool_output(batch_out[k]))
                 }
             }
         } else {
