@@ -1,0 +1,260 @@
+namespace redquill_swe_core
+
+pub const VERSION: str = "0.1.0"
+
+@derive(Copy, Eq)
+pub enum EditMode {
+    Hashline
+    StrReplace
+}
+
+pub fn EditMode.as_str(mode: EditMode) -> str {
+    match mode {
+        .Hashline => "hashline"
+        .StrReplace => "str_replace"
+    }
+}
+
+pub fn EditMode.parse(raw: str) -> Option<EditMode> {
+    match raw {
+        "hashline" => .Some(.Hashline)
+        "str_replace" => .Some(.StrReplace)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RunOutcome {
+    Completed
+    MaxTurns
+    Aborted
+    Error
+}
+
+pub fn RunOutcome.as_str(o: RunOutcome) -> str {
+    match o {
+        .Completed => "completed"
+        .MaxTurns => "max_turns"
+        .Aborted => "aborted"
+        .Error => "error"
+    }
+}
+
+pub struct RunConfig {
+    pub task: str
+    pub base_url: str = "http://127.0.0.1:8080/v1"
+    pub model: str = "Inkling-2-Mini"
+    pub effort: f64 = 0.7
+    pub temperature: f64 = 1.0
+    pub top_p: f64 = 1.0
+    pub seed: Option<i64> = .None
+    pub max_turns: u64 = 40
+    pub max_ctx: u64 = 65536
+    pub max_thinking_chars: u64 = 24000
+    pub edit_mode: EditMode = .Hashline
+    pub json_output: bool = false
+    pub cwd: str = "."
+}
+
+pub struct TurnMetrics {
+    pub turn: u64
+    pub epoch: u64
+    pub prompt_tokens: u64 = 0
+    pub cached_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub prefill_ms: f64 = 0.0
+    pub decode_ms: f64 = 0.0
+    pub tool_calls: u64 = 0
+    pub tool_errors: u64 = 0
+    pub edit_ok: u64 = 0
+    pub edit_fail: u64 = 0
+    pub thinking_chars: u64 = 0
+    pub thinking_aborted: bool = false
+    pub finish_reason: str = ""
+}
+
+pub struct RunMetrics {
+    pub run_id: str
+    pub model: str
+    pub edit_mode: EditMode
+    pub effort: f64
+    pub outcome: RunOutcome
+    pub turns: u64 = 0
+    pub epochs: u64 = 1
+    pub prompt_tokens: u64 = 0
+    pub cached_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub prefill_ms: f64 = 0.0
+    pub decode_ms: f64 = 0.0
+    pub edit_ok: u64 = 0
+    pub edit_fail: u64 = 0
+    pub tool_errors: u64 = 0
+    pub elapsed_ms: u64 = 0
+    pub final_text: str = ""
+}
+
+pub enum AgentEvent {
+    RunStart { run_id: str, model: str, edit_mode: str, effort: f64, cwd: str }
+    TurnStart { turn: u64, epoch: u64 }
+    ThinkingDelta { turn: u64, text: str }
+    ContentDelta { turn: u64, text: str }
+    ToolCall { turn: u64, id: str, name: str, arguments: str }
+    ToolResult { turn: u64, id: str, name: str, is_error: bool, output: str, spill_path: str }
+    GuardTriggered { turn: u64, kind: str, detail: str }
+    EpochCompacted { turn: u64, epoch: u64, masked_messages: u64, saved_chars: u64 }
+    TurnEnd { metrics: TurnMetrics }
+    RunEnd { metrics: RunMetrics }
+    Error { turn: u64, message: str }
+}
+
+pub fn push_f64_json(mut out: std.bytes.Bytes, v: f64) {
+    if v != v {
+        out.push_str("0.0")
+        return
+    }
+    let neg = v < 0.0
+    let abs_v = if neg { 0.0 - v } else { v }
+    let scaled = (abs_v * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    if neg && scaled > 0 { out.push_byte('-') }
+    out.push_u64(whole)
+    out.push_byte('.')
+    if frac < 10 { out.push_byte('0') }
+    out.push_u64(frac)
+}
+
+priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str, comma: bool) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    std.json.push_str(mut out, val)
+}
+
+priv fn push_json_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64, comma: bool) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    out.push_u64(val)
+}
+
+priv fn push_json_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool, comma: bool) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_json_kv_f64(mut out: std.bytes.Bytes, key: str, val: f64, comma: bool) {
+    if comma { out.push_byte(',') }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    push_f64_json(mut out, val)
+}
+
+pub fn encode_turn_metrics_fields(mut out: std.bytes.Bytes, m: TurnMetrics) {
+    push_json_kv_u64(mut out, "turn", m.turn, true)
+    push_json_kv_u64(mut out, "epoch", m.epoch, true)
+    push_json_kv_u64(mut out, "prompt_tokens", m.prompt_tokens, true)
+    push_json_kv_u64(mut out, "cached_tokens", m.cached_tokens, true)
+    push_json_kv_u64(mut out, "completion_tokens", m.completion_tokens, true)
+    push_json_kv_f64(mut out, "prefill_ms", m.prefill_ms, true)
+    push_json_kv_f64(mut out, "decode_ms", m.decode_ms, true)
+    push_json_kv_u64(mut out, "tool_calls", m.tool_calls, true)
+    push_json_kv_u64(mut out, "tool_errors", m.tool_errors, true)
+    push_json_kv_u64(mut out, "edit_ok", m.edit_ok, true)
+    push_json_kv_u64(mut out, "edit_fail", m.edit_fail, true)
+    push_json_kv_u64(mut out, "thinking_chars", m.thinking_chars, true)
+    push_json_kv_bool(mut out, "thinking_aborted", m.thinking_aborted, true)
+    push_json_kv_str(mut out, "finish_reason", m.finish_reason, true)
+}
+
+pub fn encode_event_json(ev: AgentEvent) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    match ev {
+        .RunStart { run_id, model, edit_mode, effort, cwd } => {
+            push_json_kv_str(mut out, "type", "run_start", false)
+            push_json_kv_str(mut out, "run_id", run_id, true)
+            push_json_kv_str(mut out, "model", model, true)
+            push_json_kv_str(mut out, "edit_mode", edit_mode, true)
+            push_json_kv_f64(mut out, "effort", effort, true)
+            push_json_kv_str(mut out, "cwd", cwd, true)
+        }
+        .TurnStart { turn, epoch } => {
+            push_json_kv_str(mut out, "type", "turn_start", false)
+            push_json_kv_u64(mut out, "turn", turn, true)
+            push_json_kv_u64(mut out, "epoch", epoch, true)
+        }
+        .ThinkingDelta { turn, text } => {
+            push_json_kv_str(mut out, "type", "thinking_delta", false)
+            push_json_kv_u64(mut out, "turn", turn, true)
+            push_json_kv_str(mut out, "text", text, true)
+        }
+        .ContentDelta { turn, text } => {
+            push_json_kv_str(mut out, "type", "content_delta", false)
+            push_json_kv_u64(mut out, "turn", turn, true)
+            push_json_kv_str(mut out, "text", text, true)
+        }
+        .ToolCall { turn, id, name, arguments } => {
+            push_json_kv_str(mut out, "type", "tool_call", false)
+            push_json_kv_u64(mut out, "turn", turn, true)
+            push_json_kv_str(mut out, "id", id, true)
+            push_json_kv_str(mut out, "name", name, true)
+            push_json_kv_str(mut out, "arguments", arguments, true)
+        }
+        .ToolResult { turn, id, name, is_error, output, spill_path } => {
+            push_json_kv_str(mut out, "type", "tool_result", false)
+            push_json_kv_u64(mut out, "turn", turn, true)
+            push_json_kv_str(mut out, "id", id, true)
+            push_json_kv_str(mut out, "name", name, true)
+            push_json_kv_bool(mut out, "is_error", is_error, true)
+            push_json_kv_str(mut out, "output", output, true)
+            push_json_kv_str(mut out, "spill_path", spill_path, true)
+        }
+        .GuardTriggered { turn, kind, detail } => {
+            push_json_kv_str(mut out, "type", "guard_triggered", false)
+            push_json_kv_u64(mut out, "turn", turn, true)
+            push_json_kv_str(mut out, "kind", kind, true)
+            push_json_kv_str(mut out, "detail", detail, true)
+        }
+        .EpochCompacted { turn, epoch, masked_messages, saved_chars } => {
+            push_json_kv_str(mut out, "type", "epoch_compacted", false)
+            push_json_kv_u64(mut out, "turn", turn, true)
+            push_json_kv_u64(mut out, "epoch", epoch, true)
+            push_json_kv_u64(mut out, "masked_messages", masked_messages, true)
+            push_json_kv_u64(mut out, "saved_chars", saved_chars, true)
+        }
+        .TurnEnd { metrics } => {
+            push_json_kv_str(mut out, "type", "turn_end", false)
+            encode_turn_metrics_fields(mut out, metrics)
+        }
+        .RunEnd { metrics } => {
+            push_json_kv_str(mut out, "type", "run_end", false)
+            push_json_kv_str(mut out, "run_id", metrics.run_id, true)
+            push_json_kv_str(mut out, "model", metrics.model, true)
+            push_json_kv_str(mut out, "edit_mode", metrics.edit_mode.as_str(), true)
+            push_json_kv_f64(mut out, "effort", metrics.effort, true)
+            push_json_kv_str(mut out, "outcome", metrics.outcome.as_str(), true)
+            push_json_kv_u64(mut out, "turns", metrics.turns, true)
+            push_json_kv_u64(mut out, "epochs", metrics.epochs, true)
+            push_json_kv_u64(mut out, "prompt_tokens", metrics.prompt_tokens, true)
+            push_json_kv_u64(mut out, "cached_tokens", metrics.cached_tokens, true)
+            push_json_kv_u64(mut out, "completion_tokens", metrics.completion_tokens, true)
+            push_json_kv_f64(mut out, "prefill_ms", metrics.prefill_ms, true)
+            push_json_kv_f64(mut out, "decode_ms", metrics.decode_ms, true)
+            push_json_kv_u64(mut out, "edit_ok", metrics.edit_ok, true)
+            push_json_kv_u64(mut out, "edit_fail", metrics.edit_fail, true)
+            push_json_kv_u64(mut out, "tool_errors", metrics.tool_errors, true)
+            push_json_kv_u64(mut out, "elapsed_ms", metrics.elapsed_ms, true)
+            push_json_kv_str(mut out, "final_text", metrics.final_text, true)
+        }
+        .Error { turn, message } => {
+            push_json_kv_str(mut out, "type", "error", false)
+            push_json_kv_u64(mut out, "turn", turn, true)
+            push_json_kv_str(mut out, "message", message, true)
+        }
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}

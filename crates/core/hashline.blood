@@ -1,0 +1,493 @@
+namespace redquill_swe_core
+
+pub const DEFAULT_READ_LIMIT: u64 = 250
+
+const BASE36: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
+
+@overflow(wrap)
+pub fn line_hash(line: str) -> str {
+    let trimmed = line.trim()
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i).to_u64()
+        h = (h ^ b) * 0x100000001b3u64
+    }
+    h = h ^ (h >> 33)
+    h = h * 0xff51afd7ed558ccdu64
+    h = h ^ (h >> 33)
+    let bucket = h % 1296u64
+    let out = std.bytes.Bytes.with_capacity(2)
+    out.push_byte(BASE36[bucket / 36])
+    out.push_byte(BASE36[bucket % 36])
+    out.to_str() ?? "00"
+}
+
+pub fn split_lines_exact(content: str) -> (Vec<str>, bool) {
+    if content.is_empty() { return ([], false) }
+    let trailing_nl = content.byte(content.len() - 1) == '\n'
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..content.len() {
+        if content.byte(i) == '\n' {
+            let end = if i > start && content.byte(i - 1) == '\r' { i - 1 } else { i }
+            let seg: view str = content[start..end]
+            lines.push(seg.to_owned())
+            start = i + 1
+        }
+    }
+    if start < content.len() {
+        let end = if content.byte(content.len() - 1) == '\r' { content.len() - 1 } else { content.len() }
+        let seg: view str = content[start..end]
+        lines.push(seg.to_owned())
+    }
+    (lines, trailing_nl)
+}
+
+pub fn join_lines_exact(lines: Vec<str>, trailing_nl: bool) -> str {
+    if lines.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(lines.len() * 32)
+    for i in 0..lines.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(lines[i])
+    }
+    if trailing_nl { out.push_byte('\n') }
+    out.to_str() ?? ""
+}
+
+pub fn format_hashed_line(line_no: u64, line: str) -> str {
+    let h = line_hash(line)
+    "${line_no}:${h}|${line}"
+}
+
+pub fn format_read_window(content: str, start_line: u64, end_line: u64, max_lines: u64) -> str {
+    let (lines, _) = split_lines_exact(content)
+    let total = lines.len()
+    if total == 0 { return "[empty file, 0 lines]" }
+    let eff_max = if max_lines == 0 { DEFAULT_READ_LIMIT } else { max_lines }
+    let s = if start_line == 0 { 1 } else { start_line }
+    if s > total {
+        return "[start_line ${s} exceeds total lines ${total}]"
+    }
+    let requested_end = if end_line == 0 || end_line > total { total } else { end_line }
+    if requested_end < s {
+        return "[end_line ${requested_end} is before start_line ${s}; total lines ${total}]"
+    }
+    let cap_end = if s + eff_max - 1 < requested_end { s + eff_max - 1 } else { requested_end }
+    let out = std.bytes.Bytes.with_capacity((cap_end - s + 1) * 48)
+    out.push_str("[lines ")
+    out.push_u64(s)
+    out.push_byte('-')
+    out.push_u64(cap_end)
+    out.push_str(" of ")
+    out.push_u64(total)
+    out.push_str("]\n")
+    for line_no in s..=cap_end {
+        if line_no > s { out.push_byte('\n') }
+        let line = lines[line_no - 1]
+        out.push_u64(line_no)
+        out.push_byte(':')
+        out.push_str(line_hash(line))
+        out.push_byte('|')
+        out.push_str(line)
+    }
+    if cap_end < total {
+        out.push_str("\n[truncated: ")
+        out.push_u64(total - cap_end)
+        out.push_str(" more lines; pass start_line=")
+        out.push_u64(cap_end + 1)
+        out.push_str(" to continue]")
+    }
+    out.to_str() ?? ""
+}
+
+@derive(Copy, Eq)
+pub enum HashEditOp {
+    Replace
+    InsertAfter
+    Delete
+}
+
+pub fn HashEditOp.parse(raw: str) -> Option<HashEditOp> {
+    match raw {
+        "replace" => .Some(.Replace)
+        "insert_after" => .Some(.InsertAfter)
+        "delete" => .Some(.Delete)
+        _ => .None
+    }
+}
+
+pub struct HashEdit {
+    pub op: HashEditOp
+    pub start_line: u64
+    pub start_hash: str
+    pub end_line: u64 = 0
+    pub end_hash: str = ""
+    pub content: str = ""
+}
+
+pub enum EditOutcome {
+    Applied { content: str, diff: str, lines_added: u64, lines_removed: u64 }
+    Mismatch { message: str, refreshed_context: str }
+    Invalid { message: str }
+}
+
+pub fn parse_anchor(raw: str) -> Option<(u64, str)> {
+    let trimmed = raw.trim()
+    let colon = trimmed.find(":") catch { NotFound => return .None }
+    if colon == 0 || colon + 1 >= trimmed.len() { return .None }
+    let num_view: view str = trimmed[0..colon]
+    let line_no = std.num.parse_u64(num_view.to_owned()) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    if line_no == 0 { return .None }
+    let rest_view: view str = trimmed[colon + 1..]
+    let rest = rest_view.to_owned()
+    let hash_end = rest.find("|") catch { NotFound => rest.len() }
+    let hash_view: view str = rest[0..hash_end]
+    let hash = hash_view.to_owned().trim()
+    if hash.len() != 2 { return .None }
+    .Some((line_no, std.text.ascii_lower_str(hash)))
+}
+
+priv fn format_context_window(lines: Vec<str>, center_line: u64) -> str {
+    let total = lines.len()
+    if total == 0 { return "[empty file]" }
+    let lo = if center_line > 5 { center_line - 5 } else { 1 }
+    let hi = if center_line + 5 <= total { center_line + 5 } else { total }
+    let out = std.bytes.Bytes.with_capacity((hi - lo + 1) * 48)
+    for line_no in lo..=hi {
+        if line_no > lo { out.push_byte('\n') }
+        out.push_u64(line_no)
+        out.push_byte(':')
+        out.push_str(line_hash(lines[line_no - 1]))
+        out.push_byte('|')
+        out.push_str(lines[line_no - 1])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn split_replacement_lines(content: str) -> Vec<str> {
+    if content.is_empty() { return [] }
+    let (lines, _) = split_lines_exact(content)
+    lines
+}
+
+priv struct ValidatedEdit {
+    op: HashEditOp
+    start_line: u64
+    end_line: u64
+    content: str
+}
+
+priv fn sort_validated_desc(mut items: Vec<ValidatedEdit>) {
+    items.sort_by { a, b =>
+        if a.start_line > b.start_line {
+            Ordering.Less
+        } else if a.start_line < b.start_line {
+            Ordering.Greater
+        } else if a.op is .InsertAfter && !(b.op is .InsertAfter) {
+            Ordering.Less
+        } else if !(a.op is .InsertAfter) && b.op is .InsertAfter {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}
+
+pub fn apply_hashline_edits(original: str, path: str, edits: Vec<HashEdit>) -> EditOutcome {
+    if edits.is_empty() {
+        return .Invalid { message: "edits array is empty" }
+    }
+    let (orig_lines, orig_trailing_nl) = split_lines_exact(original)
+    let total = orig_lines.len()
+    let validated: Vec<ValidatedEdit> = []
+    let mismatch_msgs: Vec<str> = []
+    let mismatch_windows: Vec<str> = []
+    for i in 0..edits.len() {
+        let e = edits[i]
+        let eff_end = if e.end_line == 0 { e.start_line } else { e.end_line }
+        let eff_end_hash = if e.end_line == 0 { e.start_hash } else { e.end_hash }
+        if e.start_line == 0 || e.start_line > total {
+            return .Invalid { message: "edit ${i}: start_line ${e.start_line} out of range (1..${total})" }
+        }
+        if eff_end < e.start_line || eff_end > total {
+            return .Invalid { message: "edit ${i}: end_line ${eff_end} out of range (${e.start_line}..${total})" }
+        }
+        let actual_start = line_hash(orig_lines[e.start_line - 1])
+        let want_start = std.text.ascii_lower_str(e.start_hash)
+        if actual_start != want_start {
+            mismatch_msgs.push("line ${e.start_line} hash mismatch: expected ${want_start}, actual ${actual_start}")
+            mismatch_windows.push(format_context_window(orig_lines, e.start_line))
+        } else if eff_end != e.start_line {
+            let actual_end = line_hash(orig_lines[eff_end - 1])
+            let want_end = std.text.ascii_lower_str(eff_end_hash)
+            if actual_end != want_end {
+                mismatch_msgs.push("line ${eff_end} hash mismatch: expected ${want_end}, actual ${actual_end}")
+                mismatch_windows.push(format_context_window(orig_lines, eff_end))
+            }
+        }
+        validated.push(ValidatedEdit {
+            op: e.op
+            start_line: e.start_line
+            end_line: eff_end
+            content: e.content.clone()
+        })
+    }
+    if !mismatch_msgs.is_empty() {
+        return .Mismatch {
+            message: std.text.join(mismatch_msgs, "; ")
+            refreshed_context: std.text.join(mismatch_windows, "\n---\n")
+        }
+    }
+    sort_validated_desc(mut validated)
+    for i in 1..validated.len() {
+        let hi = validated[i - 1]
+        let lo = validated[i]
+        let same_insert = (hi.op is .InsertAfter) && !(lo.op is .InsertAfter) && hi.start_line == lo.end_line
+        if !same_insert && lo.end_line >= hi.start_line {
+            return .Invalid {
+                message: "overlapping edits covering lines ${lo.start_line}-${lo.end_line} and ${hi.start_line}-${hi.end_line}"
+            }
+        }
+    }
+    let work: Vec<str> = []
+    for i in 0..orig_lines.len() { work.push(orig_lines[i].clone()) }
+    for i in 0..validated.len() {
+        let e = validated[i]
+        let next: Vec<str> = []
+        match e.op {
+            .InsertAfter => {
+                for j in 0..e.start_line { next.push(work[j].clone()) }
+                let ins = split_replacement_lines(e.content)
+                for j in 0..ins.len() { next.push(ins[j].clone()) }
+                for j in e.start_line..work.len() { next.push(work[j].clone()) }
+            }
+            .Delete => {
+                let s0 = e.start_line - 1
+                let e0 = e.end_line
+                for j in 0..s0 { next.push(work[j].clone()) }
+                for j in e0..work.len() { next.push(work[j].clone()) }
+            }
+            .Replace => {
+                let s0 = e.start_line - 1
+                let e0 = e.end_line
+                for j in 0..s0 { next.push(work[j].clone()) }
+                let rep = split_replacement_lines(e.content)
+                for j in 0..rep.len() { next.push(rep[j].clone()) }
+                for j in e0..work.len() { next.push(work[j].clone()) }
+            }
+        }
+        work = next
+    }
+    let trailing_nl = if work.is_empty() { false } else { orig_trailing_nl || true }
+    let updated = join_lines_exact(work, trailing_nl)
+    let (diff_text, added, removed) = render_unified_diff(path, orig_lines, work, 3)
+    .Applied { content: updated, diff: diff_text, lines_added: added, lines_removed: removed }
+}
+
+pub struct StrReplaceEdit {
+    pub old_str: str
+    pub new_str: str
+    pub replace_all: bool = false
+}
+
+pub fn apply_str_replace(original: str, path: str, edit: StrReplaceEdit) -> EditOutcome {
+    if edit.old_str.is_empty() {
+        return .Invalid { message: "old_str must be non-empty" }
+    }
+    let positions: Vec<u64> = []
+    let pos: u64 = 0
+    while pos <= original.len() {
+        let hit = original.find_from(edit.old_str, pos) catch { NotFound => break }
+        positions.push(hit)
+        pos = hit + edit.old_str.len()
+    }
+    if positions.is_empty() {
+        return .Mismatch { message: "old_str not found in ${path}", refreshed_context: "" }
+    }
+    if !edit.replace_all && positions.len() > 1 {
+        return .Mismatch {
+            message: "old_str matched ${positions.len()} times in ${path}; provide more context or set replace_all=true"
+            refreshed_context: ""
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(original.len() + edit.new_str.len())
+    let cursor: u64 = 0
+    for i in 0..positions.len() {
+        let at = positions[i]
+        let pre: view str = original[cursor..at]
+        out.push_str(pre.to_owned())
+        out.push_str(edit.new_str)
+        cursor = at + edit.old_str.len()
+    }
+    let tail: view str = original[cursor..]
+    out.push_str(tail.to_owned())
+    let updated = out.to_str() ?? ""
+    let (old_lines, _) = split_lines_exact(original)
+    let (new_lines, _) = split_lines_exact(updated)
+    let (diff_text, added, removed) = render_unified_diff(path, old_lines, new_lines, 3)
+    .Applied { content: updated, diff: diff_text, lines_added: added, lines_removed: removed }
+}
+
+@derive(Copy, Eq)
+priv enum DiffTag {
+    Equal
+    Delete
+    Insert
+}
+
+priv struct DiffOp {
+    tag: DiffTag
+    line: str
+}
+
+priv fn compute_diff_ops(old_lines: Vec<str>, new_lines: Vec<str>) -> Vec<DiffOp> {
+    let prefix: u64 = 0
+    while prefix < old_lines.len() && prefix < new_lines.len() && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1
+    }
+    let old_rem = old_lines.len() - prefix
+    let new_rem = new_lines.len() - prefix
+    let suffix: u64 = 0
+    while suffix < old_rem && suffix < new_rem && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix] {
+        suffix += 1
+    }
+    let a_len = old_rem - suffix
+    let b_len = new_rem - suffix
+    let ops: Vec<DiffOp> = []
+    for i in 0..prefix {
+        ops.push(DiffOp { tag: .Equal, line: old_lines[i].clone() })
+    }
+    if a_len == 0 && b_len == 0 {
+        return ops
+    }
+    if a_len * b_len > 250_000 {
+        for i in 0..a_len {
+            ops.push(DiffOp { tag: .Delete, line: old_lines[prefix + i].clone() })
+        }
+        for j in 0..b_len {
+            ops.push(DiffOp { tag: .Insert, line: new_lines[prefix + j].clone() })
+        }
+    } else {
+        let cols = b_len + 1
+        let dp = Vec.filled<u32>((a_len + 1) * cols, 0u32)
+        let i = a_len
+        while i > 0 {
+            i -= 1
+            let j = b_len
+            while j > 0 {
+                j -= 1
+                if old_lines[prefix + i] == new_lines[prefix + j] {
+                    dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1u32
+                } else {
+                    let down = dp[(i + 1) * cols + j]
+                    let right = dp[i * cols + (j + 1)]
+                    dp[i * cols + j] = if down >= right { down } else { right }
+                }
+            }
+        }
+        let ai: u64 = 0
+        let bi: u64 = 0
+        while ai < a_len || bi < b_len {
+            if ai < a_len && bi < b_len && old_lines[prefix + ai] == new_lines[prefix + bi] {
+                ops.push(DiffOp { tag: .Equal, line: old_lines[prefix + ai].clone() })
+                ai += 1
+                bi += 1
+            } else if ai < a_len && (bi == b_len || dp[(ai + 1) * cols + bi] >= dp[ai * cols + (bi + 1)]) {
+                ops.push(DiffOp { tag: .Delete, line: old_lines[prefix + ai].clone() })
+                ai += 1
+            } else {
+                ops.push(DiffOp { tag: .Insert, line: new_lines[prefix + bi].clone() })
+                bi += 1
+            }
+        }
+    }
+    for k in 0..suffix {
+        ops.push(DiffOp { tag: .Equal, line: old_lines[old_lines.len() - suffix + k].clone() })
+    }
+    ops
+}
+
+pub fn render_unified_diff(path: str, old_lines: Vec<str>, new_lines: Vec<str>, context: u64) -> (str, u64, u64) {
+    let ops = compute_diff_ops(old_lines, new_lines)
+    let added: u64 = 0
+    let removed: u64 = 0
+    let changed_indices: Vec<u64> = []
+    for i in 0..ops.len() {
+        match ops[i].tag {
+            .Insert => {
+                added += 1
+                changed_indices.push(i)
+            }
+            .Delete => {
+                removed += 1
+                changed_indices.push(i)
+            }
+            .Equal => {}
+        }
+    }
+    if changed_indices.is_empty() {
+        return ("(no changes)", 0, 0)
+    }
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("--- a/")
+    out.push_str(path)
+    out.push_str("\n+++ b/")
+    out.push_str(path)
+    out.push_byte('\n')
+    let old_pos = Vec.filled<u64>(ops.len() + 1, 1)
+    let new_pos = Vec.filled<u64>(ops.len() + 1, 1)
+    let oa: u64 = 1
+    let nb: u64 = 1
+    for i in 0..ops.len() {
+        old_pos[i] = oa
+        new_pos[i] = nb
+        match ops[i].tag {
+            .Equal => {
+                oa += 1
+                nb += 1
+            }
+            .Delete => { oa += 1 }
+            .Insert => { nb += 1 }
+        }
+    }
+    old_pos[ops.len()] = oa
+    new_pos[ops.len()] = nb
+    let ci: u64 = 0
+    while ci < changed_indices.len() {
+        let first_chg = changed_indices[ci]
+        let hunk_start = if first_chg > context { first_chg - context } else { 0 }
+        let last_chg = first_chg
+        ci += 1
+        while ci < changed_indices.len() && changed_indices[ci] <= last_chg + context * 2 + 1 {
+            last_chg = changed_indices[ci]
+            ci += 1
+        }
+        let hunk_end = if last_chg + context + 1 < ops.len() { last_chg + context + 1 } else { ops.len() }
+        let a_start = old_pos[hunk_start]
+        let b_start = new_pos[hunk_start]
+        let a_count = old_pos[hunk_end] - a_start
+        let b_count = new_pos[hunk_end] - b_start
+        out.push_str("@@ -")
+        out.push_u64(a_start)
+        out.push_byte(',')
+        out.push_u64(a_count)
+        out.push_str(" +")
+        out.push_u64(b_start)
+        out.push_byte(',')
+        out.push_u64(b_count)
+        out.push_str(" @@\n")
+        for idx in hunk_start..hunk_end {
+            match ops[idx].tag {
+                .Equal => out.push_byte(' ')
+                .Delete => out.push_byte('-')
+                .Insert => out.push_byte('+')
+            }
+            out.push_str(ops[idx].line)
+            out.push_byte('\n')
+        }
+    }
+    (out.to_str() ?? "", added, removed)
+}

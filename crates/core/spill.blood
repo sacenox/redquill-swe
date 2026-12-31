@@ -1,0 +1,114 @@
+namespace redquill_swe_core
+
+pub const HEAD_LINES: u64 = 40
+pub const TAIL_LINES: u64 = 80
+pub const MAX_INLINE_BYTES: u64 = 10240
+
+pub struct VirtualizedOutput {
+    pub inline_text: str
+    pub spilled: bool
+    pub total_lines: u64
+    pub total_bytes: u64
+}
+
+pub fn strip_ansi(raw: str) -> str {
+    let dst = std.bytes.Bytes.with_capacity(raw.len())
+    let pending = ansi.Pending.None
+    ansi.strip_into(raw, mut pending, ansi.Strip.All, mut dst)
+    dst.to_str() ?? raw
+}
+
+priv fn normalize_line_endings(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\r' {
+            if i + 1 < text.len() && text.byte(i + 1) == '\n' {
+                out.push_byte('\n')
+                i += 2
+            } else {
+                out.push_byte('\n')
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? text
+}
+
+pub fn virtualize_output(
+    raw: str,
+    spill_path: str,
+    head_lines: u64 = HEAD_LINES,
+    tail_lines: u64 = TAIL_LINES,
+    max_bytes: u64 = MAX_INLINE_BYTES,
+) -> VirtualizedOutput {
+    let stripped = normalize_line_endings(strip_ansi(raw))
+    let (lines, _) = split_lines_exact(stripped)
+    let total_lines = lines.len()
+    let total_bytes = stripped.len()
+    let line_cap = head_lines + tail_lines
+    if total_lines <= line_cap && total_bytes <= max_bytes {
+        return VirtualizedOutput {
+            inline_text: stripped
+            spilled: false
+            total_lines
+            total_bytes
+        }
+    }
+    let stage3 = if total_lines > line_cap {
+        let buf = std.bytes.Bytes.with_capacity(max_bytes)
+        for i in 0..head_lines {
+            if i > 0 { buf.push_byte('\n') }
+            buf.push_str(lines[i])
+        }
+        let omitted = total_lines - line_cap
+        buf.push_str("\n\n[... omitted ")
+        buf.push_u64(omitted)
+        buf.push_str(" lines (total ")
+        buf.push_u64(total_lines)
+        buf.push_str(" lines, ")
+        buf.push_u64(total_bytes)
+        buf.push_str(" bytes); full output spilled to ")
+        buf.push_str(spill_path)
+        buf.push_str(" ...]\n\n")
+        let tail_start = total_lines - tail_lines
+        for i in tail_start..total_lines {
+            if i > tail_start { buf.push_byte('\n') }
+            buf.push_str(lines[i])
+        }
+        buf.to_str() ?? stripped
+    } else {
+        stripped
+    }
+    if stage3.len() <= max_bytes {
+        return VirtualizedOutput {
+            inline_text: stage3
+            spilled: true
+            total_lines
+            total_bytes
+        }
+    }
+    let banner = "\n\n[... output capped at ${max_bytes} bytes (total ${total_lines} lines, ${total_bytes} bytes); full output spilled to ${spill_path} ...]\n\n"
+    let avail = if max_bytes > banner.len() { max_bytes - banner.len() } else { 256 }
+    let head_budget = (avail * 35) / 100
+    let tail_budget = avail - head_budget
+    let h_end = stage3.floor_char_boundary(if head_budget < stage3.len() { head_budget } else { stage3.len() })
+    let raw_t_start = if stage3.len() > tail_budget { stage3.len() - tail_budget } else { 0 }
+    let t_start = stage3.floor_char_boundary(raw_t_start)
+    let capped = std.bytes.Bytes.with_capacity(max_bytes + 64)
+    let head_view: view str = stage3[0..h_end]
+    capped.push_str(head_view.to_owned())
+    capped.push_str(banner)
+    let tail_view: view str = stage3[t_start..]
+    capped.push_str(tail_view.to_owned())
+    VirtualizedOutput {
+        inline_text: capped.to_str() ?? ""
+        spilled: true
+        total_lines
+        total_bytes
+    }
+}

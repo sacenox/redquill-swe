@@ -1,0 +1,295 @@
+namespace redquill_swe_core
+
+test "hashline read formats anchors and caps at 250 lines" {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    for i in 1..=300 {
+        buf.push_str("line_")
+        buf.push_u64(i)
+        buf.push_byte('\n')
+    }
+    let text = buf.to_str() ?? ""
+    let out = format_read_window(text, 1, 0, DEFAULT_READ_LIMIT)
+    assert out.starts_with("[lines 1-250 of 300]\n")
+    let expected_l1 = format_hashed_line(1, "line_1")
+    assert out.contains(expected_l1)
+    assert out.contains("[truncated: 50 more lines; pass start_line=251 to continue]")
+    let tail = format_read_window(text, 251, 300, DEFAULT_READ_LIMIT)
+    assert tail.starts_with("[lines 251-300 of 300]\n")
+    assert !tail.contains("[truncated:")
+}
+
+test "hashline batch edits apply bottom-up atomically with unified diff" {
+    let src = "alpha\nbeta\ngamma\ndelta\nepsilon\n"
+    let h1 = line_hash("alpha")
+    let h2 = line_hash("beta")
+    let h4 = line_hash("delta")
+    let edits: Vec<HashEdit> = [
+        HashEdit { op: .InsertAfter, start_line: 1, start_hash: h1, content: "alpha_extra" }
+        HashEdit { op: .Replace, start_line: 2, start_hash: h2, content: "BETA_NEW" }
+        HashEdit { op: .Delete, start_line: 4, start_hash: h4 }
+    ]
+    let outcome = apply_hashline_edits(src, "sample.txt", edits)
+    match outcome {
+        .Applied { content, diff, lines_added, lines_removed } => {
+            assert content == "alpha\nalpha_extra\nBETA_NEW\ngamma\nepsilon\n"
+            assert lines_added == 2
+            assert lines_removed == 2
+            assert diff.contains("--- a/sample.txt")
+            assert diff.contains("+++ b/sample.txt")
+            assert diff.contains("+alpha_extra")
+            assert diff.contains("-beta")
+            assert diff.contains("+BETA_NEW")
+            assert diff.contains("-delta")
+        }
+        .Mismatch { .. } => assert false
+        .Invalid { .. } => assert false
+    }
+}
+
+test "hashline mismatch returns refreshed +-5 anchors inline without mutating" {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    for i in 1..=20 {
+        buf.push_str("row ")
+        buf.push_u64(i)
+        buf.push_byte('\n')
+    }
+    let src = buf.to_str() ?? ""
+    let good_h = line_hash("row 10")
+    let bad_h = if good_h == "zz" { "aa" } else { "zz" }
+    let edits: Vec<HashEdit> = [
+        HashEdit { op: .Replace, start_line: 10, start_hash: bad_h, content: "changed" }
+    ]
+    let outcome = apply_hashline_edits(src, "rows.txt", edits)
+    match outcome {
+        .Mismatch { message, refreshed_context } => {
+            assert message.contains("line 10 hash mismatch")
+            assert refreshed_context.contains(format_hashed_line(5, "row 5"))
+            assert refreshed_context.contains(format_hashed_line(10, "row 10"))
+            assert refreshed_context.contains(format_hashed_line(15, "row 15"))
+            assert !refreshed_context.starts_with("4:")
+            assert !refreshed_context.contains("\n4:")
+            assert !refreshed_context.contains("16:")
+        }
+        .Applied { .. } => assert false
+        .Invalid { .. } => assert false
+    }
+}
+
+test "hashline rejects overlapping edits and parses anchors with pipe" {
+    let parsed = parse_anchor("42:k9|some trailing text")
+    assert parsed is .Some(_)
+    if parsed is .Some((ln, h)) {
+        assert ln == 42
+        assert h == "k9"
+    }
+    let src = "a\nb\nc\nd\n"
+    let edits: Vec<HashEdit> = [
+        HashEdit { op: .Replace, start_line: 1, start_hash: line_hash("a"), end_line: 3, end_hash: line_hash("c"), content: "X" }
+        HashEdit { op: .Delete, start_line: 2, start_hash: line_hash("b") }
+    ]
+    let outcome = apply_hashline_edits(src, "x.txt", edits)
+    assert outcome is .Invalid { .. }
+}
+
+test "str_replace mode handles exact single replace and rejects ambiguous match" {
+    let src = "foo = 1\nbar = 2\nfoo = 1\n"
+    let amb = apply_str_replace(src, "a.py", StrReplaceEdit { old_str: "foo = 1", new_str: "foo = 9" })
+    assert amb is .Mismatch { .. }
+    let ok = apply_str_replace(src, "a.py", StrReplaceEdit { old_str: "bar = 2", new_str: "bar = 42" })
+    match ok {
+        .Applied { content, diff, .. } => {
+            assert content == "foo = 1\nbar = 42\nfoo = 1\n"
+            assert diff.contains("-bar = 2")
+            assert diff.contains("+bar = 42")
+        }
+        _ => assert false
+    }
+}
+
+test "spillover strips ANSI and virtualizes head 40 plus tail 80 lines" {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    for i in 1..=200 {
+        buf.push_str("\u{1b}[31mline_")
+        buf.push_u64(i)
+        buf.push_str("\u{1b}[0m\n")
+    }
+    let raw = buf.to_str() ?? ""
+    let v = virtualize_output(raw, ".redquill-swe/spill/1_bash.log")
+    assert v.spilled
+    assert v.total_lines == 200
+    assert !v.inline_text.contains("\u{1b}[31m")
+    assert v.inline_text.contains("line_1\n")
+    assert v.inline_text.contains("line_40\n")
+    assert !v.inline_text.contains("line_60\n")
+    assert v.inline_text.contains("line_121\n")
+    assert v.inline_text.contains("line_200")
+    assert v.inline_text.contains(".redquill-swe/spill/1_bash.log")
+    assert v.inline_text.contains("omitted 80 lines")
+}
+
+test "spillover enforces hard byte cap on long single line" {
+    let buf = std.bytes.Bytes.with_capacity(20000)
+    for _ in 0..2000 {
+        buf.push_str("abcdefghij")
+    }
+    let raw = buf.to_str() ?? ""
+    let v = virtualize_output(raw, ".redquill-swe/spill/2_bash.log", 40, 80, 2048)
+    assert v.spilled
+    assert v.inline_text.len() <= 2200
+    assert v.inline_text.contains(".redquill-swe/spill/2_bash.log")
+}
+
+test "thinking governor catches repeated n-grams and max char budget" {
+    let gov = ThinkingGovernor.new(50000, 4)
+    let phrase = "let me check the file again because maybe "
+    assert gov.feed(phrase) is .Continue
+    assert gov.feed(phrase) is .Continue
+    assert gov.feed(phrase) is .Continue
+    let v = gov.feed(phrase)
+    assert v is .Abort { .. }
+    let capped = ThinkingGovernor.new(20, 4)
+    assert capped.feed("short") is .Continue
+    assert capped.feed("this exceeds twenty characters easily") is .Abort { .. }
+}
+
+test "doom loop detector triggers at 3x identical failure and resets on success" {
+    let det = DoomLoopDetector.new(3)
+    assert det.record_failure("edit", "foo.py", "line 4 hash mismatch: expected aa") is .Ok
+    assert det.record_failure("edit", "foo.py", "line 4 hash mismatch: expected aa\nmore context") is .Ok
+    let third = det.record_failure("edit", "foo.py", "line 4 hash mismatch: expected aa")
+    match third {
+        .PivotRequired { count, guidance, .. } => {
+            assert count == 3
+            assert guidance.contains("edit(foo.py)")
+        }
+        .Ok => assert false
+    }
+    det.record_success("edit", "foo.py")
+    assert det.record_failure("edit", "foo.py", "line 4 hash mismatch: expected aa") is .Ok
+}
+
+test "pre-completion gate intercepts first finish after edit and clears after passing bash" {
+    let gate = CompletionGate.new()
+    assert gate.check_finish() is .Allow
+    gate.record_edit()
+    assert gate.edits_pending_verification() == 1
+    assert gate.check_finish() is .Intercept { .. }
+    assert gate.check_finish() is .Allow
+    gate.record_edit()
+    gate.record_bash("git status", false)
+    assert gate.edits_pending_verification() == 2
+    gate.record_bash("pytest", true)
+    assert gate.edits_pending_verification() == 2
+    gate.record_bash("pytest", false)
+    assert gate.edits_pending_verification() == 0
+    assert gate.check_finish() is .Allow
+}
+
+test "epoch masking compacts old tool payloads and reasoning while keeping recent turns" {
+    let big = std.bytes.Bytes.with_capacity(600)
+    for _ in 0..60 { big.push_str("0123456789") }
+    let big_str = big.to_str() ?? ""
+    let msgs: Vec<ChatMessage> = [
+        .System { content: "sys" }
+        .User { content: "fix bug" }
+        .Assistant { reasoning_content: big_str.clone(), content: "", tool_calls: [ToolCallData { id: "c1", name: "bash", arguments: "{}" }] }
+        .Tool { tool_call_id: "c1", name: "bash", content: big_str.clone(), is_error: false, spill_path: ".redquill-swe/spill/1_c1.log", masked: false }
+        .Assistant { reasoning_content: "recent think", content: "", tool_calls: [ToolCallData { id: "c2", name: "read", arguments: "{}" }] }
+        .Tool { tool_call_id: "c2", name: "read", content: big_str.clone(), is_error: false, spill_path: "", masked: false }
+    ]
+    let res = mask_epoch_observations(mut msgs, 2)
+    assert res.masked_messages == 2
+    assert res.saved_chars > 900
+    match msgs[2] {
+        .Assistant { reasoning_content, .. } => assert reasoning_content.is_empty()
+        _ => assert false
+    }
+    match msgs[3] {
+        .Tool { content, masked, .. } => {
+            assert masked
+            assert content.contains("[masked: bash output")
+            assert content.contains(".redquill-swe/spill/1_c1.log")
+        }
+        _ => assert false
+    }
+    match msgs[5] {
+        .Tool { masked, content, .. } => {
+            assert !masked
+            assert content.len() == 600
+        }
+        _ => assert false
+    }
+}
+
+test "sse stream parser handles reasoning_content, tool_calls, usage, timings, and DONE" {
+    let p = SseStreamParser.new()
+    let c1 = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan \"}}]}\n\n"
+    let c2 = "data: {\"choices\":[{\"delta\":{\"reasoning\":\"step 2\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}\n\n"
+    let c3 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\".py\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":420,\"completion_tokens\":35,\"prompt_tokens_details\":{\"cached_tokens\":380}},\"timings\":{\"prompt_ms\":12.5,\"predicted_ms\":48.25}}\n\n"
+    let c4 = "data: [DONE]\n\n"
+    let e1 = p.feed_bytes(c1)?
+    assert e1.len() == 1
+    assert e1[0].reasoning_delta == "plan "
+    let e2 = p.feed_bytes(c2)?
+    assert e2.len() == 1
+    assert e2[0].reasoning_delta == "step 2"
+    let _ = p.feed_bytes(c3)?
+    let e4 = p.feed_bytes(c4)?
+    assert e4.len() == 1
+    assert e4[0].done
+    assert p.is_done()
+    let turn = p.finish()?
+    assert turn.reasoning_content == "plan step 2"
+    assert turn.tool_calls.len() == 1
+    assert turn.tool_calls[0].id == "call_1"
+    assert turn.tool_calls[0].name == "read"
+    assert turn.tool_calls[0].arguments == "{\"path\":\"a.py\"}"
+    assert turn.finish_reason == "tool_calls"
+    assert turn.usage.prompt_tokens == 420
+    assert turn.usage.cached_tokens == 380
+    assert turn.usage.completion_tokens == 35
+    assert turn.usage.prefill_ms > 12.0 && turn.usage.prefill_ms < 13.0
+}
+
+test "request json echoes reasoning_content verbatim and sets is_error on failed tool results" {
+    let prompt = system_prompt(.Hashline)
+    assert prompt.len() < 3000
+    assert !prompt.contains("think carefully")
+    assert !prompt.contains("verify twice")
+    let req = ChatRequest {
+        model: "Inkling-2-Mini"
+        messages: [
+            .System { content: prompt }
+            .User { content: "hi" }
+            .Assistant {
+                reasoning_content: "exact thought"
+                content: ""
+                tool_calls: [ToolCallData { id: "t1", name: "bash", arguments: "{\"command\":\"false\"}" }]
+            }
+            .Tool {
+                tool_call_id: "t1"
+                name: "bash"
+                content: "exit 1"
+                is_error: true
+                spill_path: ""
+                masked: false
+            }
+        ]
+        edit_mode: .Hashline
+        reasoning_effort: 0.7
+        temperature: 1.0
+        top_p: 1.0
+        seed: .Some(42)
+    }
+    let body = encode_chat_request_json(req)
+    let parsed = std.json.Value.parse(body)?
+    assert parsed.get_view("model") is .Some(_)
+    assert body.contains("\"reasoning_content\":\"exact thought\"")
+    assert body.contains("\"is_error\":true")
+    assert body.contains("\"reasoning_effort\":0.70")
+    assert body.contains("\"seed\":42")
+    let schema_val = std.json.Value.parse(tools_schema_json(.Hashline))?
+    assert schema_val.len() == 6
+    let schema_sr = std.json.Value.parse(tools_schema_json(.StrReplace))?
+    assert schema_sr.len() == 6
+}

@@ -1,0 +1,444 @@
+namespace redquill_swe_core
+
+pub fn system_prompt(edit_mode: EditMode) -> str {
+    match edit_mode {
+        .Hashline => """
+        You are redquill-swe, a software engineering agent operating in a local workspace.
+
+        Tools:
+        - read(path, start_line?, end_line?): returns lines anchored as `line:hash|content` (max 250 lines).
+        - edit(path, edits[]): atomic batched edits. Each edit item has `op` (`replace`, `insert_after`, `delete`), `anchor` (`line:hash`), optional `end_anchor` (`line:hash` for multi-line replace/delete), and `content` (new text for replace/insert_after). On hash mismatch, refreshed `+-5` anchors are returned inline.
+        - write(path, content): create or overwrite a file.
+        - search(pattern, path?, glob?): regex search returning matches with `line:hash|` anchors.
+        - outline(path?): `.gitignore`-aware directory tree or symbol outline for a file.
+        - bash(command, timeout_sec?): run shell commands with persistent cwd; oversized output spills to `.redquill-swe/spill/`.
+
+        Rules:
+        - Batch independent read/search/outline calls in parallel.
+        - Keep edits minimal and local to the task.
+        - Run the relevant build or test command after editing, then stop and report the result concisely.
+        """
+        .StrReplace => """
+        You are redquill-swe, a software engineering agent operating in a local workspace.
+
+        Tools:
+        - read(path, start_line?, end_line?): returns numbered lines (max 250 lines).
+        - edit(path, old_str, new_str, replace_all?): exact string replacement in a file.
+        - write(path, content): create or overwrite a file.
+        - search(pattern, path?, glob?): regex search returning matches with line numbers.
+        - outline(path?): `.gitignore`-aware directory tree or symbol outline for a file.
+        - bash(command, timeout_sec?): run shell commands with persistent cwd; oversized output spills to `.redquill-swe/spill/`.
+
+        Rules:
+        - Batch independent read/search/outline calls in parallel.
+        - Keep edits minimal and local to the task.
+        - Run the relevant build or test command after editing, then stop and report the result concisely.
+        """
+    }
+}
+
+const TOOL_BASH_JSON: str = r#"{"function":{"description":"Run a bash command in the workspace with persistent cwd and timeout.","name":"bash","parameters":{"additionalProperties":false,"properties":{"command":{"description":"Shell command to execute.","type":"string"},"timeout_sec":{"description":"Timeout in seconds (default 60, max 600).","type":"integer"}},"required":["command"],"type":"object"}},"type":"function"}"#
+
+const TOOL_EDIT_HASHLINE_JSON: str = r#"{"function":{"description":"Apply atomic batched hashline edits to a file.","name":"edit","parameters":{"additionalProperties":false,"properties":{"edits":{"description":"List of hashline edit operations applied atomically.","items":{"additionalProperties":false,"properties":{"anchor":{"description":"Start line anchor in line:hash format.","type":"string"},"content":{"description":"Replacement or inserted text.","type":"string"},"end_anchor":{"description":"Optional inclusive end line anchor in line:hash format.","type":"string"},"op":{"description":"Edit operation.","enum":["replace","insert_after","delete"],"type":"string"}},"required":["op","anchor"],"type":"object"},"type":"array"},"path":{"description":"Workspace-relative or absolute file path.","type":"string"}},"required":["path","edits"],"type":"object"}},"type":"function"}"#
+
+const TOOL_EDIT_STR_REPLACE_JSON: str = r#"{"function":{"description":"Replace an exact string occurrence in a file.","name":"edit","parameters":{"additionalProperties":false,"properties":{"new_str":{"description":"Replacement string.","type":"string"},"old_str":{"description":"Exact target string to replace.","type":"string"},"path":{"description":"Workspace-relative or absolute file path.","type":"string"},"replace_all":{"description":"Replace all occurrences when true.","type":"boolean"}},"required":["path","old_str","new_str"],"type":"object"}},"type":"function"}"#
+
+const TOOL_OUTLINE_JSON: str = r#"{"function":{"description":"Show a .gitignore-aware directory tree or symbol outline for a file.","name":"outline","parameters":{"additionalProperties":false,"properties":{"path":{"description":"Optional directory or file path (defaults to workspace root).","type":"string"}},"type":"object"}},"type":"function"}"#
+
+const TOOL_READ_JSON: str = r#"{"function":{"description":"Read a file with line:hash| anchors (capped at 250 lines).","name":"read","parameters":{"additionalProperties":false,"properties":{"end_line":{"description":"Optional 1-indexed inclusive end line.","type":"integer"},"path":{"description":"Workspace-relative or absolute file path.","type":"string"},"start_line":{"description":"Optional 1-indexed start line (default 1).","type":"integer"}},"required":["path"],"type":"object"}},"type":"function"}"#
+
+const TOOL_SEARCH_JSON: str = r#"{"function":{"description":"Search files with a regex pattern, returning matches with line:hash| anchors.","name":"search","parameters":{"additionalProperties":false,"properties":{"glob":{"description":"Optional filename glob filter.","type":"string"},"path":{"description":"Optional subdirectory or file path.","type":"string"},"pattern":{"description":"Regex search pattern.","type":"string"}},"required":["pattern"],"type":"object"}},"type":"function"}"#
+
+const TOOL_WRITE_JSON: str = r#"{"function":{"description":"Create or overwrite a file and run a syntax check.","name":"write","parameters":{"additionalProperties":false,"properties":{"content":{"description":"Full file contents to write.","type":"string"},"path":{"description":"Workspace-relative or absolute file path.","type":"string"}},"required":["path","content"],"type":"object"}},"type":"function"}"#
+
+pub fn tools_schema_json(edit_mode: EditMode) -> str {
+    let edit_tool = match edit_mode {
+        .Hashline => TOOL_EDIT_HASHLINE_JSON
+        .StrReplace => TOOL_EDIT_STR_REPLACE_JSON
+    }
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_byte('[')
+    out.push_str(TOOL_BASH_JSON)
+    out.push_byte(',')
+    out.push_str(edit_tool)
+    out.push_byte(',')
+    out.push_str(TOOL_OUTLINE_JSON)
+    out.push_byte(',')
+    out.push_str(TOOL_READ_JSON)
+    out.push_byte(',')
+    out.push_str(TOOL_SEARCH_JSON)
+    out.push_byte(',')
+    out.push_str(TOOL_WRITE_JSON)
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+pub struct ToolCallData {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
+pub enum ChatMessage {
+    System { content: str }
+    User { content: str }
+    Assistant { reasoning_content: str, content: str, tool_calls: Vec<ToolCallData> }
+    Tool { tool_call_id: str, name: str, content: str, is_error: bool, spill_path: str, masked: bool }
+}
+
+pub struct ChatRequest {
+    pub model: str
+    pub messages: Vec<ChatMessage>
+    pub edit_mode: EditMode
+    pub reasoning_effort: f64
+    pub temperature: f64
+    pub top_p: f64
+    pub seed: Option<i64> = .None
+    pub max_tokens: u64 = 16384
+}
+
+pub fn encode_chat_request_json(req: ChatRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_byte('{')
+    push_json_kv_str(mut out, "model", req.model, false)
+    push_json_kv_bool(mut out, "stream", true, true)
+    out.push_str(",\"stream_options\":{\"include_usage\":true}")
+    push_json_kv_f64(mut out, "reasoning_effort", req.reasoning_effort, true)
+    push_json_kv_f64(mut out, "temperature", req.temperature, true)
+    push_json_kv_f64(mut out, "top_p", req.top_p, true)
+    if req.seed is .Some(seed_val) {
+        out.push_str(",\"seed\":")
+        out.push_i64(seed_val)
+    }
+    push_json_kv_u64(mut out, "max_tokens", req.max_tokens, true)
+    out.push_str(",\"tools\":")
+    out.push_str(tools_schema_json(req.edit_mode))
+    out.push_str(",\"messages\":[")
+    for i in 0..req.messages.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        match req.messages[i] {
+            .System { content } => {
+                push_json_kv_str(mut out, "role", "system", false)
+                push_json_kv_str(mut out, "content", content, true)
+            }
+            .User { content } => {
+                push_json_kv_str(mut out, "role", "user", false)
+                push_json_kv_str(mut out, "content", content, true)
+            }
+            .Assistant { reasoning_content, content, tool_calls } => {
+                push_json_kv_str(mut out, "role", "assistant", false)
+                if !reasoning_content.is_empty() {
+                    push_json_kv_str(mut out, "reasoning_content", reasoning_content, true)
+                }
+                if !content.is_empty() || tool_calls.is_empty() {
+                    push_json_kv_str(mut out, "content", content, true)
+                } else {
+                    out.push_str(",\"content\":null")
+                }
+                if !tool_calls.is_empty() {
+                    out.push_str(",\"tool_calls\":[")
+                    for j in 0..tool_calls.len() {
+                        if j > 0 { out.push_byte(',') }
+                        let tc = tool_calls[j]
+                        out.push_byte('{')
+                        push_json_kv_str(mut out, "id", tc.id, false)
+                        push_json_kv_str(mut out, "type", "function", true)
+                        out.push_str(",\"function\":{")
+                        push_json_kv_str(mut out, "name", tc.name, false)
+                        push_json_kv_str(mut out, "arguments", tc.arguments, true)
+                        out.push_str("}}")
+                    }
+                    out.push_byte(']')
+                }
+            }
+            .Tool { tool_call_id, name, content, is_error, .. } => {
+                push_json_kv_str(mut out, "role", "tool", false)
+                push_json_kv_str(mut out, "tool_call_id", tool_call_id, true)
+                push_json_kv_str(mut out, "name", name, true)
+                push_json_kv_str(mut out, "content", content, true)
+                if is_error {
+                    push_json_kv_bool(mut out, "is_error", true, true)
+                }
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+@derive(Copy)
+pub struct StreamUsage {
+    pub prompt_tokens: u64 = 0
+    pub cached_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub prefill_ms: f64 = 0.0
+    pub decode_ms: f64 = 0.0
+    pub has_usage: bool = false
+}
+
+pub struct AssistantTurn {
+    pub reasoning_content: str
+    pub content: str
+    pub tool_calls: Vec<ToolCallData>
+    pub finish_reason: str
+    pub usage: StreamUsage
+}
+
+pub struct SseDeltaEvent {
+    pub reasoning_delta: str = ""
+    pub content_delta: str = ""
+    pub done: bool = false
+}
+
+priv struct PartialToolCall {
+    id: str
+    name: str
+    args: std.bytes.Bytes
+}
+
+pub struct SseStreamParser {
+    line_buf: std.bytes.Bytes
+    data_buf: std.bytes.Bytes
+    has_data: bool
+    reasoning: std.bytes.Bytes
+    content: std.bytes.Bytes
+    tools: Vec<PartialToolCall>
+    finish_reason: str
+    usage: StreamUsage
+    done: bool
+}
+
+pub fn SseStreamParser.new() -> SseStreamParser {
+    SseStreamParser {
+        line_buf: std.bytes.Bytes.with_capacity(512)
+        data_buf: std.bytes.Bytes.with_capacity(512)
+        has_data: false
+        reasoning: std.bytes.Bytes.with_capacity(1024)
+        content: std.bytes.Bytes.with_capacity(1024)
+        tools: []
+        finish_reason: ""
+        usage: StreamUsage {}
+        done: false
+    }
+}
+
+pub fn SseStreamParser.is_done(p: SseStreamParser) -> bool { p.done }
+
+priv fn get_u64_field(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(fv) {
+        fv.as_u64()
+    } else {
+        .None
+    }
+}
+
+priv fn get_f64_field(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(fv) {
+        fv.as_f64()
+    } else {
+        .None
+    }
+}
+
+priv fn get_str_field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(fv) {
+        fv.as_str()
+    } else {
+        .None
+    }
+}
+
+priv fn ensure_tool_slot(mut tools: Vec<PartialToolCall>, idx: u64) {
+    while tools.len() <= idx {
+        let next_idx = tools.len()
+        tools.push(PartialToolCall {
+            id: "call_${next_idx}"
+            name: ""
+            args: std.bytes.Bytes.with_capacity(128)
+        })
+    }
+}
+
+priv fn apply_tool_call_delta(mut p: SseStreamParser, tc_val: std.json.Value) {
+    let idx = get_u64_field(tc_val, "index") ?? p.tools.len()
+    ensure_tool_slot(mut p.tools, idx)
+    if get_str_field(tc_val, "id") is .Some(id) && !id.is_empty() {
+        p.tools[idx].id = id
+    }
+    if tc_val.get_view("function") is .Some(fn_val) {
+        if get_str_field(fn_val, "name") is .Some(name) && !name.is_empty() {
+            p.tools[idx].name.push(name)
+        }
+        if get_str_field(fn_val, "arguments") is .Some(args) && !args.is_empty() {
+            p.tools[idx].args.push_str(args)
+        }
+    }
+}
+
+priv fn apply_usage_and_timings(mut p: SseStreamParser, root: std.json.Value) {
+    if root.get_view("usage") is .Some(u) {
+        if !u.is_null() {
+            p.usage.has_usage = true
+            if get_u64_field(u, "prompt_tokens") is .Some(pt) { p.usage.prompt_tokens = pt }
+            if get_u64_field(u, "completion_tokens") is .Some(ct) { p.usage.completion_tokens = ct }
+            if get_u64_field(u, "cached_tokens") is .Some(cached) { p.usage.cached_tokens = cached }
+            if u.get_view("prompt_tokens_details") is .Some(det) {
+                if get_u64_field(det, "cached_tokens") is .Some(cached) {
+                    p.usage.cached_tokens = cached
+                }
+            }
+        }
+    }
+    if root.get_view("timings") is .Some(t) {
+        if !t.is_null() {
+            if get_f64_field(t, "prompt_ms") is .Some(pm) { p.usage.prefill_ms = pm }
+            if get_f64_field(t, "predicted_ms") is .Some(dm) { p.usage.decode_ms = dm }
+            if get_u64_field(t, "cache_n") is .Some(cn) && p.usage.cached_tokens == 0 {
+                p.usage.cached_tokens = cn
+            }
+        }
+    }
+}
+
+priv fn process_sse_payload(mut p: SseStreamParser, payload: str) -> SseDeltaEvent fails { std.json.Bad } {
+    let trimmed = payload.trim()
+    if trimmed.is_empty() { return SseDeltaEvent {} }
+    if trimmed == "[DONE]" {
+        p.done = true
+        return SseDeltaEvent { done: true }
+    }
+    let root = std.json.Value.parse(trimmed)?
+    apply_usage_and_timings(mut p, root)
+    let reasoning_delta = ""
+    let content_delta = ""
+    if root.get_view("choices") is .Some(choices) {
+        if choices.at_view(0) is .Some(c0) {
+            if get_str_field(c0, "finish_reason") is .Some(fr) && !fr.is_empty() {
+                p.finish_reason = fr
+            }
+            if c0.get_view("delta") is .Some(delta) {
+                if get_str_field(delta, "reasoning_content") is .Some(rc) && !rc.is_empty() {
+                    p.reasoning.push_str(rc)
+                    reasoning_delta.push(rc)
+                } else if get_str_field(delta, "reasoning") is .Some(rc) && !rc.is_empty() {
+                    p.reasoning.push_str(rc)
+                    reasoning_delta.push(rc)
+                }
+                if get_str_field(delta, "content") is .Some(ct) && !ct.is_empty() {
+                    p.content.push_str(ct)
+                    content_delta.push(ct)
+                }
+                if delta.get_view("tool_calls") is .Some(tcs) {
+                    for i in 0..tcs.len() {
+                        if tcs.at_view(i) is .Some(tc) {
+                            apply_tool_call_delta(mut p, tc)
+                        }
+                    }
+                }
+            } else if c0.get_view("message") is .Some(msg) {
+                if get_str_field(msg, "reasoning_content") is .Some(rc) && !rc.is_empty() {
+                    p.reasoning.push_str(rc)
+                    reasoning_delta.push(rc)
+                } else if get_str_field(msg, "reasoning") is .Some(rc) && !rc.is_empty() {
+                    p.reasoning.push_str(rc)
+                    reasoning_delta.push(rc)
+                }
+                if get_str_field(msg, "content") is .Some(ct) && !ct.is_empty() {
+                    p.content.push_str(ct)
+                    content_delta.push(ct)
+                }
+                if msg.get_view("tool_calls") is .Some(tcs) {
+                    for i in 0..tcs.len() {
+                        if tcs.at_view(i) is .Some(tc) {
+                            apply_tool_call_delta(mut p, tc)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    SseDeltaEvent { reasoning_delta, content_delta, done: false }
+}
+
+priv fn flush_sse_event(mut p: SseStreamParser) -> Option<SseDeltaEvent> fails { std.json.Bad } {
+    if !p.has_data { return .None }
+    let payload = p.data_buf.to_str() ?? ""
+    p.data_buf.clear()
+    p.has_data = false
+    .Some(process_sse_payload(mut p, payload)?)
+}
+
+priv fn feed_sse_line(mut p: SseStreamParser, line: str) -> Option<SseDeltaEvent> fails { std.json.Bad } {
+    if line.is_empty() {
+        return flush_sse_event(mut p)?
+    }
+    if line.byte(0) == ':' { return .None }
+    if line.starts_with("data:") {
+        let start = if line.len() > 5 && line.byte(5) == ' ' { 6 } else { 5 }
+        let slice_v: view str = line[start..]
+        if p.has_data { p.data_buf.push_byte('\n') }
+        p.data_buf.push_str(slice_v.to_owned())
+        p.has_data = true
+    }
+    .None
+}
+
+pub fn SseStreamParser.feed_bytes(mut p: SseStreamParser, chunk: [u8]) -> Vec<SseDeltaEvent> fails { std.json.Bad } {
+    let events: Vec<SseDeltaEvent> = []
+    for i in 0..chunk.len() {
+        let b = chunk[i]
+        if b == '\n' {
+            let raw = p.line_buf.to_str() ?? ""
+            p.line_buf.clear()
+            let clean = if !raw.is_empty() && raw.byte(raw.len() - 1) == '\r' {
+                let v: view str = raw[0..raw.len() - 1]
+                v.to_owned()
+            } else {
+                raw
+            }
+            if feed_sse_line(mut p, clean)? is .Some(ev) {
+                events.push(ev)
+            }
+        } else {
+            p.line_buf.push_byte(b)
+        }
+    }
+    events
+}
+
+pub fn SseStreamParser.finish(mut p: SseStreamParser) -> AssistantTurn fails { std.json.Bad } {
+    if !p.line_buf.is_empty() {
+        let raw = p.line_buf.to_str() ?? ""
+        p.line_buf.clear()
+        let _ = feed_sse_line(mut p, raw)?
+    }
+    let _ = flush_sse_event(mut p)?
+    let out_tools: Vec<ToolCallData> = []
+    for i in 0..p.tools.len() {
+        out_tools.push(ToolCallData {
+            id: p.tools[i].id.clone()
+            name: p.tools[i].name.clone()
+            arguments: p.tools[i].args.to_str() ?? ""
+        })
+    }
+    let fr = if p.finish_reason.is_empty() && !out_tools.is_empty() {
+        "tool_calls"
+    } else {
+        p.finish_reason.clone()
+    }
+    AssistantTurn {
+        reasoning_content: p.reasoning.to_str() ?? ""
+        content: p.content.to_str() ?? ""
+        tool_calls: out_tools
+        finish_reason: fr
+        usage: p.usage
+    }
+}
+
+pub fn parse_non_streaming_response(body: str) -> AssistantTurn fails { std.json.Bad } {
+    let p = SseStreamParser.new()
+    let _ = process_sse_payload(mut p, body)?
+    p.finish()?
+}
