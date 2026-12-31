@@ -47,6 +47,9 @@ test "parse_cli accepts flags before and after task" {
         "--reset-kv"
         "--retry"
         "3"
+        "--kv-drop-threshold"
+        "0.55"
+        "--no-kv-drop"
         "--cwd"
         "/tmp/ws"
         "fix the bug"
@@ -65,12 +68,18 @@ test "parse_cli accepts flags before and after task" {
             assert config.json_output
             assert config.reset_kv
             assert config.retry == 3
+            assert !config.kv_drop
+            assert config.kv_drop_threshold > 0.54 && config.kv_drop_threshold < 0.56
             assert config.cwd == "/tmp/ws"
         }
         _ => assert false
     }
     let bad_retry = try parse_cli(["run", "--retry", "0", "task"])
     assert bad_retry.is_err()
+    let bad_thr0 = try parse_cli(["run", "--kv-drop-threshold", "0", "task"])
+    assert bad_thr0.is_err()
+    let bad_thr1 = try parse_cli(["run", "--kv-drop-threshold", "1.0", "task"])
+    assert bad_thr1.is_err()
 }
 
 test "trace sink writes both jsonl and sqlite via bsqlite" {
@@ -84,6 +93,16 @@ test "trace sink writes both jsonl and sqlite via bsqlite" {
             edit_mode: "hashline"
             effort: 0.7
             cwd: tmp.path()
+        })
+        sink.record_event(.KvDrop {
+            turn: 1
+            kind: "reasoning"
+            start_pos: 30u32
+            end_pos: 130u32
+            dropped: 100
+            full_kv_len: 1200
+            logical_pos: 1300
+            drop_ms: 1.25
         })
         sink.record_event(.TurnEnd {
             metrics: redquill_swe_core.TurnMetrics {
@@ -99,6 +118,9 @@ test "trace sink writes both jsonl and sqlite via bsqlite" {
                 decode_ms: 22.0
                 tool_calls: 1
                 edit_ok: 1
+                kv_drops_count: 1
+                kv_tokens_dropped: 100
+                kv_drop_ms_total: 1.25
                 finish_reason: "tool_calls"
             }
         })
@@ -117,17 +139,22 @@ test "trace sink writes both jsonl and sqlite via bsqlite" {
             prefill_ms: 14.5
             decode_ms: 22.0
             edit_ok: 1
+            kv_drops_count: 1
+            kv_tokens_dropped: 100
+            kv_drop_ms_total: 1.25
             elapsed_ms: 100
             final_text: "done"
         }
         sink.flush(metrics)?
         assert std.sys.Fs.exists(sink.jsonl_path)?
         assert std.sys.Fs.exists(sink.db_path)?
+        let jsonl_text = std.sys.Fs.read_text(sink.jsonl_path)?
+        assert jsonl_text.contains("\"type\":\"kv_drop\"")
         let db = bsqlite.Database.open(sink.db_path)?
         defer db.close()
-        let rows = db.query("SELECT run_id, attempts, cached_tokens, edit_ok, outcome FROM runs")?
+        let rows = db.query("SELECT run_id, attempts, cached_tokens, edit_ok, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, outcome FROM runs")?
         assert rows.len() == 1
-        let turn_rows = db.query("SELECT attempt, turn, context_tokens, context_exact, cached_tokens FROM turns")?
+        let turn_rows = db.query("SELECT attempt, turn, context_tokens, context_exact, cached_tokens, kv_drops_count, kv_tokens_dropped FROM turns")?
         assert turn_rows.len() == 1
     }
 }
@@ -198,8 +225,10 @@ test "tokenize and kv reset endpoint parsing and json codec" {
     assert (parsed_req.get("text")?.as_str() ?? "") == "hello \"world\""
     assert !(parsed_req.get("parse_special")?.as_bool() ?? true)
 
-    assert parse_tokenize_response_json("{\"count\":42,\"tokens\":[1,2,3]}") is .Some(42)
-    assert parse_tokenize_response_json("{\"tokens\":[10,20,30,40]}") is .Some(4)
+    let p1 = parse_tokenize_response_json("{\"count\":42,\"tokens\":[1,2,3]}")
+    assert p1 is .Some(tp) && tp.count == 42 && tp.tokens.len() == 3 && tp.tokens[2] == 3u32
+    let p2 = parse_tokenize_response_json("{\"tokens\":[10,20,30,40]}")
+    assert p2 is .Some(tp) && tp.count == 4 && tp.tokens.len() == 4 && tp.tokens[0] == 10u32
     assert parse_tokenize_response_json("{}") is .None
     assert parse_tokenize_response_json("not json") is .None
 }
@@ -232,10 +261,493 @@ test "tokenize_text and reset_kv_cache handle 200 exact and 404/405 fallback ove
             let k0 = try reset_kv_cache(base_url)
             let k1 = try reset_kv_cache(base_url)
             std.tasks.Task.join_ok(move srv)
-            assert r0 is .Ok(.Exact { count: 17 })
+            assert r0 is .Ok(.Exact { count: 17, .. })
+            if r0 is .Ok(.Exact { tokens, .. }) {
+                assert tokens.len() == 4 && tokens[3] == 4u32
+            }
             assert r1 is .Ok(.Unsupported)
             assert k0 is .Ok(.Reset)
             assert k1 is .Ok(.Unsupported)
+        }
+    }
+}
+
+priv fn mock_push_text_tokens(mut out: Vec<u32>, text: str, salt: u32) {
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            out.push(913u32)
+            i += 1
+            continue
+        }
+        let acc: u32 = salt
+        let taken: u64 = 0
+        while i < text.len() && text.byte(i) != '\n' && taken < 4 {
+            acc = acc * 31u32 + text.byte(i).to_u32()
+            i += 1
+            taken += 1
+        }
+        out.push(1000u32 + (acc % 50000u32))
+    }
+}
+
+priv fn mock_tokenize_chat_body(body: str) -> Vec<u32> {
+    let toks: Vec<u32> = [1u32]
+    for k in 0..20 {
+        toks.push((10 + k).to_u32())
+    }
+    let root = std.json.Value.parse(body.trim()) catch { std.json.Bad { .. } => return toks }
+    let .Some(msgs) = root.get_view("messages") else { return toks }
+    for i in 0..msgs.len() {
+        let .Some(m) = msgs.at_view(i) else { continue }
+        let role = if m.get_view("role") is .Some(rv) { rv.as_str() ?? "" } else { "" }
+        let role_tok: u32 = match role {
+            "system" => 900u32
+            "user" => 901u32
+            "assistant" => 902u32
+            "tool" => 903u32
+            _ => 904u32
+        }
+        toks.push(role_tok)
+        if m.get_view("reasoning_content") is .Some(rcv) {
+            if rcv.as_str() is .Some(rc) && !rc.is_empty() {
+                toks.push(910u32)
+                mock_push_text_tokens(mut toks, rc, 7u32)
+                toks.push(911u32)
+            }
+        }
+        if m.get_view("content") is .Some(cv) {
+            if cv.as_str() is .Some(ct) && !ct.is_empty() {
+                toks.push(912u32)
+                mock_push_text_tokens(mut toks, ct, 13u32)
+                toks.push(911u32)
+            }
+        }
+        if m.get_view("tool_calls") is .Some(tcv) {
+            if tcv.is_array() && tcv.len() > 0 {
+                toks.push(914u32)
+                for j in 0..tcv.len() {
+                    toks.push((920 + j).to_u32())
+                }
+            }
+        }
+        toks.push(919u32)
+    }
+    toks.push(990u32)
+    toks.push(991u32)
+    toks
+}
+
+priv fn encode_mock_tokens_response(toks: Vec<u32>) -> str {
+    let out = std.bytes.Bytes.with_capacity(toks.len() * 6 + 48)
+    out.push_str("{\"count\":")
+    out.push_u64(toks.len())
+    out.push_str(",\"tokens\":[")
+    for i in 0..toks.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(toks[i].to_u64())
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"count\":0,\"tokens\":[]}"
+}
+
+priv fn send_mock_http_json(fd: std.os.Fd, status: u16, reason: str, body: str) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 160)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason)
+    out.push_str("\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\n\r\n")
+    out.push_str(body)
+    let _ = try std.sys.Net.send(fd, out)
+}
+
+priv fn mock_read_http_req(fd: std.os.Fd) -> Option<(ParsedHttpHead, str)> needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: u64 = 0
+    loop {
+        let raw = rx.view_of()
+        if find_header_end(raw) is .Some(e) {
+            hdr_end = e
+            break
+        }
+        let n = std.sys.Net.recv(fd, mut rx) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { return .None }
+    }
+    let hdr_str = std.text.from_utf8_slice(rx.view_of()[0..hdr_end]) catch { std.Malformed { .. } => return .None }
+    let .Some(head) = parse_http_request_head(hdr_str) else { return .None }
+    let body = std.bytes.Bytes.with_capacity(head.content_length)
+    body.push_bytes(rx.view_of()[hdr_end..])
+    while body.len() < head.content_length {
+        let n = std.sys.Net.recv(fd, mut body) catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+    }
+    let body_raw = body.view_of()
+    let take_len = if body_raw.len() > head.content_length { head.content_length } else { body_raw.len() }
+    let body_str = std.text.from_utf8_slice(body_raw[0..take_len]) catch { std.Malformed { .. } => return .None }
+    .Some((head, body_str))
+}
+
+priv fn make_repeated_lines_file(prefix_tag: str, line_count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(line_count * 48)
+    out.push_str("${prefix_tag}_header_alpha\n")
+    out.push_str("${prefix_tag}_header_beta\n")
+    for i in 1..=line_count {
+        out.push_str("${prefix_tag}_body_row_${i}_payload_0123456789abcdef\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn make_tool_call_completion_json(call_id: str, path: str, reasoning: str, prompt_toks: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(reasoning.len() + 320)
+    out.push_str("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"reasoning_content\":")
+    std.json.push_str(mut out, reasoning)
+    out.push_str(",\"content\":null,\"tool_calls\":[{\"id\":")
+    std.json.push_str(mut out, call_id)
+    out.push_str(",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":")
+    std.json.push_str(mut out, "{\"path\":\"${path}\"}")
+    out.push_str("}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":")
+    out.push_u64(prompt_toks)
+    out.push_str(",\"completion_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":")
+    out.push_u64(prompt_toks)
+    out.push_str("}},\"timings\":{\"prompt_ms\":2.0,\"predicted_ms\":10.0}}")
+    out.to_str() ?? "{}"
+}
+
+priv fn make_final_completion_json(text: str, prompt_toks: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 256)
+    out.push_str("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":")
+    std.json.push_str(mut out, text)
+    out.push_str("},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":")
+    out.push_u64(prompt_toks)
+    out.push_str(",\"completion_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":")
+    out.push_u64(prompt_toks)
+    out.push_str("}},\"timings\":{\"prompt_ms\":1.5,\"predicted_ms\":5.0}}")
+    out.to_str() ?? "{}"
+}
+
+test "kv drop e2e: exact drop commits compacted history and records metrics over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_kvdrop_ok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "big.txt"), make_repeated_lines_file("BIG", 45))?
+        std.sys.write_text(std.path.join(root, "pad.txt"), make_repeated_lines_file("PAD", 90))?
+        std.sys.write_text(std.path.join(root, "note.txt"), "ok\n")?
+
+        let reasoning_buf = std.bytes.Bytes.with_capacity(900)
+        for k in 0..30 {
+            reasoning_buf.push_str("OLD_THINK_MARKER_segment_${k} ")
+        }
+        let old_reasoning = reasoning_buf.to_str() ?? ""
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let srv_state: std.sync.Shared<std.sync.Mutex<(u64, u64, str)>> = std.sync.Shared.new_mutex((0u64, 0u64, ""))
+        defer std.sync.Shared.release_mutex(move srv_state)
+
+        scope {
+            let srv = fork {
+                let srv_state_bg = srv_state.share()
+                defer std.sync.Shared.release_mutex(move srv_state_bg)
+                let chat_step: u64 = 0
+                let logical_pos: u64 = 0
+                let full_kv_len: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        let toks = mock_tokenize_chat_body(body)
+                        send_mock_http_json(cfd, 200u16, "OK", encode_mock_tokens_response(toks))
+                    } else if head.path == "/v1/kv/drop" {
+                        let root_v = std.json.Value.parse(body.trim()) catch { std.json.Bad { .. } => {
+                            send_mock_http_json(cfd, 400u16, "Bad Request", "{\"error\":{\"message\":\"bad json\",\"type\":\"invalid_request_error\"}}")
+                            std.sys.Net.close_quiet(move cfd)
+                            continue
+                        } }
+                        let sp = root_v.get_view("start_pos")
+                        let ep = root_v.get_view("end_pos")
+                        let s_val = if sp is .Some(sv) { sv.as_u64() ?? 0 } else { 0 }
+                        let e_val = if ep is .Some(ev) { ev.as_u64() ?? 0 } else { 0 }
+                        if s_val == 0 || e_val <= s_val || e_val > full_kv_len || e_val + 1024 >= logical_pos {
+                            send_mock_http_json(cfd, 400u16, "Bad Request", "{\"error\":{\"message\":\"span overlaps SWA tail or exceeds full_kv_len\",\"type\":\"invalid_request_error\"}}")
+                        } else {
+                            let dropped = e_val - s_val
+                            full_kv_len -= dropped
+                            srv_state_bg.with_mutex { mut st =>
+                                let (dc, dt, last_b) = st
+                                st = (dc + 1, dt + dropped, last_b)
+                            }
+                            let resp = "{\"status\":\"ok\",\"dropped\":${dropped},\"full_kv_len\":${full_kv_len},\"logical_pos\":${logical_pos},\"drop_ms\":1.11}"
+                            send_mock_http_json(cfd, 200u16, "OK", resp)
+                        }
+                    } else if head.path == "/v1/chat/completions" {
+                        chat_step += 1
+                        let req_toks = mock_tokenize_chat_body(body).len()
+                        if req_toks > full_kv_len {
+                            let added = req_toks - full_kv_len
+                            full_kv_len = req_toks
+                            logical_pos += added
+                        }
+                        if chat_step == 1 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("c1", "big.txt", old_reasoning.clone(), req_toks))
+                        } else if chat_step == 2 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("c2", "pad.txt", "step2_keep", req_toks))
+                        } else if chat_step == 3 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("c3", "note.txt", "step3_recent", req_toks))
+                        } else {
+                            srv_state_bg.with_mutex { mut st =>
+                                let (dc, dt, _) = st
+                                st = (dc, dt, body.clone())
+                            }
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("all done", req_toks))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg = redquill_swe_core.RunConfig {
+                task: "inspect files"
+                base_url: base_url.clone()
+                model: "Inkling-2-Mini"
+                max_turns: 6
+                max_ctx: 2800
+                kv_drop: true
+                kv_drop_threshold: 0.65
+                cwd: root
+            }
+            let kv_kinds: Vec<str> = []
+            let epoch_compacts: u64 = 0
+            let metrics = run_agent(cfg, "run_kvdrop_e2e") { ev =>
+                match ev {
+                    .KvDrop { kind, .. } => kv_kinds.push(kind.clone())
+                    .EpochCompacted { .. } => epoch_compacts += 1
+                    _ => {}
+                }
+            }
+            std.tasks.Task.join_ok(move srv)
+
+            assert metrics.outcome is .Completed
+            assert metrics.kv_drops_count == 3
+            assert metrics.kv_tokens_dropped > 400
+            assert metrics.kv_drop_ms_total > 3.30 && metrics.kv_drop_ms_total < 3.36
+            assert metrics.epochs == 1
+            assert epoch_compacts == 0
+            assert kv_kinds.len() == 3
+            assert kv_kinds[0] == "reasoning"
+            assert kv_kinds[1] == "reasoning"
+            assert kv_kinds[2] == "tool_prefix"
+
+            let (srv_drops, srv_dropped_toks, turn4_body) = srv_state.with_mutex { mut st =>
+                let (dc, dt, lb) = st
+                (dc, dt, lb.clone())
+            }
+            assert srv_drops == 3
+            assert srv_dropped_toks == metrics.kv_tokens_dropped
+            assert !turn4_body.contains("OLD_THINK_MARKER")
+            assert !turn4_body.contains("step2_keep")
+            assert turn4_body.contains("step3_recent")
+            assert turn4_body.contains("BIG_header_alpha")
+            assert !turn4_body.contains("BIG_body_row_40")
+            assert !turn4_body.contains("[masked:")
+            assert turn4_body.contains("PAD_body_row_80")
+        }
+    }
+}
+
+test "kv drop e2e: 400 rolls back candidate mutation and 404 disables kv drop and falls back to masking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_kvdrop_fb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "big.txt"), make_repeated_lines_file("BIG", 45))?
+        std.sys.write_text(std.path.join(root, "pad.txt"), make_repeated_lines_file("PAD", 90))?
+
+        let reasoning_buf = std.bytes.Bytes.with_capacity(900)
+        for k in 0..30 {
+            reasoning_buf.push_str("ROLLBACK_REASON_segment_${k} ")
+        }
+        let old_reasoning = reasoning_buf.to_str() ?? ""
+
+        let addr1 = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener1 = std.sys.Net.listen(addr1, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener1)
+        let port1 = std.sys.Net.local_port(listener1)?
+        let base_url1 = "http://127.0.0.1:${port1}/v1"
+
+        let srv1_res: std.sync.Shared<std.sync.Mutex<(u64, str)>> = std.sync.Shared.new_mutex((0u64, ""))
+        defer std.sync.Shared.release_mutex(move srv1_res)
+
+        scope {
+            let srv1 = fork {
+                let srv1_bg = srv1_res.share()
+                defer std.sync.Shared.release_mutex(move srv1_bg)
+                let chat_step: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener1) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        let toks = mock_tokenize_chat_body(body)
+                        send_mock_http_json(cfd, 200u16, "OK", encode_mock_tokens_response(toks))
+                    } else if head.path == "/v1/kv/drop" {
+                        srv1_bg.with_mutex { mut st =>
+                            let (c, lb) = st
+                            st = (c + 1, lb)
+                        }
+                        send_mock_http_json(cfd, 400u16, "Bad Request", "{\"error\":{\"message\":\"overlaps active SWA tail\",\"type\":\"invalid_request_error\"}}")
+                    } else if head.path == "/v1/chat/completions" {
+                        chat_step += 1
+                        let req_toks = mock_tokenize_chat_body(body).len()
+                        if chat_step == 1 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("c1", "big.txt", old_reasoning.clone(), req_toks))
+                        } else if chat_step == 2 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("c2", "pad.txt", "recent", req_toks))
+                        } else {
+                            srv1_bg.with_mutex { mut st =>
+                                let (c, _) = st
+                                st = (c, body.clone())
+                            }
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("done 400", req_toks))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg1 = redquill_swe_core.RunConfig {
+                task: "test 400 rollback"
+                base_url: base_url1
+                model: "Inkling-2-Mini"
+                max_turns: 6
+                max_ctx: 2800
+                kv_drop: true
+                kv_drop_threshold: 0.65
+                cwd: root.clone()
+            }
+            let sess1 = AgentSession.new("sess_400", cfg1)
+            let m1 = sess1.run_prompt("test 400 rollback", { => false }, { _, _ => .Allow }) { _ => () }
+            std.tasks.Task.join_ok(move srv1)
+
+            assert m1.outcome is .Completed
+            assert m1.kv_drops_count == 0
+            assert m1.kv_tokens_dropped == 0
+            assert sess1.kv_drop_supported
+            let (drop_calls1, turn3_body1) = srv1_res.with_mutex { mut st =>
+                let (c, lb) = st
+                (c, lb.clone())
+            }
+            assert drop_calls1 >= 1
+            assert turn3_body1.contains("ROLLBACK_REASON_segment_0")
+            assert turn3_body1.contains("BIG_body_row_40")
+        }
+
+        let addr2 = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener2 = std.sys.Net.listen(addr2, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener2)
+        let port2 = std.sys.Net.local_port(listener2)?
+        let base_url2 = "http://127.0.0.1:${port2}/v1"
+
+        let srv2_res: std.sync.Shared<std.sync.Mutex<(u64, str)>> = std.sync.Shared.new_mutex((0u64, ""))
+        defer std.sync.Shared.release_mutex(move srv2_res)
+
+        scope {
+            let srv2 = fork {
+                let srv2_bg = srv2_res.share()
+                defer std.sync.Shared.release_mutex(move srv2_bg)
+                let chat_step: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener2) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        let toks = mock_tokenize_chat_body(body)
+                        send_mock_http_json(cfd, 200u16, "OK", encode_mock_tokens_response(toks))
+                    } else if head.path == "/v1/kv/drop" {
+                        srv2_bg.with_mutex { mut st =>
+                            let (c, lb) = st
+                            st = (c + 1, lb)
+                        }
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    } else if head.path == "/v1/chat/completions" {
+                        chat_step += 1
+                        let req_toks = mock_tokenize_chat_body(body).len()
+                        if chat_step == 1 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("c1", "big.txt", old_reasoning.clone(), req_toks))
+                        } else if chat_step == 2 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("c2", "big.txt", "step2", req_toks))
+                        } else if chat_step == 3 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("c3", "big.txt", "step3", req_toks))
+                        } else if chat_step == 4 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("c4", "pad.txt", "step4", req_toks))
+                        } else {
+                            srv2_bg.with_mutex { mut st =>
+                                let (c, _) = st
+                                st = (c, body.clone())
+                            }
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("done 404", req_toks))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg2 = redquill_swe_core.RunConfig {
+                task: "test 404 fallback"
+                base_url: base_url2
+                model: "Inkling-2-Mini"
+                max_turns: 8
+                max_ctx: 2200
+                kv_drop: true
+                kv_drop_threshold: 0.65
+                cwd: root
+            }
+            let sess2 = AgentSession.new("sess_404", cfg2)
+            let epoch_compacts2: u64 = 0
+            let m2 = sess2.run_prompt("test 404 fallback", { => false }, { _, _ => .Allow }) { ev =>
+                if ev is .EpochCompacted { .. } {
+                    epoch_compacts2 += 1
+                }
+            }
+            std.tasks.Task.join_ok(move srv2)
+
+            assert m2.outcome is .Completed
+            assert m2.kv_drops_count == 0
+            assert !sess2.kv_drop_supported
+            assert epoch_compacts2 >= 1
+            assert m2.epochs >= 2
+            let (drop_calls2, final_body2) = srv2_res.with_mutex { mut st =>
+                let (c, lb) = st
+                (c, lb.clone())
+            }
+            assert drop_calls2 == 1
+            assert final_body2.contains("[masked: read output")
         }
     }
 }

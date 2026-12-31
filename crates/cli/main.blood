@@ -30,6 +30,8 @@ priv fn usage_text() -> str {
       --max-turns N               Maximum agent turns per prompt (default: 40)
       --max-ctx N                 Context window budget in tokens (default: 65536)
       --edit-mode MODE            Edit mode: hashline | str_replace (default: hashline)
+      --kv-drop-threshold RATIO   Trigger POST /kv/drop above context ratio (default: 0.65)
+      --no-kv-drop                Disable POST /kv/drop zero-re-prefill compaction
       --cwd DIR                   Workspace directory (default: .)
       -h, --help                  Show this help message
       --version                   Print version
@@ -82,6 +84,14 @@ priv fn parse_edit_mode_flag(v: str) -> redquill_swe_core.EditMode fails { CliEr
     mode
 }
 
+priv fn parse_kv_drop_threshold_flag(v: str) -> f64 fails { CliError } {
+    let ratio = parse_f64_flag(v, "--kv-drop-threshold")?
+    if ratio != ratio || ratio <= 0.0 || ratio >= 1.0 {
+        fail CliError { message: "--kv-drop-threshold must be between 0.0 and 1.0 (exclusive); got '${v}'" }
+    }
+    ratio
+}
+
 priv fn parse_run_cli(args: Vec<str>) -> CliAction fails { CliError } {
     let cfg = redquill_swe_core.RunConfig { task: "" }
     let task_parts: Vec<str> = []
@@ -129,6 +139,12 @@ priv fn parse_run_cli(args: Vec<str>) -> CliAction fails { CliError } {
             if parsed == 0 { fail CliError { message: "--retry must be >= 1" } }
             cfg.retry = parsed
             i += 2
+        } else if a == "--kv-drop-threshold" {
+            cfg.kv_drop_threshold = parse_kv_drop_threshold_flag(next_arg(args, i, a)?)?
+            i += 2
+        } else if a == "--no-kv-drop" {
+            cfg.kv_drop = false
+            i += 1
         } else if a == "--cwd" {
             cfg.cwd = next_arg(args, i, a)?
             i += 2
@@ -184,6 +200,12 @@ priv fn parse_acp_cli(args: Vec<str>) -> CliAction fails { CliError } {
         } else if a == "--auto-approve" {
             cfg.auto_approve = true
             i += 1
+        } else if a == "--kv-drop-threshold" {
+            cfg.kv_drop_threshold = parse_kv_drop_threshold_flag(next_arg(args, i, a)?)?
+            i += 2
+        } else if a == "--no-kv-drop" {
+            cfg.kv_drop = false
+            i += 1
         } else if a == "--cwd" {
             cfg.cwd = next_arg(args, i, a)?
             i += 2
@@ -237,6 +259,12 @@ priv fn parse_web_cli(args: Vec<str>) -> CliAction fails { CliError } {
         } else if a == "--edit-mode" {
             cfg.edit_mode = parse_edit_mode_flag(next_arg(args, i, a)?)?
             i += 2
+        } else if a == "--kv-drop-threshold" {
+            cfg.kv_drop_threshold = parse_kv_drop_threshold_flag(next_arg(args, i, a)?)?
+            i += 2
+        } else if a == "--no-kv-drop" {
+            cfg.kv_drop = false
+            i += 1
         } else if a == "--cwd" {
             cfg.cwd = next_arg(args, i, a)?
             i += 2
@@ -282,7 +310,7 @@ priv fn print_human_summary(m: redquill_swe_core.RunMetrics, trace_path: str) ne
     }
     let cache_pct: u64 = if m.prompt_tokens > 0 { (m.cached_tokens * 100) / m.prompt_tokens } else { 0 }
     write_stdout_line(
-        "[redquill-swe] outcome=${m.outcome.as_str()} attempts=${m.attempts} turns=${m.turns} epochs=${m.epochs} prompt=${m.prompt_tokens} cached=${m.cached_tokens} (${cache_pct}%) completion=${m.completion_tokens} edits=${m.edit_ok}/${m.edit_ok + m.edit_fail} tool_errors=${m.tool_errors} elapsed_ms=${m.elapsed_ms} trace=${trace_path}",
+        "[redquill-swe] outcome=${m.outcome.as_str()} attempts=${m.attempts} turns=${m.turns} epochs=${m.epochs} prompt=${m.prompt_tokens} cached=${m.cached_tokens} (${cache_pct}%) completion=${m.completion_tokens} kv_drops=${m.kv_drops_count}(-${m.kv_tokens_dropped}t) edits=${m.edit_ok}/${m.edit_ok + m.edit_fail} tool_errors=${m.tool_errors} elapsed_ms=${m.elapsed_ms} trace=${trace_path}",
     )
 }
 

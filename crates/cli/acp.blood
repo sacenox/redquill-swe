@@ -11,6 +11,8 @@ pub struct AcpConfig {
     pub max_ctx: u64 = 65536
     pub edit_mode: redquill_swe_core.EditMode = .Hashline
     pub auto_approve: bool = false
+    pub kv_drop: bool = true
+    pub kv_drop_threshold: f64 = redquill_swe_core.DEFAULT_KV_DROP_THRESHOLD
     pub cwd: str = "."
 }
 
@@ -433,6 +435,29 @@ pub fn encode_acp_event_update(
             push_str_array(mut u, guard_triggers)
             u.push_str("}}")
         }
+        .KvDrop { turn, kind, start_pos, end_pos, dropped, full_kv_len, logical_pos, drop_ms } => {
+            u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":")
+            u.push_u64(full_kv_len)
+            u.push_str(",\"size\":")
+            u.push_u64(max_ctx)
+            u.push_str(",\"_meta\":{\"turn\":")
+            u.push_u64(turn)
+            u.push_str(",\"kv_drop_kind\":")
+            std.json.push_str(mut u, kind)
+            u.push_str(",\"start_pos\":")
+            u.push_u64(start_pos.to_u64())
+            u.push_str(",\"end_pos\":")
+            u.push_u64(end_pos.to_u64())
+            u.push_str(",\"dropped\":")
+            u.push_u64(dropped)
+            u.push_str(",\"full_kv_len\":")
+            u.push_u64(full_kv_len)
+            u.push_str(",\"logical_pos\":")
+            u.push_u64(logical_pos)
+            u.push_str(",\"drop_ms\":")
+            redquill_swe_core.push_f64_json(mut u, drop_ms)
+            u.push_str("}}")
+        }
         .EpochCompacted { turn, epoch, masked_messages, saved_chars } => {
             u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":0,\"size\":")
             u.push_u64(max_ctx)
@@ -481,6 +506,12 @@ pub fn encode_acp_event_update(
             u.push_u64(metrics.edit_fail)
             u.push_str(",\"tool_errors\":")
             u.push_u64(metrics.tool_errors)
+            u.push_str(",\"kv_drops_count\":")
+            u.push_u64(metrics.kv_drops_count)
+            u.push_str(",\"kv_tokens_dropped\":")
+            u.push_u64(metrics.kv_tokens_dropped)
+            u.push_str(",\"kv_drop_ms_total\":")
+            redquill_swe_core.push_f64_json(mut u, metrics.kv_drop_ms_total)
             u.push_str(",\"guard_triggers\":")
             push_str_array(mut u, guard_triggers)
             u.push_str("}}")
@@ -570,6 +601,12 @@ pub fn encode_prompt_result(m: redquill_swe_core.RunMetrics, guard_triggers: Vec
     out.push_u64(m.edit_fail)
     out.push_str(",\"tool_errors\":")
     out.push_u64(m.tool_errors)
+    out.push_str(",\"kv_drops_count\":")
+    out.push_u64(m.kv_drops_count)
+    out.push_str(",\"kv_tokens_dropped\":")
+    out.push_u64(m.kv_tokens_dropped)
+    out.push_str(",\"kv_drop_ms_total\":")
+    redquill_swe_core.push_f64_json(mut out, m.kv_drop_ms_total)
     out.push_str(",\"guard_triggers\":")
     push_str_array(mut out, guard_triggers)
     out.push_str("}}")
@@ -740,6 +777,8 @@ pub fn handle_acp_message(
                 max_turns: state.config.max_turns
                 max_ctx: state.config.max_ctx
                 edit_mode
+                kv_drop: state.config.kv_drop
+                kv_drop_threshold: state.config.kv_drop_threshold
                 cwd
             }
             let sess = AgentSession.new(sid, cfg)

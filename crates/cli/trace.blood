@@ -41,6 +41,9 @@ pub fn TraceSink.record_event(mut sink: TraceSink, ev: redquill_swe_core.AgentEv
             edit_fail: metrics.edit_fail
             thinking_chars: metrics.thinking_chars
             thinking_aborted: metrics.thinking_aborted
+            kv_drops_count: metrics.kv_drops_count
+            kv_tokens_dropped: metrics.kv_tokens_dropped
+            kv_drop_ms_total: metrics.kv_drop_ms_total
             finish_reason: metrics.finish_reason.clone()
         })
     }
@@ -73,6 +76,9 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         edit_ok INTEGER NOT NULL,
         edit_fail INTEGER NOT NULL,
         tool_errors INTEGER NOT NULL,
+        kv_drops_count INTEGER NOT NULL,
+        kv_tokens_dropped INTEGER NOT NULL,
+        kv_drop_ms_total REAL NOT NULL,
         elapsed_ms INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS turns (
@@ -93,6 +99,9 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         edit_fail INTEGER NOT NULL,
         thinking_chars INTEGER NOT NULL,
         thinking_aborted INTEGER NOT NULL,
+        kv_drops_count INTEGER NOT NULL,
+        kv_tokens_dropped INTEGER NOT NULL,
+        kv_drop_ms_total REAL NOT NULL,
         finish_reason TEXT NOT NULL
     );
     """
@@ -116,10 +125,13 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         .Int(metrics.edit_ok.to_i64())
         .Int(metrics.edit_fail.to_i64())
         .Int(metrics.tool_errors.to_i64())
+        .Int(metrics.kv_drops_count.to_i64())
+        .Int(metrics.kv_tokens_dropped.to_i64())
+        .Real(metrics.kv_drop_ms_total)
         .Int(metrics.elapsed_ms.to_i64())
     ]
     let _ = db.exec_params(
-        "INSERT OR REPLACE INTO runs (run_id, model, edit_mode, effort, outcome, attempts, turns, epochs, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, edit_ok, edit_fail, tool_errors, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO runs (run_id, model, edit_mode, effort, outcome, attempts, turns, epochs, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, edit_ok, edit_fail, tool_errors, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         run_params,
     ) catch {
         e => fail TraceError { message: "failed to insert run trace row: ${bsqlite.error_text(e)}" }
@@ -146,10 +158,13 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
             .Int(t.edit_fail.to_i64())
             .Int(t.thinking_chars.to_i64())
             .Int(aborted_i64)
+            .Int(t.kv_drops_count.to_i64())
+            .Int(t.kv_tokens_dropped.to_i64())
+            .Real(t.kv_drop_ms_total)
             val_text(t.finish_reason)
         ]
         let _ = db.exec_params(
-            "INSERT INTO turns (run_id, attempt, turn, epoch, context_tokens, context_exact, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, tool_calls, tool_errors, edit_ok, edit_fail, thinking_chars, thinking_aborted, finish_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO turns (run_id, attempt, turn, epoch, context_tokens, context_exact, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, tool_calls, tool_errors, edit_ok, edit_fail, thinking_chars, thinking_aborted, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, finish_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             turn_params,
         ) catch {
             e => fail TraceError { message: "failed to insert turn trace row: ${bsqlite.error_text(e)}" }

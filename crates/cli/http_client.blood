@@ -18,9 +18,13 @@ pub struct StreamOutcome {
     pub elapsed_ms: u64 = 0
 }
 
-@derive(Copy, Eq)
+pub struct TokenizedPrompt {
+    pub count: u64
+    pub tokens: Vec<u32>
+}
+
 pub enum TokenizeResult {
-    Exact { count: u64 }
+    Exact { count: u64, tokens: Vec<u32> }
     Unsupported
 }
 
@@ -530,34 +534,74 @@ pub fn encode_tokenize_request_json(text: str) -> str {
     out.to_str() ?? "{\"text\":\"\",\"parse_special\":false}"
 }
 
-pub fn parse_tokenize_response_json(body: str) -> Option<u64> {
+pub fn parse_tokenize_response_json(body: str) -> Option<TokenizedPrompt> {
     let root = std.json.Value.parse(body.trim()) catch { std.json.Bad { .. } => return .None }
-    if root.get_view("count") is .Some(cv) {
-        if cv.as_u64() is .Some(n) {
-            return .Some(n)
-        }
-    }
+    let tokens: Vec<u32> = []
+    let has_tokens = false
     if root.get_view("tokens") is .Some(tv) {
         if tv.is_array() {
-            return .Some(tv.len())
+            has_tokens = true
+            for i in 0..tv.len() {
+                let .Some(item) = tv.at_view(i) else { return .None }
+                let .Some(val) = item.as_u64() else { return .None }
+                if val > 4294967295u64 { return .None }
+                tokens.push(val.to_u32())
+            }
         }
+    }
+    if root.get_view("count") is .Some(cv) {
+        if cv.as_u64() is .Some(n) {
+            return .Some(TokenizedPrompt { count: n, tokens })
+        }
+    }
+    if has_tokens {
+        let n = tokens.len()
+        return .Some(TokenizedPrompt { count: n, tokens })
     }
     .None
 }
 
-pub fn tokenize_text(base_url: str, text: str) -> TokenizeResult needs { std.sys.Dns, std.sys.Net } fails { HttpError } {
+priv fn post_tokenize(base_url: str, req_json: str) -> TokenizeResult needs { std.sys.Dns, std.sys.Net } fails { HttpError } {
     let ep = parse_api_endpoint(base_url, "/tokenize")?
-    let resp = post_json(ep, encode_tokenize_request_json(text))?
+    let resp = post_json(ep, req_json)?
     if resp.status == 404u16 || resp.status == 405u16 {
         return .Unsupported
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
         fail HttpError { message: "HTTP ${resp.status} from ${base_url}/tokenize: ${resp.body.trim()}" }
     }
-    let .Some(count) = parse_tokenize_response_json(resp.body) else {
+    let .Some(parsed) = parse_tokenize_response_json(resp.body) else {
         fail HttpError { message: "malformed /tokenize response from ${base_url}: ${resp.body.trim()}" }
     }
-    .Exact { count }
+    .Exact { count: parsed.count, tokens: parsed.tokens }
+}
+
+pub fn tokenize_text(base_url: str, text: str) -> TokenizeResult needs { std.sys.Dns, std.sys.Net } fails { HttpError } {
+    post_tokenize(base_url, encode_tokenize_request_json(text))?
+}
+
+pub fn tokenize_messages(
+    base_url: str,
+    messages: Vec<redquill_swe_core.ChatMessage>,
+    edit_mode: redquill_swe_core.EditMode,
+    reasoning_effort: f64,
+) -> TokenizeResult needs { std.sys.Dns, std.sys.Net } fails { HttpError } {
+    let req = redquill_swe_core.encode_tokenize_messages_json(messages, edit_mode, reasoning_effort)
+    post_tokenize(base_url, req)?
+}
+
+pub fn drop_kv_span(
+    base_url: str,
+    start_pos: u32,
+    end_pos: u32,
+) -> redquill_swe_core.KvDropResult needs { std.sys.Dns, std.sys.Net } fails { HttpError } {
+    let ep = parse_api_endpoint(base_url, "/kv/drop")?
+    let req = redquill_swe_core.encode_kv_drop_request_json(start_pos, end_pos)
+    let resp = post_json(ep, req)?
+    if redquill_swe_core.parse_kv_drop_response_json(resp.status, resp.body) is .Some(parsed) {
+        return parsed
+    }
+    fail HttpError { message: "HTTP ${resp.status} from ${base_url}/kv/drop: ${resp.body.trim()}" }
 }
 
 pub fn reset_kv_cache(base_url: str) -> KvResetResult needs { std.sys.Dns, std.sys.Net } fails { HttpError } {

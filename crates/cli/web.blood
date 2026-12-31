@@ -12,6 +12,8 @@ pub struct WebConfig {
     pub max_turns: u64 = 40
     pub max_ctx: u64 = 65536
     pub edit_mode: redquill_swe_core.EditMode = .Hashline
+    pub kv_drop: bool = true
+    pub kv_drop_threshold: f64 = redquill_swe_core.DEFAULT_KV_DROP_THRESHOLD
     pub cwd: str = "."
 }
 
@@ -324,6 +326,8 @@ pub fn web_create_session(mut state: WebState, body: str) -> Result<str, str> ne
         max_turns
         max_ctx
         edit_mode
+        kv_drop: state.config.kv_drop
+        kv_drop_threshold: state.config.kv_drop_threshold
         cwd: cwd.clone()
     }
     let sess = AgentSession.new(id, cfg)
@@ -603,6 +607,10 @@ priv fn handle_prompt_sse(
                         slot.summary.epochs = epoch
                         slot.summary.context_tokens = context_tokens
                         slot.summary.context_exact = context_exact
+                    }
+                    .KvDrop { full_kv_len, .. } => {
+                        slot.summary.context_tokens = full_kv_len
+                        slot.summary.context_exact = true
                     }
                     .EpochCompacted { epoch, .. } => {
                         slot.summary.epochs = epoch
