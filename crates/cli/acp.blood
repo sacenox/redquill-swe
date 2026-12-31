@@ -9,6 +9,7 @@ pub struct AcpConfig {
     pub seed: Option<i64> = .None
     pub max_turns: u64 = 40
     pub max_ctx: u64 = 65536
+    pub max_thinking_tokens: u64 = redquill_swe_core.DEFAULT_MAX_THINKING_TOKENS
     pub max_thinking_chars: u64 = redquill_swe_core.DEFAULT_MAX_THINKING_CHARS
     pub edit_mode: redquill_swe_core.EditMode = .Hashline
     pub auto_approve: bool = false
@@ -1817,6 +1818,7 @@ pub fn handle_acp_message(
                 seed: state.config.seed
                 max_turns: state.config.max_turns
                 max_ctx: state.config.max_ctx
+                max_thinking_tokens: state.config.max_thinking_tokens
                 max_thinking_chars: state.config.max_thinking_chars
                 edit_mode: state.config.edit_mode
                 kv_drop: state.config.kv_drop

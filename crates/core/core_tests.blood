@@ -875,7 +875,10 @@ test "estimate_message_tokens uses fixed fallback per image instead of base64 ch
 
 test "thinking governor budget cap returns thinking_budget_exceeded and 0 disables cap" {
     let default_cfg = RunConfig { task: "t" }
-    assert default_cfg.max_thinking_chars == 8000
+    assert DEFAULT_MAX_THINKING_CHARS == 24000
+    assert default_cfg.max_thinking_chars == 24000
+    assert DEFAULT_MAX_THINKING_TOKENS == 3000
+    assert default_cfg.max_thinking_tokens == 3000
     assert default_cfg.min_kv_drop_tokens == MIN_KV_DROP_TOKENS
     assert MIN_KV_DROP_TOKENS == 128u32
 
@@ -892,4 +895,62 @@ test "thinking governor budget cap returns thinking_budget_exceeded and 0 disabl
         assert unlimited.feed(chunk) is .Continue
     }
     assert unlimited.total_chars() > 10000
+}
+
+test "encode_chat_request_json includes max_thinking_tokens when > 0 and omits when 0" {
+    let req_with_cap = ChatRequest {
+        model: "Inkling-2-Mini"
+        messages: [.System { content: "sys" }, .User { content: "hi", images: [] }]
+        edit_mode: .Hashline
+        reasoning_effort: 0.7
+        temperature: 1.0
+        top_p: 1.0
+        max_thinking_tokens: 3000
+    }
+    let body_cap = encode_chat_request_json(req_with_cap)
+    assert body_cap.contains("\"max_thinking_tokens\":3000")
+    let parsed_cap = std.json.Value.parse(body_cap)?
+    assert (parsed_cap.get("max_thinking_tokens")?.as_u64() ?? 0) == 3000
+
+    let req_zero = ChatRequest {
+        model: "Inkling-2-Mini"
+        messages: [.System { content: "sys" }, .User { content: "hi", images: [] }]
+        edit_mode: .Hashline
+        reasoning_effort: 0.7
+        temperature: 1.0
+        top_p: 1.0
+        max_thinking_tokens: 0
+    }
+    let body_zero = encode_chat_request_json(req_zero)
+    assert !body_zero.contains("max_thinking_tokens")
+    let parsed_zero = std.json.Value.parse(body_zero)?
+    assert parsed_zero.get_view("max_thinking_tokens") is .None
+}
+
+test "thinking_tail_excerpt and format_thinking_budget_interrupted preserve UTF-8 safe tail" {
+    assert format_thinking_budget_interrupted("   ") == "[reasoning interrupted: thinking_budget_exceeded]"
+    assert format_thinking_budget_interrupted("short conclusion") == "[reasoning interrupted; partial conclusion: short conclusion]"
+
+    let buf = std.bytes.Bytes.with_capacity(2400)
+    buf.push_str("HEAD_START_SHOULD_DROP ")
+    for k in 0..60 {
+        buf.push_str("step_${k}_é→🚀_design_note ")
+    }
+    buf.push_str("FINAL_TAIL_CONCLUSION_OK")
+    let long_utf8 = buf.to_str() ?? ""
+    assert long_utf8.len() > 1500
+
+    let excerpt = thinking_tail_excerpt(long_utf8)
+    assert excerpt.starts_with("...")
+    assert excerpt.ends_with("FINAL_TAIL_CONCLUSION_OK")
+    assert !excerpt.contains("HEAD_START_SHOULD_DROP")
+    assert excerpt.len() <= THINKING_ABORT_TAIL_BYTES + 3
+
+    let formatted = format_thinking_budget_interrupted(long_utf8)
+    assert formatted.starts_with("[reasoning interrupted; partial conclusion: ...")
+    assert formatted.ends_with("FINAL_TAIL_CONCLUSION_OK]")
+    assert !formatted.contains("HEAD_START_SHOULD_DROP")
+
+    assert thinking_tail_excerpt("🚀", 2) == ""
+    assert thinking_tail_excerpt("a🚀", 4) == "...🚀"
 }

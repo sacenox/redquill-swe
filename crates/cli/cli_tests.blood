@@ -1318,28 +1318,41 @@ priv fn send_mock_sse_raw(fd: std.os.Fd, sse_body: str) needs { std.sys.Net } {
     let _ = try std.sys.Net.send(fd, wire)
 }
 
-test "parse_cli parses --max-thinking-chars across run, acp, web including 0 unlimited" {
+test "parse_cli parses --max-thinking-chars and --max-thinking-tokens across run, acp, web including 0 unlimited" {
     let r_def = parse_cli(["run", "fix bug"])?
     match r_def {
-        .Run { config } => assert config.max_thinking_chars == 8000
+        .Run { config } => {
+            assert config.max_thinking_chars == 24000
+            assert config.max_thinking_tokens == 3000
+        }
         _ => assert false
     }
-    let r_zero = parse_cli(["run", "--max-thinking-chars", "0", "fix bug"])?
+    let r_zero = parse_cli(["run", "--max-thinking-chars", "0", "--max-thinking-tokens", "0", "fix bug"])?
     match r_zero {
-        .Run { config } => assert config.max_thinking_chars == 0
+        .Run { config } => {
+            assert config.max_thinking_chars == 0
+            assert config.max_thinking_tokens == 0
+        }
         _ => assert false
     }
-    let a_act = parse_cli(["acp", "--max-thinking-chars", "4096"])?
+    let a_act = parse_cli(["acp", "--max-thinking-chars", "4096", "--max-thinking-tokens", "1800"])?
     match a_act {
-        .Acp { config } => assert config.max_thinking_chars == 4096
+        .Acp { config } => {
+            assert config.max_thinking_chars == 4096
+            assert config.max_thinking_tokens == 1800
+        }
         _ => assert false
     }
-    let w_act = parse_cli(["web", "--max-thinking-chars", "12000"])?
+    let w_act = parse_cli(["web", "--max-thinking-chars", "12000", "--max-thinking-tokens", "4500"])?
     match w_act {
-        .Web { config } => assert config.max_thinking_chars == 12000
+        .Web { config } => {
+            assert config.max_thinking_chars == 12000
+            assert config.max_thinking_tokens == 4500
+        }
         _ => assert false
     }
     assert (try parse_cli(["run", "--max-thinking-chars", "abc", "task"])).is_err()
+    assert (try parse_cli(["run", "--max-thinking-tokens", "abc", "task"])).is_err()
 }
 
 test "truncated SSE mid-stream retries and succeeds on attempt 2, and 4xx does not retry" {
@@ -1486,18 +1499,28 @@ test "truncated SSE exhausting 3 retries returns RunOutcome.Error and unwinds da
     }
 }
 
-test "thinking budget cap aborts runaway reasoning with pivot nudge and 0 disables cap" {
+test "thinking budget abort preserves tail excerpt, bypasses next turn, re-arms after normal turn, and wires max_thinking_tokens" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("rqswe_think_cap")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "note.txt"), "hello world\n")?
 
-        let long_reason_buf = std.bytes.Bytes.with_capacity(400)
-        for k in 0..16 {
+        let long_reason_buf = std.bytes.Bytes.with_capacity(1800)
+        long_reason_buf.push_str("HEAD_DISCARD_MARKER ")
+        for k in 0..55 {
             long_reason_buf.push_str("step_${k}_checking_details_here ")
         }
+        long_reason_buf.push_str("TAIL_CONCLUSION_KEEP")
         let long_reason = long_reason_buf.to_str() ?? ""
-        assert long_reason.len() > 300
+        assert long_reason.len() > 1500
+
+        let mid_reason_buf = std.bytes.Bytes.with_capacity(320)
+        for k in 0..10 {
+            mid_reason_buf.push_str("retry_turn_thought_${k}_segment ")
+        }
+        let mid_reason = mid_reason_buf.to_str() ?? ""
+        assert mid_reason.len() > 250
 
         let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
@@ -1505,13 +1528,13 @@ test "thinking budget cap aborts runaway reasoning with pivot nudge and 0 disabl
         let port = std.sys.Net.local_port(listener)?
         let base_url = "http://127.0.0.1:${port}/v1"
 
-        let turn2_body_shared: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
-        defer std.sync.Shared.release_mutex(move turn2_body_shared)
+        let bodies_shared: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        defer std.sync.Shared.release_mutex(move bodies_shared)
 
         scope {
             let srv = fork {
-                let body_bg = turn2_body_shared.share()
-                defer std.sync.Shared.release_mutex(move body_bg)
+                let bodies_bg = bodies_shared.share()
+                defer std.sync.Shared.release_mutex(move bodies_bg)
                 let chat_n: u64 = 0
                 loop {
                     let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
@@ -1523,16 +1546,26 @@ test "thinking budget cap aborts runaway reasoning with pivot nudge and 0 disabl
                         send_mock_http_json(cfd, 404u16, "Not Found", "")
                     } else if head.path == "/v1/chat/completions" {
                         chat_n += 1
+                        bodies_bg.with_mutex { mut bs => bs.push(body.clone()) }
                         if chat_n == 1 {
                             send_mock_sse_raw(
                                 cfd,
                                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"${long_reason}\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"never reached\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
                             )
                         } else if chat_n == 2 {
-                            body_bg.with_mutex { mut b => b = body.clone() }
                             send_mock_sse_raw(
                                 cfd,
-                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"concise answer after nudge\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"${mid_reason}\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_read\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+                            )
+                        } else if chat_n == 3 {
+                            send_mock_sse_raw(
+                                cfd,
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"${mid_reason}\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"rearmed abort\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                            )
+                        } else if chat_n == 4 {
+                            send_mock_sse_raw(
+                                cfd,
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"${mid_reason}\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"concise answer after bypass\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
                             )
                         } else {
                             send_mock_sse_raw(
@@ -1553,7 +1586,7 @@ test "thinking budget cap aborts runaway reasoning with pivot nudge and 0 disabl
                 task: "test thinking cap"
                 base_url: base_url.clone()
                 model: "Inkling-2-Mini"
-                max_turns: 4
+                max_turns: 6
                 max_thinking_chars: 120
                 cwd: root.clone()
             }
@@ -1564,19 +1597,18 @@ test "thinking budget cap aborts runaway reasoning with pivot nudge and 0 disabl
                 }
             }
             assert m_cap.outcome is .Completed
-            assert m_cap.turns == 2
-            assert m_cap.final_text == "concise answer after nudge"
-            assert guard_kinds.len() == 1 && guard_kinds[0] == "thinking_budget"
-
-            let turn2_body = turn2_body_shared.with_mutex { mut b => b.clone() }
-            assert turn2_body.contains("Thinking budget reached for this turn")
-            assert !turn2_body.contains("step_0_checking_details_here")
+            assert m_cap.turns == 4
+            assert m_cap.final_text == "concise answer after bypass"
+            assert guard_kinds.len() == 2
+            assert guard_kinds[0] == "thinking_budget"
+            assert guard_kinds[1] == "thinking_budget"
 
             let cfg_unlim = redquill_swe_core.RunConfig {
                 task: "test unlimited thinking"
                 base_url
                 model: "Inkling-2-Mini"
                 max_turns: 4
+                max_thinking_tokens: 0
                 max_thinking_chars: 0
                 cwd: root
             }
@@ -1589,6 +1621,21 @@ test "thinking budget cap aborts runaway reasoning with pivot nudge and 0 disabl
             assert m_unlim.turns == 1
             assert m_unlim.final_text == "unlimited finished"
             assert unlim_guards == 0
+
+            let bodies = bodies_shared.with_mutex { mut bs =>
+                let out: Vec<str> = []
+                for i in 0..bs.len() { out.push(bs[i].clone()) }
+                out
+            }
+            assert bodies.len() == 5
+            assert bodies[0].contains("\"max_thinking_tokens\":3000")
+            assert bodies[1].contains("\"max_thinking_tokens\":3000")
+            assert bodies[1].contains("Thinking budget reached for this turn")
+            assert bodies[1].contains("[reasoning interrupted; partial conclusion: ...")
+            assert bodies[1].contains("TAIL_CONCLUSION_KEEP]")
+            assert !bodies[1].contains("HEAD_DISCARD_MARKER")
+            assert !bodies[1].contains("never reached")
+            assert !bodies[4].contains("max_thinking_tokens")
         }
     }
 }

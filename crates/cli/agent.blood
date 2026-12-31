@@ -17,7 +17,9 @@ pub struct AgentSession {
     pub seed: Option<i64>
     pub max_turns: u64
     pub max_ctx: u64
+    pub max_thinking_tokens: u64
     pub max_thinking_chars: u64
+    pub thinking_budget_bypass_next: bool
     pub edit_mode: redquill_swe_core.EditMode
     pub cwd: str
     pub tool_ctx: redquill_swe_tools.ToolContext
@@ -64,7 +66,9 @@ pub fn AgentSession.new(id: str, cfg: redquill_swe_core.RunConfig) -> AgentSessi
         seed: cfg.seed
         max_turns: cfg.max_turns
         max_ctx: cfg.max_ctx
+        max_thinking_tokens: cfg.max_thinking_tokens
         max_thinking_chars: cfg.max_thinking_chars
+        thinking_budget_bypass_next: false
         edit_mode: cfg.edit_mode
         cwd: workspace_root
         tool_ctx
@@ -809,6 +813,7 @@ priv fn run_session_prompt(
     let tools_json = redquill_swe_core.tools_schema_json(s.edit_mode)
     s.watermark.on_new_user_prompt()
     s.loop_guard.reset()
+    s.thinking_budget_bypass_next = false
     let img_count = images.len()
     let img_meta = if img_count > 0 { redquill_swe_core.image_attachments_meta(images) } else { [] }
     let prompt_start_msg_len = s.messages.len()
@@ -913,10 +918,16 @@ priv fn run_session_prompt(
             temperature: s.temperature
             top_p: s.top_p
             seed: s.seed
+            max_thinking_tokens: s.max_thinking_tokens
         }
         let req_json = redquill_swe_core.encode_chat_request_json(req)
         let base_url = s.base_url.clone()
-        let stream_res = stream_chat_completion_with_retries(base_url, req_json, turn, s.max_thinking_chars, is_cancelled) { ev =>
+        let effective_max_thinking_chars = if s.thinking_budget_bypass_next {
+            0
+        } else {
+            s.max_thinking_chars
+        }
+        let stream_res = stream_chat_completion_with_retries(base_url, req_json, turn, effective_max_thinking_chars, is_cancelled) { ev =>
             emit_session_event(mut s, ev, on_event)
         }
         let outcome = match stream_res {
@@ -1028,13 +1039,18 @@ priv fn run_session_prompt(
             } else {
                 "Reasoning loop detected; stop re-checking and immediately emit your next tool call or final answer."
             }
+            if is_budget {
+                s.thinking_budget_bypass_next = true
+            }
             s.guard_triggers.push(guard_kind.clone())
             emit_session_event(mut s, .GuardTriggered {
                 turn
                 kind: guard_kind
                 detail: outcome.abort_reason.clone()
             }, on_event)
-            let safe_content = if outcome.turn.content.is_empty() {
+            let safe_content = if is_budget {
+                redquill_swe_core.format_thinking_budget_interrupted(outcome.turn.reasoning_content)
+            } else if outcome.turn.content.is_empty() {
                 "[reasoning interrupted: ${outcome.abort_reason}]"
             } else {
                 outcome.turn.content
@@ -1051,6 +1067,7 @@ priv fn run_session_prompt(
             emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
             continue
         }
+        s.thinking_budget_bypass_next = false
         if outcome.turn.tool_calls.is_empty() {
             if outcome.turn.finish_reason == "content_filter" {
                 while s.messages.len() > prompt_start_msg_len {
@@ -1376,6 +1393,7 @@ priv fn make_attempt_config(cfg: redquill_swe_core.RunConfig, seed: Option<i64>)
         seed
         max_turns: cfg.max_turns
         max_ctx: cfg.max_ctx
+        max_thinking_tokens: cfg.max_thinking_tokens
         max_thinking_chars: cfg.max_thinking_chars
         edit_mode: cfg.edit_mode
         json_output: cfg.json_output

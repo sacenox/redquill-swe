@@ -103,6 +103,7 @@ pub struct ChatRequest {
     pub top_p: f64
     pub seed: Option<i64> = .None
     pub max_tokens: u64 = 16384
+    pub max_thinking_tokens: u64 = 0
 }
 
 priv fn push_chat_messages_json(mut out: std.bytes.Bytes, messages: Vec<ChatMessage>) {
@@ -205,6 +206,9 @@ pub fn encode_chat_request_json(req: ChatRequest) -> str {
         out.push_i64(seed_val)
     }
     push_json_kv_u64(mut out, "max_tokens", req.max_tokens, true)
+    if req.max_thinking_tokens > 0 {
+        push_json_kv_u64(mut out, "max_thinking_tokens", req.max_thinking_tokens, true)
+    }
     out.push_str(",\"tools\":")
     out.push_str(tools_schema_json(req.edit_mode))
     out.push_str(",\"messages\":")

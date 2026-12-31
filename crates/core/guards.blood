@@ -3,6 +3,7 @@ namespace redquill_swe_core
 const THINKING_NGRAM_LEN: u64 = 10
 const THINKING_MIN_REPEAT_CHARS: u64 = 4000
 const THINKING_REPEAT_LIMIT: u64 = 5
+pub const THINKING_ABORT_TAIL_BYTES: u64 = 1200
 
 @derive(Copy, Eq)
 priv enum SpanState {
@@ -171,6 +172,32 @@ pub fn ThinkingGovernor.feed(mut g: ThinkingGovernor, delta: str) -> ThinkingVer
         return .Abort { reason: "consecutive 48-byte repetition loop in reasoning" }
     }
     .Continue
+}
+
+pub fn thinking_tail_excerpt(reasoning: str, max_bytes: u64 = THINKING_ABORT_TAIL_BYTES) -> str {
+    let trimmed = reasoning.trim()
+    if trimmed.is_empty() || max_bytes == 0 { return "" }
+    if trimmed.len() <= max_bytes { return trimmed }
+    let start = trimmed.len() - max_bytes
+    while start < trimmed.len() && (trimmed.byte(start) & 0xC0u8) == 0x80u8 {
+        start += 1
+    }
+    let tail_v: view str = trimmed[start..]
+    let tail = tail_v.to_owned().trim()
+    if tail.is_empty() { return "" }
+    "...${tail}"
+}
+
+pub fn format_thinking_budget_interrupted(
+    reasoning: str,
+    max_bytes: u64 = THINKING_ABORT_TAIL_BYTES,
+) -> str {
+    let excerpt = thinking_tail_excerpt(reasoning, max_bytes)
+    if excerpt.is_empty() {
+        "[reasoning interrupted: thinking_budget_exceeded]"
+    } else {
+        "[reasoning interrupted; partial conclusion: ${excerpt}]"
+    }
 }
 
 pub enum DoomVerdict {
