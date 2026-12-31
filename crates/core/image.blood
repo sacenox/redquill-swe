@@ -169,6 +169,13 @@ priv fn clean_and_validate_base64(raw: str) -> Result<(str, u64), str> {
     .Ok((cleaned.to_str() ?? "", decoded_bytes))
 }
 
+pub fn validate_base64_bytes(raw: str) -> Result<u64, str> {
+    match clean_and_validate_base64(raw) {
+        .Ok((_, decoded_bytes)) => .Ok(decoded_bytes)
+        .Err(e) => .Err(e)
+    }
+}
+
 pub fn validate_image_data_url(data_url: str, label: str) -> Result<ImageAttachment, str> {
     let trimmed = data_url.trim()
     if !trimmed.starts_with("data:image/") {

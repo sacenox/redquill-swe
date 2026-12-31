@@ -255,9 +255,16 @@ priv fn exec_write(cwd: str, args: std.json.Value) -> ToolOutput needs { std.sys
     }
     let abs_path = resolve_path(cwd, path_raw)
     let existed = (try std.sys.Fs.exists(abs_path)) is .Ok(true)
+    let diff_eligible = true
     let old_text: Option<str> = if existed {
-        let prev: Option<str> = try std.sys.Fs.read_text(abs_path)
-        prev
+        let prev_opt: Option<str> = try std.sys.Fs.read_text(abs_path)
+        match prev_opt {
+            .Some(prev) => .Some(prev)
+            .None => {
+                diff_eligible = false
+                .None
+            }
+        }
     } else {
         .None
     }
@@ -273,12 +280,16 @@ priv fn exec_write(cwd: str, args: std.json.Value) -> ToolOutput needs { std.sys
     }
     let (lines, _) = redquill_swe_core.split_lines_exact(content)
     let header = "[wrote ${path_raw}: ${lines.len()} lines, ${content.len()} bytes]"
-    let fdiff = redquill_swe_core.FileDiff {
-        path: abs_path.clone()
-        old_text
-        new_text: content.clone()
+    let fdiff: Option<redquill_swe_core.FileDiff> = if diff_eligible {
+        .Some(redquill_swe_core.FileDiff {
+            path: abs_path.clone()
+            old_text
+            new_text: content.clone()
+        })
+    } else {
+        .None
     }
-    finalize_written_file(WriteTarget { abs_path, display_path: path_raw }, content, header, move .Some(fdiff))
+    finalize_written_file(WriteTarget { abs_path, display_path: path_raw }, content, header, move fdiff)
 }
 
 priv fn exec_bash(mut ctx: ToolContext, turn: u64, call_id: str, args: std.json.Value) -> ToolOutput needs { std.sys.Fs, std.sys.Process } {

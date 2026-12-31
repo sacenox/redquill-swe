@@ -3,6 +3,7 @@ namespace redquill_swe
 pub enum ToolApproval {
     Allow
     Deny { reason: str }
+    Cancelled
 }
 
 pub struct AgentSession {
@@ -121,6 +122,14 @@ pub fn AgentSession.set_model(mut s: AgentSession, model: str) {
     s.metrics.model = model.clone()
 }
 
+pub fn AgentSession.set_cwd(mut s: AgentSession, cwd: str) needs { std.sys.Fs } {
+    let resolved = std.path.resolve(cwd) catch {
+        std.sys.IoError { .. } => std.path.normalize(cwd)
+    }
+    s.cwd = resolved.clone()
+    s.tool_ctx = redquill_swe_tools.ToolContext.new(resolved, s.edit_mode)
+}
+
 pub fn clone_run_metrics(m: redquill_swe_core.RunMetrics) -> redquill_swe_core.RunMetrics {
     redquill_swe_core.RunMetrics {
         run_id: m.run_id.clone()
@@ -206,12 +215,14 @@ priv fn execute_approved_batch(
     calls: Vec<redquill_swe_core.ToolCallData>,
     is_cancelled: () -> bool,
     approve_tool: (u64, redquill_swe_core.ToolCallData) -> ToolApproval,
-) -> (Vec<redquill_swe_tools.ToolOutput>, bool) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    on_event: redquill_swe_core.AgentEvent -> (),
+) -> (Vec<redquill_swe_tools.ToolOutput>, Vec<str>, bool) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let results: Vec<redquill_swe_tools.ToolOutput> = []
+    let start_logs: Vec<str> = []
     let i: u64 = 0
     while i < calls.len() {
         if is_cancelled() {
-            return (results, true)
+            return (results, start_logs, true)
         }
         if redquill_swe_tools.is_read_only_tool(calls[i].name) {
             let run_start = i
@@ -220,11 +231,20 @@ priv fn execute_approved_batch(
             }
             let batch: Vec<redquill_swe_core.ToolCallData> = []
             for k in run_start..i {
-                batch.push(redquill_swe_core.ToolCallData {
+                let tc = redquill_swe_core.ToolCallData {
                     id: calls[k].id.clone()
                     name: calls[k].name.clone()
                     arguments: calls[k].arguments.clone()
-                })
+                }
+                let ev: redquill_swe_core.AgentEvent = .ToolStart {
+                    turn
+                    id: tc.id.clone()
+                    name: tc.name.clone()
+                    arguments: tc.arguments.clone()
+                }
+                start_logs.push(redquill_swe_core.encode_event_json(ev))
+                on_event(ev)
+                batch.push(tc)
             }
             let batch_out = redquill_swe_tools.execute_tool_batch(mut tool_ctx, turn, batch)
             for k in 0..batch_out.len() {
@@ -255,7 +275,7 @@ priv fn execute_approved_batch(
                     arguments: tc.arguments.clone()
                 })
                 if is_cancelled() {
-                    return (results, true)
+                    return (results, start_logs, true)
                 }
                 match approval {
                     .Allow => {
@@ -271,7 +291,20 @@ priv fn execute_approved_batch(
                         slot_approved.push(false)
                         deny_reasons.push(reason)
                     }
+                    .Cancelled => {
+                        return (results, start_logs, true)
+                    }
                 }
+            }
+            for k in 0..approved_calls.len() {
+                let ev: redquill_swe_core.AgentEvent = .ToolStart {
+                    turn
+                    id: approved_calls[k].id.clone()
+                    name: approved_calls[k].name.clone()
+                    arguments: approved_calls[k].arguments.clone()
+                }
+                start_logs.push(redquill_swe_core.encode_event_json(ev))
+                on_event(ev)
             }
             let batch_out = if approved_calls.is_empty() {
                 []
@@ -300,10 +333,18 @@ priv fn execute_approved_batch(
                 arguments: tc.arguments.clone()
             })
             if is_cancelled() {
-                return (results, true)
+                return (results, start_logs, true)
             }
             match approval {
                 .Allow => {
+                    let ev: redquill_swe_core.AgentEvent = .ToolStart {
+                        turn
+                        id: tc.id.clone()
+                        name: tc.name.clone()
+                        arguments: tc.arguments.clone()
+                    }
+                    start_logs.push(redquill_swe_core.encode_event_json(ev))
+                    on_event(ev)
                     results.push(redquill_swe_tools.execute_tool_call(mut tool_ctx, turn, tc))
                 }
                 .Deny { reason } => {
@@ -313,11 +354,14 @@ priv fn execute_approved_batch(
                         target: tc.name.clone()
                     })
                 }
+                .Cancelled => {
+                    return (results, start_logs, true)
+                }
             }
             i += 1
         }
     }
-    (results, false)
+    (results, start_logs, false)
 }
 
 priv fn push_unique_str(mut items: Vec<str>, val: str) {
@@ -877,6 +921,11 @@ priv fn run_session_prompt(
         s.metrics.completion_tokens += tm.completion_tokens
         s.metrics.prefill_ms += tm.prefill_ms
         s.metrics.decode_ms += tm.decode_ms
+        if tm.prompt_tokens > 0 {
+            s.last_context_tokens = tm.prompt_tokens + tm.completion_tokens
+        } else if tm.context_tokens > 0 {
+            s.last_context_tokens = tm.context_tokens + tm.completion_tokens
+        }
         if outcome.cancelled || is_cancelled() {
             metrics.outcome = .Aborted
             metrics.final_text = "cancelled"
@@ -960,8 +1009,70 @@ priv fn run_session_prompt(
             content: outcome.turn.content
             tool_calls: outcome.turn.tool_calls
         })
-        let (results, was_cancelled) = execute_approved_batch(mut s.tool_ctx, turn, exec_calls, is_cancelled, approve_tool)
+        let (results, start_logs, was_cancelled) = execute_approved_batch(
+            mut s.tool_ctx,
+            turn,
+            exec_calls,
+            is_cancelled,
+            approve_tool,
+            on_event,
+        )
+        for i in 0..start_logs.len() {
+            s.event_log.push(start_logs[i].clone())
+        }
         if was_cancelled {
+            for i in 0..results.len() {
+                let res = results[i]
+                let tc = exec_calls[i]
+                if res.is_error { tm.tool_errors += 1 }
+                if res.edit_ok { tm.edit_ok += 1 }
+                if res.edit_fail { tm.edit_fail += 1 }
+                emit_session_event(mut s, .ToolResult {
+                    turn
+                    id: tc.id.clone()
+                    name: tc.name.clone()
+                    is_error: res.is_error
+                    output: res.content.clone()
+                    spill_path: res.spill_path.clone()
+                    file_diff: redquill_swe_core.clone_file_diff_opt(res.file_diff)
+                }, on_event)
+                s.messages.push(.Tool {
+                    tool_call_id: tc.id.clone()
+                    name: tc.name.clone()
+                    content: res.content.clone()
+                    is_error: res.is_error
+                    spill_path: res.spill_path.clone()
+                    masked: false
+                })
+            }
+            for i in results.len()..exec_calls.len() {
+                let tc = exec_calls[i]
+                tm.tool_errors += 1
+                let cancel_msg = "cancelled by client"
+                emit_session_event(mut s, .ToolResult {
+                    turn
+                    id: tc.id.clone()
+                    name: tc.name.clone()
+                    is_error: true
+                    output: cancel_msg.clone()
+                    spill_path: ""
+                    file_diff: .None
+                }, on_event)
+                s.messages.push(.Tool {
+                    tool_call_id: tc.id.clone()
+                    name: tc.name.clone()
+                    content: cancel_msg
+                    is_error: true
+                    spill_path: ""
+                    masked: false
+                })
+            }
+            metrics.tool_errors += tm.tool_errors
+            metrics.edit_ok += tm.edit_ok
+            metrics.edit_fail += tm.edit_fail
+            s.metrics.tool_errors += tm.tool_errors
+            s.metrics.edit_ok += tm.edit_ok
+            s.metrics.edit_fail += tm.edit_fail
             metrics.outcome = .Aborted
             metrics.final_text = "cancelled"
             emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)

@@ -291,6 +291,28 @@ priv fn feed_stream_bytes(
     .None
 }
 
+priv fn recv_cancellable(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    is_cancelled: () -> bool,
+    err_msg: str,
+) -> Option<u64> needs { std.sys.Clock, std.sys.Net } fails { HttpError } {
+    loop {
+        if is_cancelled() { return .None }
+        let res = try std.sys.Net.recv(fd, mut buf)
+        match res {
+            .Ok(n) => return .Some(n)
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                    continue
+                }
+                fail HttpError { message: err_msg.clone() }
+            }
+        }
+    }
+}
+
 pub fn stream_chat_completion(
     base_url: str,
     req_json: str,
@@ -331,6 +353,9 @@ pub fn stream_chat_completion(
     std.sys.Net.send(fd, wire) catch {
         std.sys.IoError { .. } => fail HttpError { message: "failed to send HTTP request to ${ep.host}:${ep.port}" }
     }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => fail HttpError { message: "failed to enable non-blocking mode on HTTP socket" }
+    }
     let rx = std.bytes.Bytes.with_capacity(4096)
     let hdr_end: u64 = 0
     loop {
@@ -339,8 +364,20 @@ pub fn stream_chat_completion(
             hdr_end = end_idx
             break
         }
-        let n = std.sys.Net.recv(fd, mut rx) catch {
-            std.sys.IoError { .. } => fail HttpError { message: "failed reading HTTP response headers" }
+        let .Some(n) = recv_cancellable(fd, mut rx, is_cancelled, "failed reading HTTP response headers")? else {
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+            return StreamOutcome {
+                turn: redquill_swe_core.AssistantTurn {
+                    reasoning_content: ""
+                    content: ""
+                    tool_calls: []
+                    finish_reason: "cancelled"
+                    usage: redquill_swe_core.StreamUsage {}
+                }
+                cancelled: true
+                abort_reason: "cancelled"
+                elapsed_ms
+            }
         }
         if n == 0 {
             fail HttpError { message: "connection closed before HTTP headers completed" }
@@ -357,9 +394,10 @@ pub fn stream_chat_completion(
         let chunk = std.bytes.Bytes.with_capacity(2048)
         while err_buf.len() < 4096 {
             chunk.clear()
-            let n = std.sys.Net.recv(fd, mut chunk) catch {
-                std.sys.IoError { .. } => break
+            let n_opt = recv_cancellable(fd, mut chunk, is_cancelled, "failed reading HTTP error body") catch {
+                HttpError { .. } => break
             }
+            let .Some(n) = n_opt else { break }
             if n == 0 { break }
             err_buf.push_bytes(chunk)
         }
@@ -397,8 +435,10 @@ pub fn stream_chat_completion(
             break
         }
         recv_buf.clear()
-        let n = std.sys.Net.recv(fd, mut recv_buf) catch {
-            std.sys.IoError { .. } => fail HttpError { message: "socket read failed while streaming response" }
+        let .Some(n) = recv_cancellable(fd, mut recv_buf, is_cancelled, "socket read failed while streaming response")? else {
+            cancelled = true
+            abort_reason = "cancelled"
+            break
         }
         if n == 0 { break }
         if is_cancelled() {
@@ -439,9 +479,16 @@ pub fn stream_chat_completion(
         let body_str = non_sse_body.to_str() catch {
             std.Malformed { .. } => fail HttpError { message: "non-streaming JSON body is not valid UTF-8" }
         }
-        redquill_swe_core.parse_non_streaming_response(body_str) catch {
+        let parsed = redquill_swe_core.parse_non_streaming_response(body_str) catch {
             std.json.Bad { at, .. } => fail HttpError { message: "malformed JSON completion body at byte ${at}" }
         }
+        if !parsed.reasoning_content.is_empty() {
+            on_event(.ThinkingDelta { turn, text: parsed.reasoning_content.clone() })
+        }
+        if !parsed.content.is_empty() {
+            on_event(.ContentDelta { turn, text: parsed.content.clone() })
+        }
+        parsed
     }
     let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
     StreamOutcome { turn: assistant_turn, thinking_aborted: aborted, cancelled, abort_reason, elapsed_ms }
