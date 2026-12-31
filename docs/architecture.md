@@ -23,7 +23,7 @@ docs/
 
 ### `crates/core` (`redquill_swe_core`, pure `caps: []`)
 
-- `events.blood`: `EditMode`, `RunConfig`, `TurnMetrics`, `RunMetrics`, typed `AgentEvent` union, JSONL encoding.
+- `events.blood`: `EditMode`, `RunConfig` (including `reset_kv`, `retry`), `TurnMetrics` (including `attempt`, `context_tokens`, `context_exact`), `RunMetrics`, typed `AgentEvent` union (including `AttemptStart`, `AttemptFailed`), JSONL encoding.
 - `hashline.blood`: 2-char hex/base36 content hash over trimmed line bytes, capped `read` formatting (`line:hash|content`), atomic bottom-up batched `hashline` edits (`replace`, `insert_after`, `delete`) with inline `+-5` refreshed anchors on hash mismatch, `str_replace` toggle for `B0`/`B1` ablation against `pi`, and unified diff rendering.
 - `spill.blood`: 4-stage output virtualization (ANSI-stripped head 40 + tail 80 lines capped at ~10 KB with spill log reference).
 - `protocol.blood`: Static `<1,000`-token system prompt (no prompt-induced waste), static canonical JSON schemas for the 6 ACI tools, verbatim `reasoning_content` message history, native `is_error: true` tool error signaling, OpenAI request JSON encoding, and incremental SSE stream parsing (`delta.reasoning_content` / `delta.reasoning`, `delta.content`, `delta.tool_calls`, `usage`, `timings`, `finish_reason`).
@@ -31,7 +31,9 @@ docs/
   - `ThinkingGovernor`: streaming per-turn thinking cap + repeated n-gram detector.
   - `DoomLoopDetector`: tracks failing `(tool, target, error_fingerprint)` and triggers strategy-pivot guidance at 3x repeats.
   - `CompletionGate`: intercepts the first finish attempt after edits if no verification command ran afterward.
-  - `mask_epoch_observations`: epoch-boundary masking of old bulky tool payloads into compact `[masked: ...]` stubs with spill paths preserved.
+  - `TerminationWatermark` (`arXiv:2611.14960`): records a verified-green workspace diff fingerprint when verification passes after edits; emits `termination_watermark` nudging to review `git diff --stat` and finish concisely after `>= 2` consecutive turns of post-green churn, and flags regressions when subsequent edits break previously passing verification.
+  - `ContextTokenCount` + `render_context_for_tokenize` + `mask_epoch_observations`: epoch-boundary masking at `65%` of `max_ctx` (driven by exact `/v1/tokenize` counts with automatic `chars / 4` fallback) into compact `[masked: ...]` stubs with spill paths preserved.
+  - `build_retry_post_mortem`: produces concise `<= 150`-token failure summaries for `FailFast-RestartSmart` retries.
 
 ### `crates/tools` (`redquill_swe_tools`)
 
@@ -48,17 +50,19 @@ Read-only tool calls (`read`, `search`, `outline`) execute concurrently via `std
 
 ### `crates/cli` (`redquill_swe`)
 
-- `http_client.blood`: Streaming OpenAI-compatible HTTP/1.1 + SSE client over `std.sys.Net` with incremental chunk parsing, cooperative cancellation, and mid-stream abort when `ThinkingGovernor` trips.
-- `agent.blood`: Transport-agnostic multi-turn `AgentSession` + `AgentLoop` preserving conversation history, `ToolContext`, control guards, and KV-cache prefix across prompts, with cooperative cancellation and tool permission hooks.
+- `http_client.blood`: Streaming OpenAI-compatible HTTP/1.1 + SSE client over `std.sys.Net` with incremental chunk parsing, cooperative cancellation, mid-stream abort when `ThinkingGovernor` trips, exact `POST {base_url}/tokenize` token counting (`404`/`405` -> fallback), and `POST {base_url}/kv/reset` (`404`/`405` ignored cleanly).
+- `workspace.blood`: Workspace git diff / edited-files FNV-1a fingerprinting for `TerminationWatermark` and clean-worktree verification + rollback (`git reset --hard` + `git clean -fd -e .redquill-swe`) for `FailFast-RestartSmart` retries.
+- `agent.blood`: Transport-agnostic multi-turn `AgentSession` + `AgentLoop` preserving conversation history, `ToolContext`, control guards (`ThinkingGovernor`, `DoomLoopDetector`, `CompletionGate`, `TerminationWatermark`), exact `/v1/tokenize` context budgeting, and KV-cache prefix across prompts, plus `--reset-kv` and `FailFast-RestartSmart` (`--retry N`) orchestration with workspace rollback, concise post-mortems, `/v1/kv/reset`, and seed bumping (`seed + k`).
 - `acp.blood`: ACP v1 + v2 Preview JSON-RPC 2.0 server over `stdin`/`stdout` (`initialize`, `session/new`, `session/resume`, `session/load`, `session/set_mode`, `session/set_model`, `session/set_config_option` with `speed` -> `reasoning_effort`, `session/set_title`, `session/prompt`, `session/cancel`, `session/close`, and `session/request_permission`).
-- `web.blood` & `web_ui.blood`: Single-binary local HTTP/1.1 + SSE cockpit server (`GET /`, `GET /api/health`, `GET/POST /api/sessions`, `GET/PATCH /api/sessions/:id`, `POST /api/sessions/:id/prompt`, `POST /api/sessions/:id/cancel`) with embedded zero-dependency dark/light vanilla HTML/CSS/JS UI.
-- `trace.blood`: Structured per-turn and per-run trace persistence (`.redquill-swe/traces/<run_id>.jsonl` and SQLite database `.redquill-swe/traces/traces.db` via `bsqlite`) recording `cached_tokens`, `prompt_tokens`, `completion_tokens`, `prefill_ms`, `decode_ms`, `edit_ok`, `edit_fail`, `tool_errors`, and outcome.
-- `main.blood`: `redquill-swe {run,acp,web}` CLI entrypoint (`--base-url`, `--model`, `--effort`, `--temp`, `--seed`, `--max-turns`, `--max-ctx`, `--edit-mode`, `--json`, `--auto-approve`, `--host`, `--port`, `--cwd`).
+- `web.blood` & `web_ui.blood`: Single-binary local HTTP/1.1 + SSE cockpit server (`GET /`, `GET /api/health`, `GET/POST /api/sessions`, `GET/PATCH /api/sessions/:id`, `POST /api/sessions/:id/prompt`, `POST /api/sessions/:id/cancel`) with embedded zero-dependency dark/light vanilla HTML/CSS/JS UI showing live KV-cache hit % and exact/estimated context gauges.
+- `trace.blood`: Structured per-turn and per-run trace persistence (`.redquill-swe/traces/<run_id>.jsonl` and SQLite database `.redquill-swe/traces/traces.db` via `bsqlite`) recording `attempt` / `attempts`, `context_tokens`, `context_exact`, `cached_tokens`, `prompt_tokens`, `completion_tokens`, `prefill_ms`, `decode_ms`, `edit_ok`, `edit_fail`, `tool_errors`, and outcome.
+- `main.blood`: `redquill-swe {run,acp,web}` CLI entrypoint (`--base-url`, `--model`, `--effort`, `--temp`, `--seed`, `--max-turns`, `--max-ctx`, `--edit-mode`, `--json`, `--reset-kv`, `--retry`, `--auto-approve`, `--host`, `--port`, `--cwd`).
 
 ## Roadmap & A/B Ablation Ladder
 
 - **Stage 0 & 1 (Complete):** Workspace scaffold, pure core, 6-tool ACI, KV-cache epoch loop, control guards, structured traces, and `redquill-swe run` headless CLI.
 - **Stage 2 (Complete):** `redquill-swe acp` speaking ACP v1 + v2 Preview over `stdio` JSON-RPC 2.0 and `redquill-swe web` single-binary local HTTP/SSE developer cockpit UI, both sharing `AgentSession` and the typed `AgentEvent` stream.
+- **Stage 2b (Complete):** Exact `POST /v1/tokenize` context budgeting (with `404`/`405` fallback to `chars / 4`, `65%` epoch compaction trigger, and Web UI exact context gauge), `--reset-kv` (`POST /v1/kv/reset`), `TerminationWatermark` (`arXiv:2611.14960`) verified-state churn/regression guard, and `FailFast-RestartSmart` (`--retry N`) clean-worktree rollback + post-mortem retry loop with attempt-aware JSONL + SQLite traces.
 
 Benchmark ladder against `pi` (`A0`) on matched `redquill.service` runs:
 
