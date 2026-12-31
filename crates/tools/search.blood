@@ -1,0 +1,127 @@
+namespace redquill_swe_tools
+
+const MAX_SEARCH_MATCHES: u64 = 100
+const MAX_SEARCH_FILE_BYTES: u64 = 2_097_152
+
+priv fn looks_binary(bytes: [u8]) -> bool {
+    let check_len = if bytes.len() < 512 { bytes.len() } else { 512 }
+    for i in 0..check_len {
+        if bytes[i] == 0 { return true }
+    }
+    false
+}
+
+priv fn glob_matches(glob: Option<str>, rel_path: str, leaf: str) -> bool {
+    let .Some(pat) = glob else { return true }
+    if pat.is_empty() { return true }
+    let opts = walk.GlobOptions.default()
+    walk.glob_at_bytes_with(pat, rel_path, opts) || walk.glob_at_bytes_with(pat, leaf, opts)
+}
+
+priv fn search_single_file(
+    matcher: regex.Matcher,
+    abs_path: str,
+    display_path: str,
+    mut hits: Vec<str>,
+    mut total_hits: u64,
+) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(abs_path) catch {
+        std.sys.IoError { .. } => return
+    }
+    if raw.len() > MAX_SEARCH_FILE_BYTES || looks_binary(raw) { return }
+    let text = std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => return
+    }
+    let (lines, _) = redquill_swe_core.split_lines_exact(text)
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if matcher.is_match_bytes_at(line, 0) {
+            total_hits += 1
+            if hits.len() < MAX_SEARCH_MATCHES {
+                let anchored = redquill_swe_core.format_hashed_line(i + 1, line)
+                hits.push("${display_path}:${anchored}")
+            }
+        }
+    }
+}
+
+pub fn run_search(
+    workspace_root: str,
+    cwd: str,
+    pattern: str,
+    path_arg: Option<str>,
+    glob_arg: Option<str>,
+) -> ToolOutput needs { std.sys.Fs } {
+    if pattern.is_empty() {
+        return ToolOutput {
+            content: "search failed: pattern must be non-empty"
+            is_error: true
+            target: pattern.clone()
+        }
+    }
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        regex.Refused { .. } => return ToolOutput {
+            content: "search failed: invalid regex pattern '${pattern}'"
+            is_error: true
+            target: pattern.clone()
+        }
+    }
+    let base_raw = (path_arg ?? ".").clone()
+    let target_abs = resolve_path(cwd, base_raw)
+    let st = std.sys.Fs.stat(target_abs) catch {
+        std.sys.IoError { path, .. } => return ToolOutput {
+            content: "search failed: cannot access '${path}'"
+            is_error: true
+            target: base_raw
+        }
+    }
+    let hits: Vec<str> = []
+    let total_hits: u64 = 0
+    if st.kind is .File {
+        let disp = std.path.relative(workspace_root, target_abs)
+        search_single_file(matcher, target_abs, disp, mut hits, mut total_hits)
+    } else {
+        let roots: Vec<std.path.OsPath> = [std.path.OsPath.from_str(target_abs)]
+        let opts = walk.Options {
+            roots
+            gitignore: .Always
+            sorted: true
+        }
+        let w = walk.Walk.new(move opts)
+        while w.next() is .Some(entry) {
+            if !(entry.kind is .File) { continue }
+            let abs_str = entry.path.to_str_lossy()
+            let rel_str = entry.rel.to_str_lossy()
+            let leaf_str = entry.name.to_str_lossy()
+            if rel_str.starts_with(".redquill-swe/") || rel_str == ".redquill-swe" { continue }
+            if !glob_matches(glob_arg, rel_str, leaf_str) { continue }
+            let disp = std.path.relative(workspace_root, abs_str)
+            search_single_file(matcher, abs_str, disp, mut hits, mut total_hits)
+        }
+    }
+    if hits.is_empty() {
+        return ToolOutput {
+            content: "[0 matches for /${pattern}/ in ${base_raw}]"
+            is_error: false
+            target: base_raw
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(hits.len() * 64)
+    out.push_str("[matches: ")
+    out.push_u64(hits.len())
+    if total_hits > hits.len() {
+        out.push_str(" of ")
+        out.push_u64(total_hits)
+        out.push_str(" (capped)")
+    }
+    out.push_str("]\n")
+    for i in 0..hits.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(hits[i])
+    }
+    ToolOutput {
+        content: out.to_str() ?? ""
+        is_error: false
+        target: base_raw
+    }
+}

@@ -1,3 +1,0 @@
-namespace redquill_swe_tools
-
-pub fn tools_version() -> str { redquill_swe_core.version() }

@@ -1,0 +1,128 @@
+namespace redquill_swe_tools
+
+const SYNTAX_TIMEOUT_NS: u64 = 1_500_000_000u64
+
+priv fn check_json_syntax(content: str) -> Option<str> {
+    let _ = std.json.Value.parse(content) catch {
+        std.json.Bad { at, .. } => return .Some("json syntax error at byte ${at}")
+    }
+    .None
+}
+
+priv fn check_blood_delimiters(content: str) -> Option<str> {
+    let stack: Vec<u8> = []
+    let line_no: u64 = 1
+    let in_str = false
+    let escaped = false
+    let i: u64 = 0
+    while i < content.len() {
+        let b = content.byte(i)
+        if b == '\n' {
+            line_no += 1
+            if in_str { escaped = false }
+            i += 1
+            continue
+        }
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '/' && i + 1 < content.len() && content.byte(i + 1) == '/' {
+            while i < content.len() && content.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            i += 1
+            continue
+        }
+        if b == '\'' {
+            i += 1
+            while i < content.len() {
+                let cb = content.byte(i)
+                if cb == '\\' {
+                    i += 2
+                } else if cb == '\'' {
+                    i += 1
+                    break
+                } else if cb == '\n' {
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if b == '{' || b == '(' || b == '[' {
+            stack.push(b)
+        } else if b == '}' || b == ')' || b == ']' {
+            let want: u8 = if b == '}' { '{' } else if b == ')' { '(' } else { '[' }
+            let got = stack.pop() catch {
+                NotFound => return .Some("blood syntax error at line ${line_no}: unexpected closing delimiter")
+            }
+            if got != want {
+                return .Some("blood syntax error at line ${line_no}: mismatched delimiter")
+            }
+        }
+        i += 1
+    }
+    if in_str {
+        return .Some("blood syntax error: unterminated string literal")
+    }
+    if !stack.is_empty() {
+        return .Some("blood syntax error: ${stack.len()} unclosed delimiter(s)")
+    }
+    .None
+}
+
+priv fn run_checker_cmd(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.timeout(mut cmd, SYNTAX_TIMEOUT_NS)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if out.timed_out { return .None }
+    match out.status {
+        .Code { code } => {
+            if code == 0 { return .None }
+            let msg = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+            if msg.is_empty() {
+                .Some("${program} exited with code ${code}")
+            } else {
+                .Some(msg)
+            }
+        }
+        .Signal { number } => .Some("${program} killed by signal ${number}")
+        .Unknown => .None
+    }
+}
+
+pub fn check_file_syntax(abs_path: str, content: str) -> Option<str> needs { std.sys.Process } {
+    let lower = std.text.ascii_lower_str(abs_path)
+    if lower.ends_with(".json") {
+        return check_json_syntax(content)
+    }
+    if lower.ends_with(".blood") {
+        return check_blood_delimiters(content)
+    }
+    if lower.ends_with(".py") {
+        return run_checker_cmd("python3", ["-m", "py_compile", abs_path.clone()])
+    }
+    if lower.ends_with(".sh") || lower.ends_with(".bash") {
+        return run_checker_cmd("bash", ["-n", abs_path.clone()])
+    }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+        return run_checker_cmd("node", ["--check", abs_path.clone()])
+    }
+    .None
+}

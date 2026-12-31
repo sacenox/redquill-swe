@@ -1,0 +1,150 @@
+namespace redquill_swe_tools
+
+const MAX_OUTLINE_ENTRIES: u64 = 200
+const MAX_OUTLINE_DEPTH: u64 = 4
+
+priv fn is_symbol_line(trimmed: str) -> bool {
+    if trimmed.is_empty() { return false }
+    trimmed.starts_with("namespace ")
+        || trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("priv fn ")
+        || trimmed.starts_with("fn ")
+        || trimmed.starts_with("pub struct ")
+        || trimmed.starts_with("struct ")
+        || trimmed.starts_with("linear struct ")
+        || trimmed.starts_with("pub enum ")
+        || trimmed.starts_with("enum ")
+        || trimmed.starts_with("pub trait ")
+        || trimmed.starts_with("trait ")
+        || trimmed.starts_with("pub service ")
+        || trimmed.starts_with("service ")
+        || trimmed.starts_with("pub layer ")
+        || trimmed.starts_with("layer ")
+        || trimmed.starts_with("def ")
+        || trimmed.starts_with("async def ")
+        || trimmed.starts_with("class ")
+        || trimmed.starts_with("func ")
+        || trimmed.starts_with("type ")
+        || trimmed.starts_with("export ")
+        || trimmed.starts_with("function ")
+        || trimmed.starts_with("interface ")
+        || trimmed.starts_with("# ")
+        || trimmed.starts_with("## ")
+        || trimmed.starts_with("### ")
+}
+
+priv fn outline_file(abs_path: str, display_path: str) -> ToolOutput needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(abs_path) catch {
+        std.sys.IoError { path, .. } => return ToolOutput {
+            content: "outline failed: cannot read '${path}'"
+            is_error: true
+            target: display_path.clone()
+        }
+        std.Malformed { .. } => return ToolOutput {
+            content: "outline failed: '${display_path}' is not valid UTF-8"
+            is_error: true
+            target: display_path.clone()
+        }
+    }
+    let (lines, _) = redquill_swe_core.split_lines_exact(text)
+    let syms: Vec<str> = []
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if is_symbol_line(trimmed) {
+            syms.push(redquill_swe_core.format_hashed_line(i + 1, lines[i]))
+            if syms.len() >= MAX_OUTLINE_ENTRIES { break }
+        }
+    }
+    if syms.is_empty() {
+        return ToolOutput {
+            content: "[outline ${display_path}: 0 symbols (${lines.len()} lines)]"
+            is_error: false
+            target: display_path.clone()
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(syms.len() * 48)
+    out.push_str("[outline ")
+    out.push_str(display_path)
+    out.push_str(": ")
+    out.push_u64(syms.len())
+    out.push_str(" symbols, ")
+    out.push_u64(lines.len())
+    out.push_str(" lines]\n")
+    for i in 0..syms.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(syms[i])
+    }
+    ToolOutput {
+        content: out.to_str() ?? ""
+        is_error: false
+        target: display_path.clone()
+    }
+}
+
+priv fn outline_directory(target_abs: str, display_root: str) -> ToolOutput needs { std.sys.Fs } {
+    let roots: Vec<std.path.OsPath> = [std.path.OsPath.from_str(target_abs)]
+    let opts = walk.Options {
+        roots
+        gitignore: .Always
+        max_depth: .Some(MAX_OUTLINE_DEPTH)
+        sorted: true
+    }
+    let w = walk.Walk.new(move opts)
+    let rows: Vec<str> = []
+    let truncated = false
+    while w.next() is .Some(entry) {
+        if entry.depth == 0 { continue }
+        let rel = entry.rel.to_str_lossy()
+        if rel.is_empty() || rel.starts_with(".redquill-swe") { continue }
+        if rows.len() >= MAX_OUTLINE_ENTRIES {
+            truncated = true
+            break
+        }
+        let suffix = if entry.kind is .Dir { "/" } else { "" }
+        rows.push("${rel}${suffix}")
+    }
+    if rows.is_empty() {
+        return ToolOutput {
+            content: "[outline ${display_root}: empty directory]"
+            is_error: false
+            target: display_root.clone()
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(rows.len() * 32)
+    out.push_str("[tree ")
+    out.push_str(display_root)
+    out.push_str(": ")
+    out.push_u64(rows.len())
+    out.push_str(" entries]\n")
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(rows[i])
+    }
+    if truncated {
+        out.push_str("\n[truncated at ${MAX_OUTLINE_ENTRIES} entries; pass a subdirectory path]")
+    }
+    ToolOutput {
+        content: out.to_str() ?? ""
+        is_error: false
+        target: display_root.clone()
+    }
+}
+
+pub fn run_outline(workspace_root: str, cwd: str, path_arg: Option<str>) -> ToolOutput needs { std.sys.Fs } {
+    let base_raw = (path_arg ?? ".").clone()
+    let target_abs = resolve_path(cwd, base_raw)
+    let st = std.sys.Fs.stat(target_abs) catch {
+        std.sys.IoError { path, .. } => return ToolOutput {
+            content: "outline failed: cannot access '${path}'"
+            is_error: true
+            target: base_raw
+        }
+    }
+    let disp = std.path.relative(workspace_root, target_abs)
+    let label = if disp.is_empty() { "." } else { disp }
+    if st.kind is .File {
+        outline_file(target_abs, label)
+    } else {
+        outline_directory(target_abs, label)
+    }
+}

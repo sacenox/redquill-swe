@@ -1,0 +1,107 @@
+namespace redquill_swe_tools
+
+test "tools read, edit hashline, write syntax check, search, outline, and bash persistent cwd + spill" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_tools")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, ".gitignore"), "ignored_dir/\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "ignored_dir"))?
+        std.sys.write_text(std.path.join(root, "ignored_dir/secret.py"), "needle = 1\n")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub"))?
+        std.sys.write_text(std.path.join(root, "sub/calc.py"), "def add(a, b):\n    return a - b\n")?
+        let ctx = ToolContext.new(root, .Hashline)
+        let read_batch: Vec<redquill_swe_core.ToolCallData> = [
+            redquill_swe_core.ToolCallData { id: "r1", name: "outline", arguments: "{}" }
+            redquill_swe_core.ToolCallData { id: "r2", name: "search", arguments: "{\"pattern\":\"return a - b\"}" }
+            redquill_swe_core.ToolCallData { id: "r3", name: "read", arguments: "{\"path\":\"sub/calc.py\"}" }
+        ]
+        let outs = execute_tool_batch(mut ctx, 1, read_batch)
+        assert outs.len() == 3
+        assert !outs[0].is_error
+        assert outs[0].content.contains("sub/calc.py")
+        assert !outs[0].content.contains("ignored_dir")
+        assert !outs[1].is_error
+        assert outs[1].content.contains("sub/calc.py:2:")
+        assert !outs[2].is_error
+        let h2 = redquill_swe_core.line_hash("    return a - b")
+        let edit_args = "{\"path\":\"sub/calc.py\",\"edits\":[{\"op\":\"replace\",\"anchor\":\"2:${h2}\",\"content\":\"    return a + b\"}]}"
+        let edit_res = execute_tool_call(mut ctx, 2, redquill_swe_core.ToolCallData { id: "e1", name: "edit", arguments: edit_args })
+        assert !edit_res.is_error
+        assert edit_res.edit_ok
+        assert edit_res.mutated_file
+        assert edit_res.content.contains("+    return a + b")
+        assert !edit_res.content.contains("[syntax diagnostic]")
+        let bad_write = execute_tool_call(mut ctx, 3, redquill_swe_core.ToolCallData {
+            id: "w1"
+            name: "write"
+            arguments: "{\"path\":\"bad.json\",\"content\":\"{\\\"a\\\": }\"}"
+        })
+        assert !bad_write.is_error
+        assert bad_write.content.contains("[syntax diagnostic]")
+        let cd_res = execute_tool_call(mut ctx, 4, redquill_swe_core.ToolCallData {
+            id: "b1"
+            name: "bash"
+            arguments: "{\"command\":\"cd sub && pwd\"}"
+        })
+        assert !cd_res.is_error
+        assert ctx.cwd.ends_with("/sub")
+        let test_res = execute_tool_call(mut ctx, 5, redquill_swe_core.ToolCallData {
+            id: "b2"
+            name: "bash"
+            arguments: "{\"command\":\"python3 -c 'import calc; assert calc.add(2, 3) == 5'\"}"
+        })
+        assert !test_res.is_error
+        let big_res = execute_tool_call(mut ctx, 6, redquill_swe_core.ToolCallData {
+            id: "b3"
+            name: "bash"
+            arguments: "{\"command\":\"seq 1 200\"}"
+        })
+        assert !big_res.is_error
+        assert !big_res.spill_path.is_empty()
+        assert big_res.content.contains("omitted 80 lines")
+        assert std.sys.Fs.exists(std.path.join(root, big_res.spill_path))?
+    }
+}
+
+test "tools handle hashline mismatch recovery, str_replace mode, file outline, and bash error exit" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_tools_edge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "mod.py"), "class Box:\n    pass\n\ndef solve(x):\n    return x * 2\n")?
+        let ctx_hl = ToolContext.new(root, .Hashline)
+        let sym = execute_tool_call(mut ctx_hl, 1, redquill_swe_core.ToolCallData {
+            id: "o1"
+            name: "outline"
+            arguments: "{\"path\":\"mod.py\"}"
+        })
+        assert !sym.is_error
+        assert sym.content.contains("class Box:")
+        assert sym.content.contains("def solve(x):")
+        let bad_edit = execute_tool_call(mut ctx_hl, 2, redquill_swe_core.ToolCallData {
+            id: "e1"
+            name: "edit"
+            arguments: "{\"path\":\"mod.py\",\"edits\":[{\"op\":\"replace\",\"anchor\":\"5:00\",\"content\":\"    return x * 3\"}]}"
+        })
+        assert bad_edit.is_error
+        assert bad_edit.edit_fail
+        assert bad_edit.content.contains("[refreshed anchors]")
+        assert bad_edit.content.contains("5:${redquill_swe_core.line_hash("    return x * 2")}|")
+        let ctx_sr = ToolContext.new(root, .StrReplace)
+        let sr_ok = execute_tool_call(mut ctx_sr, 3, redquill_swe_core.ToolCallData {
+            id: "e2"
+            name: "edit"
+            arguments: "{\"path\":\"mod.py\",\"old_str\":\"return x * 2\",\"new_str\":\"return x * 3\"}"
+        })
+        assert !sr_ok.is_error
+        assert sr_ok.edit_ok
+        let fail_bash = execute_tool_call(mut ctx_sr, 4, redquill_swe_core.ToolCallData {
+            id: "b1"
+            name: "bash"
+            arguments: "{\"command\":\"exit 7\"}"
+        })
+        assert fail_bash.is_error
+        assert fail_bash.content.contains("exit_code=7")
+    }
+}
