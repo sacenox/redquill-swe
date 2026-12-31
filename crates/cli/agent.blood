@@ -1,133 +1,312 @@
 namespace redquill_swe
 
-pub fn run_agent(
-    cfg: redquill_swe_core.RunConfig,
-    run_id: str,
-    on_event: redquill_swe_core.AgentEvent -> (),
-) -> redquill_swe_core.RunMetrics needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
-    let run_t0 = std.sys.Clock.now()
+pub enum ToolApproval {
+    Allow
+    Deny { reason: str }
+}
+
+pub struct AgentSession {
+    pub id: str
+    pub title: str
+    pub base_url: str
+    pub model: str
+    pub effort: f64
+    pub temperature: f64
+    pub top_p: f64
+    pub seed: Option<i64>
+    pub max_turns: u64
+    pub max_ctx: u64
+    pub max_thinking_chars: u64
+    pub edit_mode: redquill_swe_core.EditMode
+    pub cwd: str
+    pub tool_ctx: redquill_swe_tools.ToolContext
+    pub messages: Vec<redquill_swe_core.ChatMessage>
+    pub doom: redquill_swe_core.DoomLoopDetector
+    pub gate: redquill_swe_core.CompletionGate
+    pub epoch: u64
+    pub total_turns: u64
+    pub metrics: redquill_swe_core.RunMetrics
+    pub guard_triggers: Vec<str>
+    pub event_log: Vec<str>
+}
+
+pub fn AgentSession.new(id: str, cfg: redquill_swe_core.RunConfig) -> AgentSession needs { std.sys.Fs } {
     let workspace_root = std.path.resolve(cfg.cwd) catch {
         std.sys.IoError { .. } => std.path.normalize(cfg.cwd)
     }
     let tool_ctx = redquill_swe_tools.ToolContext.new(workspace_root, cfg.edit_mode)
     let sys_prompt = redquill_swe_core.system_prompt(cfg.edit_mode)
-    let tools_len = redquill_swe_core.tools_schema_json(cfg.edit_mode).len()
-    let messages: Vec<redquill_swe_core.ChatMessage> = [
-        .System { content: sys_prompt }
-        .User { content: cfg.task.clone() }
-    ]
-    let doom = redquill_swe_core.DoomLoopDetector.new(3)
-    let gate = redquill_swe_core.CompletionGate.new()
-    let metrics = redquill_swe_core.RunMetrics {
-        run_id: run_id.clone()
+    AgentSession {
+        id: id.clone()
+        title: "New session"
+        base_url: cfg.base_url.clone()
         model: cfg.model.clone()
+        effort: cfg.effort
+        temperature: cfg.temperature
+        top_p: cfg.top_p
+        seed: cfg.seed
+        max_turns: cfg.max_turns
+        max_ctx: cfg.max_ctx
+        max_thinking_chars: cfg.max_thinking_chars
         edit_mode: cfg.edit_mode
-        effort: cfg.effort
-        outcome: .MaxTurns
-    }
-    let epoch: u64 = 1
-    on_event(.RunStart {
-        run_id: run_id.clone()
-        model: cfg.model.clone()
-        edit_mode: cfg.edit_mode.as_str()
-        effort: cfg.effort
         cwd: workspace_root
-    })
-    for turn in 1..=cfg.max_turns {
-        let est_tokens = redquill_swe_core.estimate_context_tokens(messages, tools_len)
-        if redquill_swe_core.should_compact_epoch(est_tokens, cfg.max_ctx) {
-            let comp = redquill_swe_core.mask_epoch_observations(mut messages, 6)
-            if comp.masked_messages > 0 {
-                epoch += 1
-                metrics.epochs = epoch
-                on_event(.EpochCompacted {
-                    turn
-                    epoch
-                    masked_messages: comp.masked_messages
-                    saved_chars: comp.saved_chars
+        tool_ctx
+        messages: [.System { content: sys_prompt }]
+        doom: redquill_swe_core.DoomLoopDetector.new(3)
+        gate: redquill_swe_core.CompletionGate.new()
+        epoch: 1
+        total_turns: 0
+        metrics: redquill_swe_core.RunMetrics {
+            run_id: id.clone()
+            model: cfg.model.clone()
+            edit_mode: cfg.edit_mode
+            effort: cfg.effort
+            outcome: .Completed
+        }
+        guard_triggers: []
+        event_log: []
+    }
+}
+
+pub fn AgentSession.is_prefix_locked(s: AgentSession) -> bool {
+    s.total_turns > 0
+}
+
+pub fn AgentSession.set_edit_mode(mut s: AgentSession, mode: redquill_swe_core.EditMode) {
+    s.edit_mode = mode
+    s.tool_ctx.edit_mode = mode
+    s.metrics.edit_mode = mode
+    if !s.messages.is_empty() {
+        s.messages[0] = .System { content: redquill_swe_core.system_prompt(mode) }
+    }
+}
+
+pub fn AgentSession.set_effort(mut s: AgentSession, effort: f64) {
+    s.effort = effort
+    s.metrics.effort = effort
+}
+
+pub fn AgentSession.set_model(mut s: AgentSession, model: str) {
+    s.model = model.clone()
+    s.metrics.model = model.clone()
+}
+
+pub fn clone_run_metrics(m: redquill_swe_core.RunMetrics) -> redquill_swe_core.RunMetrics {
+    redquill_swe_core.RunMetrics {
+        run_id: m.run_id.clone()
+        model: m.model.clone()
+        edit_mode: m.edit_mode
+        effort: m.effort
+        outcome: m.outcome
+        turns: m.turns
+        epochs: m.epochs
+        prompt_tokens: m.prompt_tokens
+        cached_tokens: m.cached_tokens
+        completion_tokens: m.completion_tokens
+        prefill_ms: m.prefill_ms
+        decode_ms: m.decode_ms
+        edit_ok: m.edit_ok
+        edit_fail: m.edit_fail
+        tool_errors: m.tool_errors
+        elapsed_ms: m.elapsed_ms
+        final_text: m.final_text.clone()
+    }
+}
+
+priv fn clone_messages(messages: Vec<redquill_swe_core.ChatMessage>) -> Vec<redquill_swe_core.ChatMessage> {
+    let out: Vec<redquill_swe_core.ChatMessage> = []
+    for i in 0..messages.len() {
+        match messages[i] {
+            .System { content } => out.push(.System { content: content.clone() })
+            .User { content } => out.push(.User { content: content.clone() })
+            .Assistant { reasoning_content, content, tool_calls } => {
+                let tcs: Vec<redquill_swe_core.ToolCallData> = []
+                for j in 0..tool_calls.len() {
+                    tcs.push(redquill_swe_core.ToolCallData {
+                        id: tool_calls[j].id.clone()
+                        name: tool_calls[j].name.clone()
+                        arguments: tool_calls[j].arguments.clone()
+                    })
+                }
+                out.push(.Assistant {
+                    reasoning_content: reasoning_content.clone()
+                    content: content.clone()
+                    tool_calls: tcs
+                })
+            }
+            .Tool { tool_call_id, name, content, is_error, spill_path, masked } => {
+                out.push(.Tool {
+                    tool_call_id: tool_call_id.clone()
+                    name: name.clone()
+                    content: content.clone()
+                    is_error
+                    spill_path: spill_path.clone()
+                    masked
                 })
             }
         }
-        on_event(.TurnStart { turn, epoch })
-        let req_msgs: Vec<redquill_swe_core.ChatMessage> = []
-        for i in 0..messages.len() {
-            match messages[i] {
-                .System { content } => req_msgs.push(.System { content: content.clone() })
-                .User { content } => req_msgs.push(.User { content: content.clone() })
-                .Assistant { reasoning_content, content, tool_calls } => {
-                    let tcs: Vec<redquill_swe_core.ToolCallData> = []
-                    for j in 0..tool_calls.len() {
-                        tcs.push(redquill_swe_core.ToolCallData {
-                            id: tool_calls[j].id.clone()
-                            name: tool_calls[j].name.clone()
-                            arguments: tool_calls[j].arguments.clone()
-                        })
-                    }
-                    req_msgs.push(.Assistant {
-                        reasoning_content: reasoning_content.clone()
-                        content: content.clone()
-                        tool_calls: tcs
-                    })
+    }
+    out
+}
+
+priv fn emit_session_event(
+    mut s: AgentSession,
+    ev: redquill_swe_core.AgentEvent,
+    on_event: redquill_swe_core.AgentEvent -> (),
+) {
+    s.event_log.push(redquill_swe_core.encode_event_json(ev))
+    on_event(ev)
+}
+
+priv fn execute_approved_batch(
+    mut tool_ctx: redquill_swe_tools.ToolContext,
+    turn: u64,
+    calls: Vec<redquill_swe_core.ToolCallData>,
+    is_cancelled: () -> bool,
+    approve_tool: (u64, redquill_swe_core.ToolCallData) -> ToolApproval,
+) -> (Vec<redquill_swe_tools.ToolOutput>, bool) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let results: Vec<redquill_swe_tools.ToolOutput> = []
+    let i: u64 = 0
+    while i < calls.len() {
+        if is_cancelled() {
+            return (results, true)
+        }
+        if redquill_swe_tools.is_read_only_tool(calls[i].name) {
+            let run_start = i
+            while i < calls.len() && redquill_swe_tools.is_read_only_tool(calls[i].name) {
+                i += 1
+            }
+            let batch: Vec<redquill_swe_core.ToolCallData> = []
+            for k in run_start..i {
+                batch.push(redquill_swe_core.ToolCallData {
+                    id: calls[k].id.clone()
+                    name: calls[k].name.clone()
+                    arguments: calls[k].arguments.clone()
+                })
+            }
+            let batch_out = redquill_swe_tools.execute_tool_batch(mut tool_ctx, turn, batch)
+            for k in 0..batch_out.len() {
+                results.push(redquill_swe_tools.ToolOutput {
+                    content: batch_out[k].content.clone()
+                    is_error: batch_out[k].is_error
+                    spill_path: batch_out[k].spill_path.clone()
+                    target: batch_out[k].target.clone()
+                    mutated_file: batch_out[k].mutated_file
+                    edit_ok: batch_out[k].edit_ok
+                    edit_fail: batch_out[k].edit_fail
+                    bash_command: batch_out[k].bash_command.clone()
+                })
+            }
+        } else {
+            let tc = calls[i]
+            let approval = approve_tool(turn, redquill_swe_core.ToolCallData {
+                id: tc.id.clone()
+                name: tc.name.clone()
+                arguments: tc.arguments.clone()
+            })
+            if is_cancelled() {
+                return (results, true)
+            }
+            match approval {
+                .Allow => {
+                    results.push(redquill_swe_tools.execute_tool_call(mut tool_ctx, turn, tc))
                 }
-                .Tool { tool_call_id, name, content, is_error, spill_path, masked } => {
-                    req_msgs.push(.Tool {
-                        tool_call_id: tool_call_id.clone()
-                        name: name.clone()
-                        content: content.clone()
-                        is_error
-                        spill_path: spill_path.clone()
-                        masked
+                .Deny { reason } => {
+                    results.push(redquill_swe_tools.ToolOutput {
+                        content: "permission denied for ${tc.name}: ${reason}"
+                        is_error: true
+                        target: tc.name.clone()
                     })
                 }
             }
+            i += 1
         }
+    }
+    (results, false)
+}
+
+pub fn AgentSession.run_prompt(
+    mut s: AgentSession,
+    prompt: str,
+    is_cancelled: () -> bool,
+    approve_tool: (u64, redquill_swe_core.ToolCallData) -> ToolApproval,
+    on_event: redquill_swe_core.AgentEvent -> (),
+) -> redquill_swe_core.RunMetrics needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    let run_t0 = std.sys.Clock.now()
+    let tools_len = redquill_swe_core.tools_schema_json(s.edit_mode).len()
+    s.messages.push(.User { content: prompt.clone() })
+    let metrics = redquill_swe_core.RunMetrics {
+        run_id: s.id.clone()
+        model: s.model.clone()
+        edit_mode: s.edit_mode
+        effort: s.effort
+        outcome: .MaxTurns
+        epochs: s.epoch
+    }
+    emit_session_event(mut s, .RunStart {
+        run_id: s.id.clone()
+        model: s.model.clone()
+        edit_mode: s.edit_mode.as_str()
+        effort: s.effort
+        cwd: s.cwd.clone()
+    }, on_event)
+    for local_turn in 1..=s.max_turns {
+        if is_cancelled() {
+            metrics.outcome = .Aborted
+            metrics.final_text = "cancelled"
+            break
+        }
+        s.total_turns += 1
+        let turn = s.total_turns
+        let est_tokens = redquill_swe_core.estimate_context_tokens(s.messages, tools_len)
+        if redquill_swe_core.should_compact_epoch(est_tokens, s.max_ctx) {
+            let comp = redquill_swe_core.mask_epoch_observations(mut s.messages, 6)
+            if comp.masked_messages > 0 {
+                s.epoch += 1
+                metrics.epochs = s.epoch
+                s.metrics.epochs = s.epoch
+                emit_session_event(mut s, .EpochCompacted {
+                    turn
+                    epoch: s.epoch
+                    masked_messages: comp.masked_messages
+                    saved_chars: comp.saved_chars
+                }, on_event)
+            }
+        }
+        emit_session_event(mut s, .TurnStart { turn, epoch: s.epoch }, on_event)
         let req = redquill_swe_core.ChatRequest {
-            model: cfg.model.clone()
-            messages: req_msgs
-            edit_mode: cfg.edit_mode
-            reasoning_effort: cfg.effort
-            temperature: cfg.temperature
-            top_p: cfg.top_p
-            seed: cfg.seed
+            model: s.model.clone()
+            messages: clone_messages(s.messages)
+            edit_mode: s.edit_mode
+            reasoning_effort: s.effort
+            temperature: s.temperature
+            top_p: s.top_p
+            seed: s.seed
         }
         let req_json = redquill_swe_core.encode_chat_request_json(req)
-        let gov = redquill_swe_core.ThinkingGovernor.new(cfg.max_thinking_chars, 4)
-        let stream_res = try stream_chat_completion(cfg.base_url, req_json, turn, mut gov, on_event)
+        let gov = redquill_swe_core.ThinkingGovernor.new(s.max_thinking_chars, 4)
+        let base_url = s.base_url.clone()
+        let stream_res = try stream_chat_completion(base_url, req_json, turn, mut gov, is_cancelled) { ev =>
+            emit_session_event(mut s, ev, on_event)
+        }
         let outcome = match stream_res {
             .Ok(o) => o
             .Err(err) => {
-                on_event(.Error { turn, message: err.message.clone() })
+                emit_session_event(mut s, .Error { turn, message: err.message.clone() }, on_event)
                 metrics.outcome = .Error
                 metrics.final_text = err.message
-                metrics.turns = turn
+                metrics.turns = local_turn
                 metrics.elapsed_ms = (std.sys.Clock.now() - run_t0) / 1_000_000u64
-                on_event(.RunEnd {
-                    metrics: redquill_swe_core.RunMetrics {
-                        run_id: metrics.run_id.clone()
-                        model: metrics.model.clone()
-                        edit_mode: metrics.edit_mode
-                        effort: metrics.effort
-                        outcome: metrics.outcome
-                        turns: metrics.turns
-                        epochs: metrics.epochs
-                        prompt_tokens: metrics.prompt_tokens
-                        cached_tokens: metrics.cached_tokens
-                        completion_tokens: metrics.completion_tokens
-                        prefill_ms: metrics.prefill_ms
-                        decode_ms: metrics.decode_ms
-                        edit_ok: metrics.edit_ok
-                        edit_fail: metrics.edit_fail
-                        tool_errors: metrics.tool_errors
-                        elapsed_ms: metrics.elapsed_ms
-                        final_text: metrics.final_text.clone()
-                    }
-                })
+                s.metrics.outcome = .Error
+                s.metrics.turns = s.total_turns
+                s.metrics.elapsed_ms += metrics.elapsed_ms
+                emit_session_event(mut s, .RunEnd { metrics: clone_run_metrics(metrics) }, on_event)
                 return metrics
             }
         }
         let tm = redquill_swe_core.TurnMetrics {
             turn
-            epoch
+            epoch: s.epoch
             prompt_tokens: outcome.turn.usage.prompt_tokens
             cached_tokens: outcome.turn.usage.cached_tokens
             completion_tokens: outcome.turn.usage.completion_tokens
@@ -138,56 +317,71 @@ pub fn run_agent(
             thinking_aborted: outcome.thinking_aborted
             finish_reason: outcome.turn.finish_reason.clone()
         }
-        metrics.turns = turn
+        metrics.turns = local_turn
         metrics.prompt_tokens += tm.prompt_tokens
         metrics.cached_tokens += tm.cached_tokens
         metrics.completion_tokens += tm.completion_tokens
         metrics.prefill_ms += tm.prefill_ms
         metrics.decode_ms += tm.decode_ms
+        s.metrics.turns = s.total_turns
+        s.metrics.prompt_tokens += tm.prompt_tokens
+        s.metrics.cached_tokens += tm.cached_tokens
+        s.metrics.completion_tokens += tm.completion_tokens
+        s.metrics.prefill_ms += tm.prefill_ms
+        s.metrics.decode_ms += tm.decode_ms
+        if outcome.cancelled || is_cancelled() {
+            metrics.outcome = .Aborted
+            metrics.final_text = "cancelled"
+            emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
+            break
+        }
         if outcome.thinking_aborted {
-            on_event(.GuardTriggered {
+            s.guard_triggers.push("thinking_governor")
+            emit_session_event(mut s, .GuardTriggered {
                 turn
                 kind: "thinking_governor"
                 detail: outcome.abort_reason.clone()
-            })
-            messages.push(.Assistant {
+            }, on_event)
+            s.messages.push(.Assistant {
                 reasoning_content: outcome.turn.reasoning_content
                 content: outcome.turn.content
                 tool_calls: []
             })
-            messages.push(.User {
+            s.messages.push(.User {
                 content: "Reasoning loop interrupted (${outcome.abort_reason}). Execute the next concrete tool call or provide the final answer."
             })
-            on_event(.TurnEnd { metrics: tm })
+            emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
             continue
         }
         if outcome.turn.tool_calls.is_empty() {
-            let verdict = gate.check_finish()
+            let verdict = s.gate.check_finish()
             match verdict {
                 .Intercept { guidance } => {
-                    on_event(.GuardTriggered {
+                    s.guard_triggers.push("completion_gate")
+                    emit_session_event(mut s, .GuardTriggered {
                         turn
                         kind: "completion_gate"
                         detail: guidance.clone()
-                    })
-                    messages.push(.Assistant {
+                    }, on_event)
+                    s.messages.push(.Assistant {
                         reasoning_content: outcome.turn.reasoning_content
                         content: outcome.turn.content
                         tool_calls: []
                     })
-                    messages.push(.User { content: guidance })
-                    on_event(.TurnEnd { metrics: tm })
+                    s.messages.push(.User { content: guidance })
+                    emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
                     continue
                 }
                 .Allow => {
                     metrics.outcome = .Completed
                     metrics.final_text = outcome.turn.content.clone()
-                    messages.push(.Assistant {
+                    s.metrics.final_text = outcome.turn.content.clone()
+                    s.messages.push(.Assistant {
                         reasoning_content: outcome.turn.reasoning_content
                         content: outcome.turn.content
                         tool_calls: []
                     })
-                    on_event(.TurnEnd { metrics: tm })
+                    emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
                     break
                 }
             }
@@ -195,24 +389,30 @@ pub fn run_agent(
         let exec_calls: Vec<redquill_swe_core.ToolCallData> = []
         for i in 0..outcome.turn.tool_calls.len() {
             let tc = outcome.turn.tool_calls[i]
-            on_event(.ToolCall {
+            emit_session_event(mut s, .ToolCall {
                 turn
                 id: tc.id.clone()
                 name: tc.name.clone()
                 arguments: tc.arguments.clone()
-            })
+            }, on_event)
             exec_calls.push(redquill_swe_core.ToolCallData {
                 id: tc.id.clone()
                 name: tc.name.clone()
                 arguments: tc.arguments.clone()
             })
         }
-        messages.push(.Assistant {
+        s.messages.push(.Assistant {
             reasoning_content: outcome.turn.reasoning_content
             content: outcome.turn.content
             tool_calls: outcome.turn.tool_calls
         })
-        let results = redquill_swe_tools.execute_tool_batch(mut tool_ctx, turn, exec_calls)
+        let (results, was_cancelled) = execute_approved_batch(mut s.tool_ctx, turn, exec_calls, is_cancelled, approve_tool)
+        if was_cancelled {
+            metrics.outcome = .Aborted
+            metrics.final_text = "cancelled"
+            emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
+            break
+        }
         let pivot_notes: Vec<str> = []
         for i in 0..results.len() {
             let res = results[i]
@@ -220,26 +420,27 @@ pub fn run_agent(
             if res.is_error { tm.tool_errors += 1 }
             if res.edit_ok { tm.edit_ok += 1 }
             if res.edit_fail { tm.edit_fail += 1 }
-            if res.mutated_file { gate.record_edit() }
-            if tc.name == "bash" { gate.record_bash(res.bash_command, res.is_error) }
+            if res.mutated_file { s.gate.record_edit() }
+            if tc.name == "bash" { s.gate.record_bash(res.bash_command, res.is_error) }
             if res.is_error {
-                let dv = doom.record_failure(tc.name, res.target, res.content)
+                let dv = s.doom.record_failure(tc.name, res.target, res.content)
                 if dv is .PivotRequired { guidance, .. } {
-                    on_event(.GuardTriggered { turn, kind: "doom_loop", detail: guidance.clone() })
+                    s.guard_triggers.push("doom_loop")
+                    emit_session_event(mut s, .GuardTriggered { turn, kind: "doom_loop", detail: guidance.clone() }, on_event)
                     pivot_notes.push(guidance)
                 }
             } else {
-                doom.record_success(tc.name, res.target)
+                s.doom.record_success(tc.name, res.target)
             }
-            on_event(.ToolResult {
+            emit_session_event(mut s, .ToolResult {
                 turn
                 id: tc.id.clone()
                 name: tc.name.clone()
                 is_error: res.is_error
                 output: res.content.clone()
                 spill_path: res.spill_path.clone()
-            })
-            messages.push(.Tool {
+            }, on_event)
+            s.messages.push(.Tool {
                 tool_call_id: tc.id.clone()
                 name: tc.name.clone()
                 content: res.content.clone()
@@ -251,32 +452,27 @@ pub fn run_agent(
         metrics.tool_errors += tm.tool_errors
         metrics.edit_ok += tm.edit_ok
         metrics.edit_fail += tm.edit_fail
+        s.metrics.tool_errors += tm.tool_errors
+        s.metrics.edit_ok += tm.edit_ok
+        s.metrics.edit_fail += tm.edit_fail
         if !pivot_notes.is_empty() {
-            messages.push(.User { content: std.text.join(pivot_notes, "\n") })
+            s.messages.push(.User { content: std.text.join(pivot_notes, "\n") })
         }
-        on_event(.TurnEnd { metrics: tm })
+        emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
     }
     metrics.elapsed_ms = (std.sys.Clock.now() - run_t0) / 1_000_000u64
-    on_event(.RunEnd {
-        metrics: redquill_swe_core.RunMetrics {
-            run_id: metrics.run_id.clone()
-            model: metrics.model.clone()
-            edit_mode: metrics.edit_mode
-            effort: metrics.effort
-            outcome: metrics.outcome
-            turns: metrics.turns
-            epochs: metrics.epochs
-            prompt_tokens: metrics.prompt_tokens
-            cached_tokens: metrics.cached_tokens
-            completion_tokens: metrics.completion_tokens
-            prefill_ms: metrics.prefill_ms
-            decode_ms: metrics.decode_ms
-            edit_ok: metrics.edit_ok
-            edit_fail: metrics.edit_fail
-            tool_errors: metrics.tool_errors
-            elapsed_ms: metrics.elapsed_ms
-            final_text: metrics.final_text.clone()
-        }
-    })
+    s.metrics.outcome = metrics.outcome
+    s.metrics.elapsed_ms += metrics.elapsed_ms
+    emit_session_event(mut s, .RunEnd { metrics: clone_run_metrics(metrics) }, on_event)
     metrics
+}
+
+pub fn run_agent(
+    cfg: redquill_swe_core.RunConfig,
+    run_id: str,
+    on_event: redquill_swe_core.AgentEvent -> (),
+) -> redquill_swe_core.RunMetrics needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    let task = cfg.task.clone()
+    let sess = AgentSession.new(run_id, cfg)
+    sess.run_prompt(task, { => false }, { _, _ => .Allow }, on_event)
 }

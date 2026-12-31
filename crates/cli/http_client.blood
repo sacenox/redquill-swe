@@ -13,6 +13,7 @@ pub struct Endpoint {
 pub struct StreamOutcome {
     pub turn: redquill_swe_core.AssistantTurn
     pub thinking_aborted: bool = false
+    pub cancelled: bool = false
     pub abort_reason: str = ""
     pub elapsed_ms: u64 = 0
 }
@@ -259,9 +260,24 @@ pub fn stream_chat_completion(
     req_json: str,
     turn: u64,
     mut gov: redquill_swe_core.ThinkingGovernor,
+    is_cancelled: () -> bool,
     on_event: redquill_swe_core.AgentEvent -> (),
 ) -> StreamOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Net } fails { HttpError } {
     let t0 = std.sys.Clock.now()
+    if is_cancelled() {
+        return StreamOutcome {
+            turn: redquill_swe_core.AssistantTurn {
+                reasoning_content: ""
+                content: ""
+                tool_calls: []
+                finish_reason: "cancelled"
+                usage: redquill_swe_core.StreamUsage {}
+            }
+            cancelled: true
+            abort_reason: "cancelled"
+            elapsed_ms: 0
+        }
+    }
     let ep = parse_endpoint(base_url)?
     let fd = connect_endpoint(ep)?
     defer std.sys.Net.close_quiet(move fd)
@@ -319,13 +335,17 @@ pub fn stream_chat_completion(
     let decoded = std.bytes.Bytes.with_capacity(4096)
     let non_sse_body = std.bytes.Bytes.with_capacity(4096)
     let aborted = false
+    let cancelled = false
     let abort_reason = ""
     if meta.chunked {
         chunk_decoder_push(mut dec, initial_body, mut decoded)?
     } else {
         decoded.push_bytes(initial_body)
     }
-    if meta.is_sse {
+    if is_cancelled() {
+        cancelled = true
+        abort_reason = "cancelled"
+    } else if meta.is_sse {
         if feed_stream_bytes(mut parser, decoded, turn, mut gov, on_event)? is .Some(reason) {
             aborted = true
             abort_reason = reason
@@ -334,12 +354,22 @@ pub fn stream_chat_completion(
         non_sse_body.push_bytes(decoded)
     }
     let recv_buf = std.bytes.Bytes.with_capacity(4096)
-    while !aborted && !((meta.is_sse && parser.is_done()) && (!meta.chunked || dec.done)) && !(meta.chunked && dec.done) {
+    while !aborted && !cancelled && !((meta.is_sse && parser.is_done()) && (!meta.chunked || dec.done)) && !(meta.chunked && dec.done) {
+        if is_cancelled() {
+            cancelled = true
+            abort_reason = "cancelled"
+            break
+        }
         recv_buf.clear()
         let n = std.sys.Net.recv(fd, mut recv_buf) catch {
             std.sys.IoError { .. } => fail HttpError { message: "socket read failed while streaming response" }
         }
         if n == 0 { break }
+        if is_cancelled() {
+            cancelled = true
+            abort_reason = "cancelled"
+            break
+        }
         decoded.clear()
         if meta.chunked {
             chunk_decoder_push(mut dec, recv_buf, mut decoded)?
@@ -361,6 +391,14 @@ pub fn stream_chat_completion(
         parser.finish() catch {
             std.json.Bad { at, .. } => fail HttpError { message: "malformed trailing SSE JSON at byte ${at}" }
         }
+    } else if cancelled {
+        redquill_swe_core.AssistantTurn {
+            reasoning_content: ""
+            content: ""
+            tool_calls: []
+            finish_reason: "cancelled"
+            usage: redquill_swe_core.StreamUsage {}
+        }
     } else {
         let body_str = non_sse_body.to_str() catch {
             std.Malformed { .. } => fail HttpError { message: "non-streaming JSON body is not valid UTF-8" }
@@ -370,5 +408,5 @@ pub fn stream_chat_completion(
         }
     }
     let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
-    StreamOutcome { turn: assistant_turn, thinking_aborted: aborted, abort_reason, elapsed_ms }
+    StreamOutcome { turn: assistant_turn, thinking_aborted: aborted, cancelled, abort_reason, elapsed_ms }
 }
