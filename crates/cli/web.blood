@@ -497,7 +497,7 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<(ParsedHttpHead, str)> needs 
     let .Some(head) = parse_http_request_head(hdr_str) else { return .None }
     let body = std.bytes.Bytes.with_capacity(head.content_length)
     body.push_bytes(rx.view_of()[hdr_end..])
-    let max_body: u64 = 4 * 1024 * 1024
+    let max_body: u64 = 32 * 1024 * 1024
     let target_len = if head.content_length > max_body { max_body } else { head.content_length }
     while body.len() < target_len {
         let n = std.sys.Net.recv(fd, mut body) catch { std.sys.IoError { .. } => break }
@@ -511,10 +511,52 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<(ParsedHttpHead, str)> needs 
     .Some((head, body_str))
 }
 
-priv fn encode_user_prompt_event(text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len() + 40)
+pub fn parse_web_prompt_body(body: str) -> Result<(str, Vec<redquill_swe_core.ImageAttachment>), str> {
+    let root = std.json.Value.parse(body.trim()) catch {
+        std.json.Bad { at, .. } => return .Err("malformed JSON body at byte ${at}")
+    }
+    let prompt_text = web_json_str(root, "prompt") ?? (web_json_str(root, "text") ?? "")
+    let images: Vec<redquill_swe_core.ImageAttachment> = []
+    if root.get_view("images") is .Some(iv) {
+        if !iv.is_null() {
+            if !iv.is_array() {
+                return .Err("field 'images' must be an array")
+            }
+            for i in 0..iv.len() {
+                let .Some(item) = iv.at_view(i) else { continue }
+                let .Some(data_url) = web_json_str(item, "data_url") else {
+                    return .Err("images[${i}]: missing 'data_url' string")
+                }
+                let label = web_json_str(item, "label") ?? "image_${i + 1}"
+                match redquill_swe_core.validate_image_data_url(data_url, label) {
+                    .Ok(att) => images.push(att)
+                    .Err(msg) => return .Err("images[${i}]: ${msg}")
+                }
+            }
+        }
+    }
+    if prompt_text.trim().is_empty() && images.is_empty() {
+        return .Err("missing non-empty 'prompt' or 'images'")
+    }
+    .Ok((prompt_text, images))
+}
+
+priv fn encode_user_prompt_event(text: str, images: Vec<redquill_swe_core.ImageAttachment>) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + images.len() * 64 + 48)
     out.push_str("{\"type\":\"user_prompt\",\"text\":")
     std.json.push_str(mut out, text)
+    if !images.is_empty() {
+        out.push_str(",\"images\":[")
+        for i in 0..images.len() {
+            if i > 0 { out.push_byte(',') }
+            out.push_byte('{')
+            push_web_kv_str(mut out, "label", images[i].label, false)
+            push_web_kv_str(mut out, "mime", images[i].mime, true)
+            push_web_kv_u64(mut out, "bytes", images[i].raw_bytes, true)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
@@ -525,17 +567,14 @@ priv fn handle_prompt_sse(
     id: str,
     body: str,
 ) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
-    let root = std.json.Value.parse(body.trim()) catch {
-        std.json.Bad { at, .. } => {
-            send_json_error(fd, 400u16, "malformed JSON body at byte ${at}")
+    let (prompt_text, images) = match parse_web_prompt_body(body) {
+        .Ok(parsed) => parsed
+        .Err(msg) => {
+            send_json_error(fd, 400u16, msg)
             return
         }
     }
-    let prompt_text = web_json_str(root, "prompt") ?? (web_json_str(root, "text") ?? "")
-    if prompt_text.trim().is_empty() {
-        send_json_error(fd, 400u16, "missing non-empty 'prompt' field")
-        return
-    }
+    let user_ev_json = encode_user_prompt_event(prompt_text, images)
     let checkout: Result<AgentSession, (u16, str)> = state_shared.with_mutex { mut st =>
         let .Some(slot) = st.slots.remove(id) else {
             return .Err((404u16, "session '${id}' not found"))
@@ -550,7 +589,7 @@ priv fn handle_prompt_sse(
             .Some(sess) => {
                 summary.active = true
                 summary.prefix_locked = true
-                summary.events.push(encode_user_prompt_event(prompt_text))
+                summary.events.push(user_ev_json.clone())
                 st.cancelled.insert(id.clone(), false)
                 st.slots.insert(id.clone(), WebSessionSlot { summary, session: .None })
                 .Ok(sess)
@@ -583,6 +622,7 @@ priv fn handle_prompt_sse(
     let sink = TraceSink.new(sess.cwd, id)
     let metrics = sess.run_prompt(
         prompt_text,
+        images,
         { =>
             state_shared.with_mutex { mut st =>
                 st.cancelled.lookup(id) ?? false

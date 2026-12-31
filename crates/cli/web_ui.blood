@@ -417,8 +417,45 @@ select.cfg-select:disabled {
   border: 1px solid var(--line);
   border-radius: 3px;
   padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.msg-user-text {
   white-space: pre-wrap;
   word-break: break-word;
+}
+.msg-image-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.msg-image-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 7px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--muted);
+  max-width: 240px;
+}
+.msg-image-chip img {
+  width: 22px;
+  height: 22px;
+  object-fit: cover;
+  border-radius: 2px;
+  border: 1px solid var(--line);
+  flex-shrink: 0;
+}
+.msg-image-chip-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--fg);
 }
 .msg-assistant {
   max-width: 82ch;
@@ -593,6 +630,67 @@ select.cfg-select:disabled {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  padding: 2px;
+}
+.composer.drag-over {
+  border-color: var(--accent);
+  background: var(--raised);
+}
+.image-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.image-thumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 4px 6px 4px 4px;
+  max-width: 230px;
+}
+.image-thumb img {
+  width: 38px;
+  height: 38px;
+  object-fit: cover;
+  border-radius: 2px;
+  border: 1px solid var(--line);
+  flex-shrink: 0;
+}
+.image-thumb-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.3;
+}
+.image-thumb-name {
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.image-thumb-size {
+  color: var(--faint);
+}
+.image-thumb-rm {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 2px 5px;
+  border-radius: 2px;
+  font-size: 15px;
+  line-height: 1;
+}
+.image-thumb-rm:hover {
+  color: var(--danger);
+  background: var(--raised);
 }
 .composer textarea {
   width: 100%;
@@ -609,6 +707,12 @@ select.cfg-select:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.composer-left {
+  display: flex;
+  align-items: center;
   gap: 10px;
 }
 .composer-hint {
@@ -718,10 +822,15 @@ select.cfg-select:disabled {
       <div class="transcript" id="transcript"></div>
     </section>
     <footer class="composer-wrap">
-      <div class="composer">
-        <textarea id="promptInput" placeholder="Describe the task or follow-up... (Ctrl+Enter to send)"></textarea>
+      <div class="composer" id="composer">
+        <input type="file" id="imageFileInput" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" multiple class="hidden">
+        <div class="image-strip hidden" id="imageStrip"></div>
+        <textarea id="promptInput" placeholder="Describe the task or follow-up... (Ctrl+Enter to send; paste or drop images)"></textarea>
         <div class="composer-bar">
-          <span class="composer-hint" id="statusHint">Ctrl+Enter to send</span>
+          <div class="composer-left">
+            <button class="btn" id="attachBtn" type="button" title="Attach image (PNG, JPEG, WebP, GIF, BMP)">Attach image</button>
+            <span class="composer-hint" id="statusHint">Ctrl+Enter to send</span>
+          </div>
           <div class="composer-btns">
             <button class="btn btn-danger hidden" id="cancelBtn" type="button">Cancel</button>
             <button class="btn btn-primary" id="sendBtn" type="button">Send</button>
@@ -740,6 +849,7 @@ select.cfg-select:disabled {
     currentSession: null,
     streaming: false,
     abortCtrl: null,
+    pendingImages: [],
     toolCards: {},
     turnThinking: {},
     turnAssistant: {}
@@ -770,11 +880,31 @@ select.cfg-select:disabled {
     mEpoch: document.getElementById('mEpoch'),
     transcriptWrap: document.getElementById('transcriptWrap'),
     transcript: document.getElementById('transcript'),
+    composer: document.getElementById('composer'),
+    imageFileInput: document.getElementById('imageFileInput'),
+    imageStrip: document.getElementById('imageStrip'),
+    attachBtn: document.getElementById('attachBtn'),
     promptInput: document.getElementById('promptInput'),
     statusHint: document.getElementById('statusHint'),
     cancelBtn: document.getElementById('cancelBtn'),
     sendBtn: document.getElementById('sendBtn')
   };
+
+  var MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+  var ALLOWED_IMAGE_MIMES = {
+    'image/png': true,
+    'image/jpeg': true,
+    'image/webp': true,
+    'image/gif': true,
+    'image/bmp': true
+  };
+
+  function fmtBytes(n) {
+    if (!n) return '0 B';
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+    if (n >= 1024) return Math.round(n / 1024) + ' KB';
+    return n + ' B';
+  }
 
   function fmtK(n) {
     if (!n) return '0';
@@ -913,11 +1043,118 @@ select.cfg-select:disabled {
     if (empty) empty.remove();
   }
 
-  function appendUserMessage(text) {
+  function renderImageStrip() {
+    el.imageStrip.textContent = '';
+    if (state.pendingImages.length === 0) {
+      el.imageStrip.classList.add('hidden');
+      return;
+    }
+    el.imageStrip.classList.remove('hidden');
+    for (var i = 0; i < state.pendingImages.length; i++) {
+      (function(idx, item) {
+        var card = document.createElement('div');
+        card.className = 'image-thumb';
+        var img = document.createElement('img');
+        img.src = item.data_url;
+        img.alt = item.label || 'image';
+        var meta = document.createElement('div');
+        meta.className = 'image-thumb-meta';
+        var name = document.createElement('span');
+        name.className = 'image-thumb-name';
+        name.textContent = item.label || ('image_' + (idx + 1));
+        var sz = document.createElement('span');
+        sz.className = 'image-thumb-size';
+        sz.textContent = fmtBytes(item.bytes || 0);
+        meta.appendChild(name);
+        meta.appendChild(sz);
+        var rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'image-thumb-rm';
+        rm.title = 'Remove image';
+        rm.textContent = '\u00d7';
+        rm.addEventListener('click', function() {
+          state.pendingImages.splice(idx, 1);
+          renderImageStrip();
+        });
+        card.appendChild(img);
+        card.appendChild(meta);
+        card.appendChild(rm);
+        el.imageStrip.appendChild(card);
+      })(i, state.pendingImages[i]);
+    }
+  }
+
+  function attachImageFiles(files) {
+    if (!files || !files.length) return;
+    for (var i = 0; i < files.length; i++) {
+      (function(file) {
+        if (!file) return;
+        var mime = (file.type || '').toLowerCase();
+        if (mime === 'image/jpg') mime = 'image/jpeg';
+        if (mime && !ALLOWED_IMAGE_MIMES[mime]) {
+          appendStrip('image rejected', (file.name || 'image') + ': unsupported type ' + mime, true);
+          return;
+        }
+        if (file.size > MAX_IMAGE_BYTES) {
+          appendStrip('image rejected', (file.name || 'image') + ': exceeds 16 MiB limit', true);
+          return;
+        }
+        var reader = new FileReader();
+        reader.onload = function() {
+          var dataUrl = typeof reader.result === 'string' ? reader.result : '';
+          if (dataUrl.indexOf('data:image/') !== 0) {
+            appendStrip('image rejected', (file.name || 'image') + ': not a valid image data URL', true);
+            return;
+          }
+          state.pendingImages.push({
+            data_url: dataUrl,
+            label: file.name || ('pasted-' + (state.pendingImages.length + 1) + '.png'),
+            bytes: file.size || 0,
+            mime: mime || 'image/png'
+          });
+          renderImageStrip();
+        };
+        reader.readAsDataURL(file);
+      })(files[i]);
+    }
+  }
+
+  function appendUserMessage(text, images) {
     removeEmptyState();
     var div = document.createElement('div');
     div.className = 'msg-user';
-    div.textContent = text;
+    if (images && images.length > 0) {
+      var chips = document.createElement('div');
+      chips.className = 'msg-image-chips';
+      for (var i = 0; i < images.length; i++) {
+        var imgInfo = images[i];
+        var chip = document.createElement('span');
+        chip.className = 'msg-image-chip';
+        if (imgInfo.data_url) {
+          var thumb = document.createElement('img');
+          thumb.src = imgInfo.data_url;
+          thumb.alt = imgInfo.label || 'image';
+          chip.appendChild(thumb);
+        }
+        var lbl = document.createElement('span');
+        lbl.className = 'msg-image-chip-label';
+        lbl.textContent = imgInfo.label || ('image_' + (i + 1));
+        chip.appendChild(lbl);
+        if (imgInfo.bytes) {
+          var sz = document.createElement('span');
+          sz.textContent = fmtBytes(imgInfo.bytes);
+          chip.appendChild(sz);
+        }
+        chips.appendChild(chip);
+      }
+      div.appendChild(chips);
+    }
+    if (text) {
+      var body = document.createElement('div');
+      body.className = 'msg-user-text';
+      body.textContent = text;
+      div.appendChild(body);
+    }
     el.transcript.appendChild(div);
   }
 
@@ -1110,7 +1347,7 @@ select.cfg-select:disabled {
     var near = isNearBottom();
     if (!ev || !ev.type) return;
     if (ev.type === 'user_prompt') {
-      appendUserMessage(ev.text || '');
+      appendUserMessage(ev.text || '', ev.images || []);
     } else if (ev.type === 'turn_start') {
       if (state.currentSession && live) {
         state.currentSession.epochs = ev.epoch || state.currentSession.epochs || 1;
@@ -1174,6 +1411,7 @@ select.cfg-select:disabled {
     state.streaming = on;
     el.healthDot.className = 'brand-dot' + (on ? ' busy' : '');
     el.sendBtn.disabled = on;
+    el.attachBtn.disabled = on;
     el.cancelBtn.classList.toggle('hidden', !on);
     el.statusHint.textContent = on ? 'Streaming live turn...' : 'Ctrl+Enter to send';
     if (state.currentSession) updateConfigPanel(state.currentSession);
@@ -1264,18 +1502,27 @@ select.cfg-select:disabled {
   function sendPrompt() {
     if (state.streaming) return;
     var text = el.promptInput.value.trim();
-    if (!text) return;
+    var pending = state.pendingImages.slice();
+    if (!text && pending.length === 0) return;
     var ensure = state.currentId ? Promise.resolve() : createSession();
     ensure.then(function() {
       el.promptInput.value = '';
-      appendUserMessage(text);
+      state.pendingImages = [];
+      renderImageStrip();
+      appendUserMessage(text, pending);
       el.transcriptWrap.scrollTop = el.transcriptWrap.scrollHeight;
       setStreaming(true);
       state.abortCtrl = new AbortController();
+      var payload = { prompt: text };
+      if (pending.length > 0) {
+        payload.images = pending.map(function(img) {
+          return { data_url: img.data_url, label: img.label };
+        });
+      }
       return fetch('/api/sessions/' + encodeURIComponent(state.currentId) + '/prompt', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
-        body: JSON.stringify({ prompt: text }),
+        body: JSON.stringify(payload),
         signal: state.abortCtrl.signal
       });
     }).then(function(resp) {
@@ -1370,6 +1617,53 @@ select.cfg-select:disabled {
 
   el.sendBtn.addEventListener('click', sendPrompt);
   el.cancelBtn.addEventListener('click', cancelTurn);
+
+  el.attachBtn.addEventListener('click', function() {
+    if (state.streaming) return;
+    el.imageFileInput.click();
+  });
+
+  el.imageFileInput.addEventListener('change', function() {
+    attachImageFiles(el.imageFileInput.files);
+    el.imageFileInput.value = '';
+  });
+
+  el.promptInput.addEventListener('paste', function(e) {
+    if (state.streaming || !e.clipboardData || !e.clipboardData.items) return;
+    var files = [];
+    for (var i = 0; i < e.clipboardData.items.length; i++) {
+      var it = e.clipboardData.items[i];
+      if (it.kind === 'file' && it.type && it.type.indexOf('image/') === 0) {
+        var f = it.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      attachImageFiles(files);
+      if (!e.clipboardData.getData('text')) {
+        e.preventDefault();
+      }
+    }
+  });
+
+  el.composer.addEventListener('dragover', function(e) {
+    if (state.streaming) return;
+    e.preventDefault();
+    el.composer.classList.add('drag-over');
+  });
+
+  el.composer.addEventListener('dragleave', function(e) {
+    if (!el.composer.contains(e.relatedTarget)) {
+      el.composer.classList.remove('drag-over');
+    }
+  });
+
+  el.composer.addEventListener('drop', function(e) {
+    e.preventDefault();
+    el.composer.classList.remove('drag-over');
+    if (state.streaming || !e.dataTransfer || !e.dataTransfer.files) return;
+    attachImageFiles(e.dataTransfer.files);
+  });
 
   el.promptInput.addEventListener('keydown', function(e) {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {

@@ -37,6 +37,7 @@ priv fn usage_text() -> str {
       --version                   Print version
 
     Run options:
+      --image PATH                Attach an image file to the prompt (repeatable; PNG/JPEG/WebP/GIF/BMP)
       --json                      Stream typed AgentEvent JSONL to stdout
       --reset-kv                  Call POST /kv/reset before Turn 1 (ignores 404/405)
       --retry N                   FailFast-RestartSmart retry attempts on clean git worktree (default: 1)
@@ -127,6 +128,13 @@ priv fn parse_run_cli(args: Vec<str>) -> CliAction fails { CliError } {
             i += 2
         } else if a == "--edit-mode" {
             cfg.edit_mode = parse_edit_mode_flag(next_arg(args, i, a)?)?
+            i += 2
+        } else if a == "--image" {
+            let p = next_arg(args, i, a)?
+            if p.trim().is_empty() {
+                fail CliError { message: "--image path must not be empty" }
+            }
+            cfg.image_paths.push(p)
             i += 2
         } else if a == "--json" {
             cfg.json_output = true
@@ -309,8 +317,9 @@ priv fn print_human_summary(m: redquill_swe_core.RunMetrics, trace_path: str) ne
         write_stdout_line(m.final_text)
     }
     let cache_pct: u64 = if m.prompt_tokens > 0 { (m.cached_tokens * 100) / m.prompt_tokens } else { 0 }
+    let img_tag = if m.images_attached > 0 { " images=${m.images_attached}" } else { "" }
     write_stdout_line(
-        "[redquill-swe] outcome=${m.outcome.as_str()} attempts=${m.attempts} turns=${m.turns} epochs=${m.epochs} prompt=${m.prompt_tokens} cached=${m.cached_tokens} (${cache_pct}%) completion=${m.completion_tokens} kv_drops=${m.kv_drops_count}(-${m.kv_tokens_dropped}t) edits=${m.edit_ok}/${m.edit_ok + m.edit_fail} tool_errors=${m.tool_errors} elapsed_ms=${m.elapsed_ms} trace=${trace_path}",
+        "[redquill-swe] outcome=${m.outcome.as_str()} attempts=${m.attempts} turns=${m.turns} epochs=${m.epochs}${img_tag} prompt=${m.prompt_tokens} cached=${m.cached_tokens} (${cache_pct}%) completion=${m.completion_tokens} kv_drops=${m.kv_drops_count}(-${m.kv_tokens_dropped}t) edits=${m.edit_ok}/${m.edit_ok + m.edit_fail} tool_errors=${m.tool_errors} elapsed_ms=${m.elapsed_ms} trace=${trace_path}",
     )
 }
 

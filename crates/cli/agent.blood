@@ -142,6 +142,7 @@ pub fn clone_run_metrics(m: redquill_swe_core.RunMetrics) -> redquill_swe_core.R
         kv_drops_count: m.kv_drops_count
         kv_tokens_dropped: m.kv_tokens_dropped
         kv_drop_ms_total: m.kv_drop_ms_total
+        images_attached: m.images_attached
         elapsed_ms: m.elapsed_ms
         final_text: m.final_text.clone()
     }
@@ -164,7 +165,10 @@ priv fn clone_messages(messages: Vec<redquill_swe_core.ChatMessage>) -> Vec<redq
     for i in 0..messages.len() {
         match messages[i] {
             .System { content } => out.push(.System { content: content.clone() })
-            .User { content } => out.push(.User { content: content.clone() })
+            .User { content, images } => out.push(.User {
+                content: content.clone()
+                images: redquill_swe_core.clone_image_attachments(images)
+            })
             .Assistant { reasoning_content, content, tool_calls } => {
                 out.push(.Assistant {
                     reasoning_content: reasoning_content.clone()
@@ -651,9 +655,54 @@ priv fn run_kv_drop_pass(
     (drops_count, tokens_dropped, drop_ms_total, tokens_before.len())
 }
 
+priv fn image_label_from_path(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(idx) => {
+            if idx + 1 < path.len() {
+                let v: view str = path[idx + 1..]
+                v.to_owned()
+            } else {
+                path.clone()
+            }
+        }
+        .None => path.clone()
+    }
+}
+
+pub fn load_image_attachments(
+    workspace_root: str,
+    paths: Vec<str>,
+) -> Result<Vec<redquill_swe_core.ImageAttachment>, str> needs { std.sys.Fs } {
+    let out: Vec<redquill_swe_core.ImageAttachment> = []
+    for i in 0..paths.len() {
+        let raw = paths[i]
+        let resolved = if (try std.sys.Fs.exists(raw)) is .Ok(true) {
+            raw.clone()
+        } else if !raw.is_empty() && raw.byte(0) != '/' {
+            std.path.join(workspace_root, raw)
+        } else {
+            raw.clone()
+        }
+        let bytes = std.sys.Fs.read(resolved) catch {
+            std.sys.IoError { path, .. } => return .Err("failed to read --image '${path}'")
+        }
+        let label = image_label_from_path(raw)
+        match redquill_swe_core.build_image_data_url(bytes, label) {
+            .Ok(att) => out.push(att)
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok(out)
+}
+
 priv fn run_session_prompt(
     mut s: AgentSession,
     prompt: str,
+    images: Vec<redquill_swe_core.ImageAttachment>,
     emit_run_bounds: bool,
     is_cancelled: () -> bool,
     approve_tool: (u64, redquill_swe_core.ToolCallData) -> ToolApproval,
@@ -663,7 +712,12 @@ priv fn run_session_prompt(
     let tools_json = redquill_swe_core.tools_schema_json(s.edit_mode)
     s.watermark.on_new_user_prompt()
     s.loop_guard.reset()
-    s.messages.push(.User { content: prompt.clone() })
+    let img_count = images.len()
+    let img_meta = if img_count > 0 { redquill_swe_core.image_attachments_meta(images) } else { [] }
+    s.messages.push(.User {
+        content: prompt.clone()
+        images: redquill_swe_core.clone_image_attachments(images)
+    })
     let metrics = redquill_swe_core.RunMetrics {
         run_id: s.id.clone()
         model: s.model.clone()
@@ -672,7 +726,9 @@ priv fn run_session_prompt(
         outcome: .MaxTurns
         attempts: s.attempt
         epochs: s.epoch
+        images_attached: img_count
     }
+    s.metrics.images_attached += img_count
     if emit_run_bounds {
         emit_session_event(mut s, .RunStart {
             run_id: s.id.clone()
@@ -680,6 +736,12 @@ priv fn run_session_prompt(
             edit_mode: s.edit_mode.as_str()
             effort: s.effort
             cwd: s.cwd.clone()
+        }, on_event)
+    }
+    if img_count > 0 {
+        emit_session_event(mut s, .ImagesAttached {
+            turn: s.total_turns + 1
+            images: img_meta
         }, on_event)
     }
     for local_turn in 1..=s.max_turns {
@@ -857,6 +919,7 @@ priv fn run_session_prompt(
             })
             s.messages.push(.User {
                 content: "Reasoning loop detected; stop re-checking and immediately emit your next tool call or final answer."
+                images: []
             })
             emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
             continue
@@ -876,7 +939,7 @@ priv fn run_session_prompt(
                         content: outcome.turn.content
                         tool_calls: []
                     })
-                    s.messages.push(.User { content: guidance })
+                    s.messages.push(.User { content: guidance, images: [] })
                     emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
                     continue
                 }
@@ -1047,7 +1110,7 @@ priv fn run_session_prompt(
         s.metrics.edit_ok += tm.edit_ok
         s.metrics.edit_fail += tm.edit_fail
         if !pivot_notes.is_empty() {
-            s.messages.push(.User { content: std.text.join(pivot_notes, "\n") })
+            s.messages.push(.User { content: std.text.join(pivot_notes, "\n"), images: [] })
         }
         emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
     }
@@ -1063,11 +1126,12 @@ priv fn run_session_prompt(
 pub fn AgentSession.run_prompt(
     mut s: AgentSession,
     prompt: str,
+    images: Vec<redquill_swe_core.ImageAttachment>,
     is_cancelled: () -> bool,
     approve_tool: (u64, redquill_swe_core.ToolCallData) -> ToolApproval,
     on_event: redquill_swe_core.AgentEvent -> (),
 ) -> redquill_swe_core.RunMetrics needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
-    run_session_prompt(mut s, prompt, true, is_cancelled, approve_tool, on_event)
+    run_session_prompt(mut s, prompt, images, true, is_cancelled, approve_tool, on_event)
 }
 
 priv fn attempt_failure_reason(s: AgentSession, m: redquill_swe_core.RunMetrics, check_verify_on_complete: bool) -> Option<str> {
@@ -1137,6 +1201,22 @@ pub fn run_agent(
         effort: cfg.effort
         cwd: workspace_root.clone()
     })
+    let loaded_images: Vec<redquill_swe_core.ImageAttachment> = if !cfg.image_paths.is_empty() {
+        match load_image_attachments(workspace_root, cfg.image_paths) {
+            .Ok(imgs) => imgs
+            .Err(msg) => {
+                on_event(.Error { turn: 0, message: msg.clone() })
+                total_metrics.outcome = .Error
+                total_metrics.final_text = msg
+                total_metrics.elapsed_ms = (std.sys.Clock.now() - total_t0) / 1_000_000u64
+                on_event(.RunEnd { metrics: clone_run_metrics(total_metrics) })
+                return total_metrics
+            }
+        }
+    } else {
+        []
+    }
+    total_metrics.images_attached = loaded_images.len()
     let snap_opt: Option<GitWorkspaceSnapshot> = if max_attempts > 1 {
         match prepare_retry_workspace(workspace_root) {
             .Ok(snap) => .Some(snap)
@@ -1192,7 +1272,15 @@ pub fn run_agent(
             let notes = std.text.join(post_mortems, "\n")
             "${cfg.task}\n\n[Previous failed attempts]\n${notes}"
         }
-        let m = run_session_prompt(mut sess, attempt_prompt, false, { => false }, { _, _ => .Allow }, on_event)
+        let m = run_session_prompt(
+            mut sess,
+            attempt_prompt,
+            redquill_swe_core.clone_image_attachments(loaded_images),
+            false,
+            { => false },
+            { _, _ => .Allow },
+            on_event,
+        )
         tokenize_supported = sess.tokenize_supported
         chat_tokenize_supported = sess.chat_tokenize_supported
         kv_drop_supported = sess.kv_drop_supported

@@ -21,6 +21,7 @@ test "acp initialize, session/new, set_mode, set_model, set_config_option, set_t
         assert (init_res.get("protocolVersion")?.as_u64() ?? 0) == 1
         assert (init_res.get("agentInfo")?.get("name")?.as_str() ?? "") == "redquill-swe"
         assert init_res.get("agentCapabilities")?.get("loadSession")?.as_bool() ?? false
+        assert init_res.get("agentCapabilities")?.get("promptCapabilities")?.get("image")?.as_bool() ?? false
         assert init_res.get("configOptions")?.len() == 2
 
         sent.clear()
@@ -183,4 +184,115 @@ test "acp encodes AgentEvents into session/update notifications and permission r
     assert allow is .Some("allow_once")
     let deny = parse_permission_response("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}", 7)
     assert deny is .Some("cancelled")
+}
+
+test "acp extract_prompt_input parses mixed text and image blocks and validates mime types" {
+    let params = std.json.Value.parse("""
+    {
+        "sessionId": "s1",
+        "prompt": [
+            {"type": "text", "text": "Inspect this UI bug"},
+            {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
+            {"type": "text", "text": "Check button alignment"}
+        ]
+    }
+    """)?
+    let parsed = extract_prompt_input(params)
+    assert parsed.is_ok()
+    if parsed is .Ok(pi) {
+        assert pi.text == "Inspect this UI bug\nCheck button alignment"
+        assert pi.images.len() == 1
+        assert pi.images[0].mime == "image/png"
+        assert pi.images[0].data_url == "data:image/png;base64,iVBORw0KGgo="
+        assert pi.images[0].raw_bytes == 8
+    }
+
+    let img_only = std.json.Value.parse("{\"prompt\":[{\"type\":\"image\",\"mimeType\":\"image/webp\",\"data\":\"UklGRgAA\"}]}")?
+    let p_only = extract_prompt_input(img_only)
+    assert p_only is .Ok(pi2) && pi2.text.is_empty() && pi2.images.len() == 1 && pi2.images[0].mime == "image/webp"
+
+    let bad_mime = std.json.Value.parse("{\"prompt\":[{\"type\":\"image\",\"mimeType\":\"image/svg+xml\",\"data\":\"Zm9v\"}]}")?
+    assert extract_prompt_input(bad_mime).is_err()
+
+    let missing_data = std.json.Value.parse("{\"prompt\":[{\"type\":\"image\",\"mimeType\":\"image/png\"}]}")?
+    assert extract_prompt_input(missing_data).is_err()
+}
+
+test "acp session/prompt forwards image content blocks to chat completions over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_img")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let captured: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move captured)
+
+            let state = AcpState.new(move AcpConfig {
+                base_url
+                cwd: tmp.path()
+                auto_approve: true
+            })
+            let sent: Vec<str> = []
+            handle_acp_message(
+                mut state,
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp.path()}\"}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, _ => .AllowOnce },
+                { line => sent.push(line.clone()) },
+            )
+            let new_v = std.json.Value.parse(sent[0])?
+            let sid = new_v.get("result")?.get("sessionId")?.as_str() ?? ""
+            sent.clear()
+
+        scope {
+            let srv = fork {
+                let cap_bg = captured.share()
+                defer std.sync.Shared.release_mutex(move cap_bg)
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 200u16, "OK", "{\"count\":300,\"tokens\":[1,2,3]}")
+                    } else if head.path == "/v1/chat/completions" {
+                        cap_bg.with_mutex { mut st => st = body.clone() }
+                        send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("Saw the PNG image.", 300))
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            handle_acp_message(
+                mut state,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"What is in this image?\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}]}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, _ => .AllowOnce },
+                { line => sent.push(line.clone()) },
+            )
+            std.tasks.Task.join_ok(move srv)
+
+            let chat_body = captured.with_mutex { mut st => st.clone() }
+            assert chat_body.contains("\"type\":\"image_url\"")
+            assert chat_body.contains("data:image/png;base64,iVBORw0KGgo=")
+            assert chat_body.contains("What is in this image?")
+            assert sent.len() >= 1
+            let last_resp = sent[sent.len() - 1]
+            assert last_resp.contains("\"stopReason\":\"end_turn\"")
+            assert last_resp.contains("\"images_attached\":1")
+        }
+    }
 }

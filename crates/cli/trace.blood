@@ -79,6 +79,7 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         kv_drops_count INTEGER NOT NULL,
         kv_tokens_dropped INTEGER NOT NULL,
         kv_drop_ms_total REAL NOT NULL,
+        images_attached INTEGER NOT NULL,
         elapsed_ms INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS turns (
@@ -128,10 +129,11 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         .Int(metrics.kv_drops_count.to_i64())
         .Int(metrics.kv_tokens_dropped.to_i64())
         .Real(metrics.kv_drop_ms_total)
+        .Int(metrics.images_attached.to_i64())
         .Int(metrics.elapsed_ms.to_i64())
     ]
     let _ = db.exec_params(
-        "INSERT OR REPLACE INTO runs (run_id, model, edit_mode, effort, outcome, attempts, turns, epochs, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, edit_ok, edit_fail, tool_errors, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO runs (run_id, model, edit_mode, effort, outcome, attempts, turns, epochs, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, edit_ok, edit_fail, tool_errors, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, images_attached, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         run_params,
     ) catch {
         e => fail TraceError { message: "failed to insert run trace row: ${bsqlite.error_text(e)}" }

@@ -646,7 +646,7 @@ test "kv drop e2e: 400 rolls back candidate mutation and 404 disables kv drop an
                 cwd: root.clone()
             }
             let sess1 = AgentSession.new("sess_400", cfg1)
-            let m1 = sess1.run_prompt("test 400 rollback", { => false }, { _, _ => .Allow }) { _ => () }
+            let m1 = sess1.run_prompt("test 400 rollback", [], { => false }, { _, _ => .Allow }) { _ => () }
             std.tasks.Task.join_ok(move srv1)
 
             assert m1.outcome is .Completed
@@ -730,7 +730,7 @@ test "kv drop e2e: 400 rolls back candidate mutation and 404 disables kv drop an
             }
             let sess2 = AgentSession.new("sess_404", cfg2)
             let epoch_compacts2: u64 = 0
-            let m2 = sess2.run_prompt("test 404 fallback", { => false }, { _, _ => .Allow }) { ev =>
+            let m2 = sess2.run_prompt("test 404 fallback", [], { => false }, { _, _ => .Allow }) { ev =>
                 if ev is .EpochCompacted { .. } {
                     epoch_compacts2 += 1
                 }
@@ -1178,6 +1178,133 @@ test "kv drop e2e: 400 on one candidate rolls back and continues dropping other 
             assert turn4_body.contains("F1_body_row_40")
             assert turn4_body.contains("F2_header_alpha")
             assert !turn4_body.contains("F2_body_row_40")
+        }
+    }
+}
+
+test "parse_cli parses repeatable --image flags and rejects missing value" {
+    let act = parse_cli([
+        "run"
+        "--image"
+        "screen1.png"
+        "inspect layout"
+        "--image"
+        "/tmp/screen2.jpg"
+    ])?
+    match act {
+        .Run { config } => {
+            assert config.task == "inspect layout"
+            assert config.image_paths.len() == 2
+            assert config.image_paths[0] == "screen1.png"
+            assert config.image_paths[1] == "/tmp/screen2.jpg"
+        }
+        _ => assert false
+    }
+    assert (try parse_cli(["run", "--image"])).is_err()
+    assert (try parse_cli(["run", "--image", "", "task"])).is_err()
+}
+
+test "cli run --image e2e sends image_url to tokenize and chat completions without dumping base64 to traces" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_cli_img")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let img_path = std.path.join(root, "sample.png")
+        let png_bytes: Vec<u8> = [
+            0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+            0x00u8, 0x00u8, 0x00u8, 0x0du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+            0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+            0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x90u8, 0x77u8, 0x53u8, 0xdeu8,
+        ]
+        std.sys.Fs.write(img_path, png_bytes)?
+        let expected_b64 = redquill_swe_core.encode_base64(png_bytes)
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let captured: std.sync.Shared<std.sync.Mutex<(str, str)>> = std.sync.Shared.new_mutex(("", ""))
+        defer std.sync.Shared.release_mutex(move captured)
+
+        scope {
+            let srv = fork {
+                let cap_bg = captured.share()
+                defer std.sync.Shared.release_mutex(move cap_bg)
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        cap_bg.with_mutex { mut st =>
+                            let (_, chat_b) = st
+                            st = (body.clone(), chat_b)
+                        }
+                        send_mock_http_json(cfd, 200u16, "OK", "{\"count\":310,\"tokens\":[1,2147483648,2,3]}")
+                    } else if head.path == "/v1/chat/completions" {
+                        cap_bg.with_mutex { mut st =>
+                            let (tok_b, _) = st
+                            st = (tok_b, body.clone())
+                        }
+                        send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("Image inspected.", 310))
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg = redquill_swe_core.RunConfig {
+                task: "describe this png"
+                base_url
+                model: "Inkling-2-Mini"
+                max_turns: 4
+                image_paths: [img_path]
+                cwd: root.clone()
+            }
+            let sink = TraceSink.new(root, "run_cli_img_e2e")
+            let metrics = run_agent(cfg, "run_cli_img_e2e") { ev =>
+                sink.record_event(ev)
+            }
+            std.tasks.Task.join_ok(move srv)
+            sink.flush(metrics)?
+
+            assert metrics.outcome is .Completed
+            assert metrics.images_attached == 1
+
+            let (tok_body, chat_body) = captured.with_mutex { mut st =>
+                let (tb, cb) = st
+                (tb.clone(), cb.clone())
+            }
+            let expected_url = "data:image/png;base64,${expected_b64}"
+            assert tok_body.contains("\"type\":\"image_url\"")
+            assert tok_body.contains(expected_url)
+            assert chat_body.contains("\"type\":\"image_url\"")
+            assert chat_body.contains(expected_url)
+            assert chat_body.contains("describe this png")
+
+            let tok_v = std.json.Value.parse(tok_body)?
+            let chat_v = std.json.Value.parse(chat_body)?
+            assert tok_v.get("messages")?.encode() == chat_v.get("messages")?.encode()
+
+            let jsonl_text = std.sys.Fs.read_text(sink.jsonl_path)?
+            assert jsonl_text.contains("\"type\":\"images_attached\"")
+            assert jsonl_text.contains("\"label\":\"sample.png\"")
+            assert jsonl_text.contains("\"mime\":\"image/png\"")
+            assert jsonl_text.contains("\"bytes\":33")
+            assert jsonl_text.contains("\"images_attached\":1")
+            assert !jsonl_text.contains("data:image/")
+            assert !jsonl_text.contains(expected_b64)
+
+            let db = bsqlite.Database.open(sink.db_path)?
+            defer db.close()
+            let rows = db.query("SELECT images_attached FROM runs WHERE run_id = 'run_cli_img_e2e'")?
+            assert rows.len() == 1
         }
     }
 }

@@ -58,5 +58,139 @@ test "web session lifecycle enforces effort lock after turn 1" {
         let html = web_index_html()
         assert html.contains("<!DOCTYPE html>")
         assert html.contains("/api/sessions")
+        assert html.contains("imageFileInput")
+        assert html.contains("readAsDataURL")
+        assert html.contains("attachBtn")
+    }
+}
+
+test "web parse_web_prompt_body validates data_url images and rejects remote URLs" {
+    let ok_res = parse_web_prompt_body("{\"prompt\":\"check screenshot\",\"images\":[{\"data_url\":\"data:image/png;base64,iVBORw0KGgo=\",\"label\":\"shot.png\"}]}")
+    assert ok_res.is_ok()
+    if ok_res is .Ok((text, imgs)) {
+        assert text == "check screenshot"
+        assert imgs.len() == 1
+        assert imgs[0].mime == "image/png"
+        assert imgs[0].label == "shot.png"
+        assert imgs[0].raw_bytes == 8
+    }
+
+    let img_only = parse_web_prompt_body("{\"prompt\":\"\",\"images\":[{\"data_url\":\"data:image/jpeg;base64,iVBORw0KGgo=\"}]}")
+    assert img_only is .Ok((_, imgs2)) && imgs2.len() == 1 && imgs2[0].label == "image_1"
+
+    assert parse_web_prompt_body("{\"prompt\":\"hi\",\"images\":[{\"data_url\":\"https://evil.test/x.png\"}]}").is_err()
+    assert parse_web_prompt_body("{\"prompt\":\"hi\",\"images\":[{\"data_url\":\"data:text/plain;base64,Zm9v\"}]}").is_err()
+    assert parse_web_prompt_body("{\"prompt\":\"\"}").is_err()
+}
+
+test "web prompt endpoint forwards multimodal images to upstream and stores metadata only in session events" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_web_img")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let up_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let up_listener = std.sys.Net.listen(up_addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move up_listener)
+        let up_port = std.sys.Net.local_port(up_listener)?
+        let up_base_url = "http://127.0.0.1:${up_port}/v1"
+
+        let web_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let web_listener = std.sys.Net.listen(web_addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move web_listener)
+        let web_port = std.sys.Net.local_port(web_listener)?
+
+        let captured: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move captured)
+
+        let st = WebState.new(move WebConfig {
+            base_url: up_base_url
+            cwd: tmp.path()
+        })
+        let .Ok(created_json) = web_create_session(mut st, "{\"title\":\"MM\"}") else {
+            assert false
+            return
+        }
+        let created_v = std.json.Value.parse(created_json)?
+        let sid = created_v.get("id")?.as_str() ?? ""
+        let web_state: std.sync.Shared<std.sync.Mutex<WebState>> = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move web_state)
+
+        let client_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", web_port)?
+
+        scope {
+            let up_srv = fork {
+                let cap_bg = captured.share()
+                defer std.sync.Shared.release_mutex(move cap_bg)
+                loop {
+                    let cfd = std.sys.Net.accept(up_listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 200u16, "OK", "{\"count\":280,\"tokens\":[1,2,3]}")
+                    } else if head.path == "/v1/chat/completions" {
+                        cap_bg.with_mutex { mut s => s = body.clone() }
+                        send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("Image received via web.", 280))
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let web_srv = fork {
+                let ws_bg = web_state.share()
+                defer std.sync.Shared.release_mutex(move ws_bg)
+                if (try std.sys.Net.accept(web_listener)) is .Ok(cfd) {
+                    handle_web_connection(cfd, ws_bg)
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let resp_buf = std.bytes.Bytes.with_capacity(4096)
+            if (try std.sys.Net.connect(client_addr, .None)) is .Ok(client_fd) {
+                defer std.sys.Net.close_quiet(move client_fd)
+                let req_body = "{\"prompt\":\"Check screenshot\",\"images\":[{\"data_url\":\"data:image/png;base64,iVBORw0KGgo=\",\"label\":\"cockpit.png\"}]}"
+                let wire = std.bytes.Bytes.with_capacity(req_body.len() + 192)
+                wire.push_str("POST /api/sessions/")
+                wire.push_str(sid)
+                wire.push_str("/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+                wire.push_u64(req_body.len())
+                wire.push_str("\r\n\r\n")
+                wire.push_str(req_body)
+                let _ = try std.sys.Net.send(client_fd, wire)
+                loop {
+                    let n = std.sys.Net.recv(client_fd, mut resp_buf) catch { std.sys.IoError { .. } => break }
+                    if n == 0 { break }
+                }
+            }
+            std.tasks.Task.join_ok(move web_srv)
+            std.tasks.Task.join_ok(move up_srv)
+
+            let sse_resp = resp_buf.to_str() ?? ""
+            assert sse_resp.contains("HTTP/1.1 200 OK")
+            assert sse_resp.contains("\"type\":\"images_attached\"")
+            assert sse_resp.contains("\"label\":\"cockpit.png\"")
+            assert !sse_resp.contains("data:image/png;base64")
+
+            let upstream_body = captured.with_mutex { mut s => s.clone() }
+            assert upstream_body.contains("\"type\":\"image_url\"")
+            assert upstream_body.contains("data:image/png;base64,iVBORw0KGgo=")
+            assert upstream_body.contains("Check screenshot")
+
+            let detail_json = web_state.with_mutex { mut ws =>
+                if ws.slots.get_view(sid) is .Some(slot) {
+                    encode_web_session_detail_json(slot.summary)
+                } else {
+                    ""
+                }
+            }
+            assert detail_json.contains("\"label\":\"cockpit.png\"")
+            assert detail_json.contains("\"mime\":\"image/png\"")
+            assert !detail_json.contains("data:image/png;base64")
+        }
     }
 }

@@ -152,7 +152,7 @@ pub fn encode_initialize_result(cfg: AcpConfig) -> str {
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_str("{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"redquill-swe\",\"title\":\"redquill-swe\",\"version\":")
     std.json.push_str(mut out, redquill_swe_core.VERSION)
-    out.push_str("},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":true},\"sessionCapabilities\":{\"resume\":{},\"close\":{}}},\"authMethods\":[],\"configOptions\":")
+    out.push_str("},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true},\"sessionCapabilities\":{\"resume\":{},\"close\":{}}},\"authMethods\":[],\"configOptions\":")
     out.push_str(encode_config_options(cfg.effort, cfg.edit_mode))
     out.push_byte('}')
     out.to_str() ?? "{}"
@@ -186,21 +186,43 @@ priv fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
     if v.get_view(key) is .Some(f) { f.as_str() } else { .None }
 }
 
-pub fn extract_prompt_text(params: std.json.Value) -> Option<str> {
+pub struct AcpPromptInput {
+    pub text: str
+    pub images: Vec<redquill_swe_core.ImageAttachment>
+}
+
+pub fn extract_prompt_input(params: std.json.Value) -> Result<AcpPromptInput, str> {
     let .Some(pv) = params.get_view("prompt") else {
-        return json_str_field(params, "text")
+        if json_str_field(params, "text") is .Some(t) && !t.is_empty() {
+            return .Ok(AcpPromptInput { text: t, images: [] })
+        }
+        return .Err("missing prompt text or image")
     }
     if pv.as_str() is .Some(s) {
-        return .Some(s)
+        if s.is_empty() { return .Err("missing prompt text or image") }
+        return .Ok(AcpPromptInput { text: s, images: [] })
     }
-    if !pv.is_array() { return .None }
+    if !pv.is_array() {
+        return .Err("invalid 'prompt' field; expected string or content block array")
+    }
     let parts: Vec<str> = []
+    let images: Vec<redquill_swe_core.ImageAttachment> = []
     for i in 0..pv.len() {
         let .Some(item) = pv.at_view(i) else { continue }
         let kind = json_str_field(item, "type") ?? ""
         if kind == "text" {
             if json_str_field(item, "text") is .Some(t) {
                 parts.push(t)
+            }
+        } else if kind == "image" {
+            let .Some(data) = json_str_field(item, "data") else {
+                return .Err("prompt[${i}]: image block missing 'data'")
+            }
+            let mime_type = json_str_field(item, "mimeType") ?? (json_str_field(item, "mime_type") ?? "")
+            let label = json_str_field(item, "label") ?? (json_str_field(item, "name") ?? (json_str_field(item, "uri") ?? "image_${images.len() + 1}"))
+            match redquill_swe_core.image_attachment_from_base64(mime_type, data, label) {
+                .Ok(att) => images.push(att)
+                .Err(err) => return .Err("prompt[${i}]: ${err}")
             }
         } else if kind == "resource" {
             if item.get_view("resource") is .Some(res) {
@@ -220,7 +242,10 @@ pub fn extract_prompt_text(params: std.json.Value) -> Option<str> {
             }
         }
     }
-    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "\n")) }
+    if parts.is_empty() && images.is_empty() {
+        return .Err("missing prompt text or image")
+    }
+    .Ok(AcpPromptInput { text: std.text.join(parts, "\n"), images })
 }
 
 pub fn acp_tool_kind(name: str) -> str {
@@ -607,6 +632,8 @@ pub fn encode_prompt_result(m: redquill_swe_core.RunMetrics, guard_triggers: Vec
     out.push_u64(m.kv_tokens_dropped)
     out.push_str(",\"kv_drop_ms_total\":")
     redquill_swe_core.push_f64_json(mut out, m.kv_drop_ms_total)
+    out.push_str(",\"images_attached\":")
+    out.push_u64(m.images_attached)
     out.push_str(",\"guard_triggers\":")
     push_str_array(mut out, guard_triggers)
     out.push_str("}}")
@@ -625,13 +652,26 @@ priv fn replay_session_history(
 ) {
     for i in 0..messages.len() {
         match messages[i] {
-            .User { content } => {
-                let u = std.bytes.Bytes.with_capacity(content.len() + 96)
-                u.push_str("{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":")
-                std.json.push_str(mut u, content)
-                u.push_str("}}")
-                let params = encode_session_update_params(session_id, u.to_str() ?? "{}")
-                send_line(encode_rpc_notification("session/update", params))
+            .User { content, images } => {
+                for j in 0..images.len() {
+                    let b64 = redquill_swe_core.strip_data_url_base64(images[j].data_url)
+                    let u = std.bytes.Bytes.with_capacity(b64.len() + 128)
+                    u.push_str("{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"image\",\"mimeType\":")
+                    std.json.push_str(mut u, images[j].mime)
+                    u.push_str(",\"data\":")
+                    std.json.push_str(mut u, b64)
+                    u.push_str("}}")
+                    let params = encode_session_update_params(session_id, u.to_str() ?? "{}")
+                    send_line(encode_rpc_notification("session/update", params))
+                }
+                if !content.is_empty() || images.is_empty() {
+                    let u = std.bytes.Bytes.with_capacity(content.len() + 96)
+                    u.push_str("{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut u, content)
+                    u.push_str("}}")
+                    let params = encode_session_update_params(session_id, u.to_str() ?? "{}")
+                    send_line(encode_rpc_notification("session/update", params))
+                }
             }
             .Assistant { reasoning_content, content, .. } => {
                 if !reasoning_content.is_empty() {
@@ -670,6 +710,7 @@ priv fn run_acp_prompt(
     mut policies: Map<str, bool>,
     sid: str,
     prompt_text: str,
+    images: Vec<redquill_swe_core.ImageAttachment>,
     auto_approve: bool,
     is_cancelled: str -> bool,
     request_permission: (str, redquill_swe_core.ToolCallData) -> PermissionChoice,
@@ -681,6 +722,7 @@ priv fn run_acp_prompt(
     let sink = TraceSink.new(sess.cwd, sid)
     let metrics = sess.run_prompt(
         prompt_text,
+        images,
         { => is_cancelled(sid) },
         { _, tc =>
             if auto_approve { return .Allow }
@@ -936,9 +978,12 @@ pub fn handle_acp_message(
                 return
             }
             let sid = json_str_field(p, "sessionId") ?? ""
-            let .Some(prompt_text) = extract_prompt_text(p) else {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing prompt text")) }
-                return
+            let prompt_input = match extract_prompt_input(p) {
+                .Ok(pi) => pi
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
             }
             let .Some(entry) = state.sessions.remove(sid) else {
                 if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'")) }
@@ -951,7 +996,8 @@ pub fn handle_acp_message(
                 mut sess,
                 mut policies,
                 sid,
-                prompt_text,
+                prompt_input.text,
+                prompt_input.images,
                 state.config.auto_approve,
                 is_cancelled,
                 request_permission,
@@ -997,7 +1043,7 @@ pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.
             defer std.sync.Shared.release_mutex(move reader_cancel)
             defer std.sync.Sink.release(move reader_req_sink)
             defer std.sync.Sink.release(move reader_perm_sink)
-            let lr = std.io.StdinLineReader.new(std.io.Options.bounded(16 * 1024 * 1024))
+            let lr = std.io.StdinLineReader.new(std.io.Options.bounded(32 * 1024 * 1024))
             loop {
                 let line_opt = lr.next_line() catch {
                     std.sys.IoError { path, .. } => {
