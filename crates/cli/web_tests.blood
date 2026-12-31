@@ -1,0 +1,62 @@
+namespace redquill_swe
+
+test "web HTTP head parsing and route dispatch" {
+    let head_opt = parse_http_request_head("POST /api/sessions/web_1/prompt?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8090\r\nContent-Length: 42\r\n\r\n")
+    assert head_opt.is_some()
+    let .Some(head) = head_opt else { return }
+    assert head.method == "POST"
+    assert head.path == "/api/sessions/web_1/prompt"
+    assert head.query == "x=1"
+    assert head.content_length == 42
+
+    assert route_web_request("GET", "/") is .Index
+    assert route_web_request("GET", "/api/health") is .Health
+    assert route_web_request("GET", "/api/sessions") is .ListSessions
+    assert route_web_request("POST", "/api/sessions") is .CreateSession
+    assert route_web_request("GET", "/api/sessions/abc") is .GetSession { id: "abc" }
+    assert route_web_request("PATCH", "/api/sessions/abc") is .UpdateSession { id: "abc" }
+    assert route_web_request("POST", "/api/sessions/abc/prompt") is .PromptSession { id: "abc" }
+    assert route_web_request("POST", "/api/sessions/abc/cancel") is .CancelSession { id: "abc" }
+    assert route_web_request("DELETE", "/api/sessions") is .MethodNotAllowed
+    assert route_web_request("GET", "/api/unknown") is .NotFound
+}
+
+test "web session lifecycle enforces effort lock after turn 1" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_web_test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let st = WebState.new(move WebConfig { cwd: tmp.path() })
+        let created = web_create_session(mut st, "{\"effort\":0.5,\"edit_mode\":\"str_replace\",\"title\":\"Demo\"}")
+        assert created.is_ok()
+        let .Ok(created_json) = created else { return }
+        let v = std.json.Value.parse(created_json)?
+        let id = v.get("id")?.as_str() ?? ""
+        assert id.starts_with("web_")
+        assert (v.get("edit_mode")?.as_str() ?? "") == "str_replace"
+        assert !(v.get("prefix_locked")?.as_bool() ?? true)
+
+        let upd1 = web_update_session(mut st, id, "{\"effort\":0.9,\"edit_mode\":\"hashline\"}")
+        assert upd1.is_ok()
+        let .Ok(upd1_json) = upd1 else { return }
+        assert upd1_json.contains("hashline")
+        assert upd1_json.contains("0.90")
+
+        let .Some(slot) = st.slots.remove(id) else {
+            assert false
+            return
+        }
+        slot.summary.prefix_locked = true
+        st.slots.insert(id.clone(), move slot)
+
+        let locked_err = web_update_session(mut st, id, "{\"effort\":0.2}")
+        assert locked_err.is_err()
+
+        let health = encode_web_health_json(st)
+        assert health.contains("\"status\":\"ok\"")
+        let list = encode_web_sessions_list_json(st)
+        assert list.contains(id)
+        let html = web_index_html()
+        assert html.contains("<!DOCTYPE html>")
+        assert html.contains("/api/sessions")
+    }
+}
