@@ -1,0 +1,186 @@
+namespace redquill_swe
+
+test "acp initialize, session/new, set_mode, set_model, set_config_option, set_title, close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let state = AcpState.new(move AcpConfig { cwd: tmp.path(), auto_approve: true })
+        let sent: Vec<str> = []
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 1
+        let init_v = std.json.Value.parse(sent[0])?
+        let init_res = init_v.get("result")?
+        assert (init_res.get("protocolVersion")?.as_u64() ?? 0) == 1
+        assert (init_res.get("agentInfo")?.get("name")?.as_str() ?? "") == "redquill-swe"
+        assert init_res.get("agentCapabilities")?.get("loadSession")?.as_bool() ?? false
+        assert init_res.get("configOptions")?.len() == 2
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp.path()}\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 1
+        let new_v = std.json.Value.parse(sent[0])?
+        let sid = new_v.get("result")?.get("sessionId")?.as_str() ?? ""
+        assert sid.starts_with("sess_")
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"speed\",\"value\":\"0.9\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 2
+        assert sent[0].contains("config_option_update")
+        assert sent[1].contains("\"0.9\"")
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/set_mode\",\"params\":{\"sessionId\":\"${sid}\",\"modeId\":\"str_replace\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 2
+        assert sent[0].contains("current_mode_update")
+        assert sent[0].contains("str_replace")
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/set_model\",\"params\":{\"sessionId\":\"${sid}\",\"modelId\":\"Inkling-2-Mini\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 1
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/set_title\",\"params\":{\"sessionId\":\"${sid}\",\"title\":\"Fix parser\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 2
+        assert sent[0].contains("session_info_update")
+        assert sent[1].contains("Fix parser")
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"${sid}\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 1
+        assert sent[0].contains(sid)
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/close\",\"params\":{\"sessionId\":\"${sid}\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 1
+        assert !state.sessions.contains(sid)
+    }
+}
+
+test "acp encodes AgentEvents into session/update notifications and permission roundtrip" {
+    let tool_paths: Map<str, str> = Map.new()
+    let guards: Vec<str> = []
+    let t_notif = encode_acp_event_update("s1", 65536, guards, .ThinkingDelta { turn: 1, text: "checking" }, mut tool_paths)
+    assert t_notif is .Some(s) && s.contains("agent_thought_chunk") && s.contains("checking")
+
+    let c_notif = encode_acp_event_update("s1", 65536, guards, .ContentDelta { turn: 1, text: "hello" }, mut tool_paths)
+    assert c_notif is .Some(s) && s.contains("agent_message_chunk") && s.contains("hello")
+
+    let tc_notif = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .ToolCall { turn: 1, id: "call_1", name: "edit", arguments: "{\"path\":\"app.py\",\"edits\":[]}" },
+        mut tool_paths,
+    )
+    assert tc_notif is .Some(s) && s.contains("\"sessionUpdate\":\"tool_call\"") && s.contains("app.py")
+
+    let tr_notif = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .ToolResult {
+            turn: 1
+            id: "call_1"
+            name: "edit"
+            is_error: false
+            output: "[edited app.py: +1 -1]\n--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-old\n+new\n[syntax diagnostic]\nok"
+            spill_path: ""
+        },
+        mut tool_paths,
+    )
+    assert tr_notif is .Some(s) && s.contains("tool_call_update") && s.contains("\"type\":\"diff\"") && s.contains("\"diagnostics\"")
+
+    let u_notif = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .TurnEnd {
+            metrics: redquill_swe_core.TurnMetrics {
+                turn: 1
+                epoch: 1
+                prompt_tokens: 1000
+                cached_tokens: 900
+                completion_tokens: 50
+                prefill_ms: 12.5
+                decode_ms: 25.0
+            }
+        },
+        mut tool_paths,
+    )
+    assert u_notif is .Some(s) && s.contains("usage_update") && s.contains("90.00")
+
+    let perm_req = encode_permission_request(
+        7,
+        "s1",
+        redquill_swe_core.ToolCallData { id: "call_2", name: "bash", arguments: "{\"command\":\"pytest\"}" },
+    )
+    assert perm_req.contains("session/request_permission")
+    let allow = parse_permission_response("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}", 7)
+    assert allow is .Some("allow_once")
+    let deny = parse_permission_response("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}", 7)
+    assert deny is .Some("cancelled")
+}

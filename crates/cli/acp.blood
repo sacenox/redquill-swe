@@ -1,0 +1,1051 @@
+namespace redquill_swe
+
+pub struct AcpConfig {
+    pub base_url: str = "http://127.0.0.1:8080/v1"
+    pub model: str = "Inkling-2-Mini"
+    pub effort: f64 = 0.7
+    pub temperature: f64 = 1.0
+    pub top_p: f64 = 1.0
+    pub seed: Option<i64> = .None
+    pub max_turns: u64 = 40
+    pub max_ctx: u64 = 65536
+    pub edit_mode: redquill_swe_core.EditMode = .Hashline
+    pub auto_approve: bool = false
+    pub cwd: str = "."
+}
+
+pub enum RpcId {
+    Num { value: i64 }
+    Str { value: str }
+    Null
+}
+
+pub struct AcpSessionEntry {
+    pub session: AgentSession
+    pub tool_policies: Map<str, bool>
+}
+
+pub struct AcpState {
+    pub config: AcpConfig
+    pub sessions: Map<str, AcpSessionEntry>
+    pub next_session_seq: u64
+    pub initialized: bool
+}
+
+pub fn AcpState.new(move config: AcpConfig) -> AcpState {
+    AcpState {
+        config
+        sessions: Map.new()
+        next_session_seq: 1
+        initialized: false
+    }
+}
+
+priv fn push_rpc_id(mut out: std.bytes.Bytes, id: RpcId) {
+    match id {
+        .Num { value } => out.push_i64(value)
+        .Str { value } => std.json.push_str(mut out, value)
+        .Null => out.push_str("null")
+    }
+}
+
+pub fn parse_rpc_id(root: std.json.Value) -> Option<RpcId> {
+    let .Some(idv) = root.get_view("id") else { return .None }
+    if idv.is_null() { return .Some(.Null) }
+    if idv.as_i64() is .Some(n) { return .Some(.Num { value: n }) }
+    if idv.as_str() is .Some(s) { return .Some(.Str { value: s }) }
+    .None
+}
+
+pub fn encode_rpc_result(id: RpcId, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + 48)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_rpc_id(mut out, id)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_rpc_error(id: RpcId, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 96)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_rpc_id(mut out, id)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_rpc_notification(method: str, params_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(params_json.len() + method.len() + 48)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str(",\"params\":")
+    out.push_str(params_json)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_rpc_request(id: i64, method: str, params_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(params_json.len() + method.len() + 64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_i64(id)
+    out.push_str(",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str(",\"params\":")
+    out.push_str(params_json)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn format_effort_str(effort: f64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(8)
+    redquill_swe_core.push_f64_json(mut buf, effort)
+    let raw = buf.to_str() ?? "0.70"
+    if raw == "0.00" { return "0.0" }
+    if raw == "0.20" { return "0.2" }
+    if raw == "0.50" { return "0.5" }
+    if raw == "0.70" { return "0.7" }
+    if raw == "0.90" { return "0.9" }
+    if raw == "1.00" { return "1.0" }
+    raw
+}
+
+pub fn parse_speed_value(val: std.json.Value) -> Option<f64> {
+    if val.as_f64() is .Some(n) {
+        if n >= 0.0 && n <= 1.0 { return .Some(n) }
+        return .None
+    }
+    let .Some(raw) = val.as_str() else { return .None }
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "off" | "none" | "minimal" => .Some(0.0)
+        "fast" | "low" => .Some(0.2)
+        "balanced" | "medium" => .Some(0.5)
+        "default" | "standard" => .Some(0.7)
+        "deep" | "high" => .Some(0.9)
+        "max" => .Some(0.99)
+        _ => {
+            let parsed = std.num.parse_f64(lower) catch { std.Malformed { .. } => return .None }
+            if parsed >= 0.0 && parsed <= 1.0 { .Some(parsed) } else { .None }
+        }
+    }
+}
+
+pub fn encode_config_options(effort: f64, edit_mode: redquill_swe_core.EditMode) -> str {
+    let effort_str = format_effort_str(effort)
+    let out = std.bytes.Bytes.with_capacity(768)
+    out.push_str("[{\"id\":\"speed\",\"name\":\"Reasoning Effort\",\"description\":\"Inkling 2 Mini reasoning_effort (0.0 to 1.0)\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":")
+    std.json.push_str(mut out, effort_str)
+    out.push_str(",\"options\":[{\"value\":\"0.0\",\"name\":\"Off (0.0)\"},{\"value\":\"0.2\",\"name\":\"Fast (0.2)\"},{\"value\":\"0.5\",\"name\":\"Balanced (0.5)\"},{\"value\":\"0.7\",\"name\":\"Default (0.7)\"},{\"value\":\"0.9\",\"name\":\"Deep (0.9)\"},{\"value\":\"0.99\",\"name\":\"Max (0.99)\"}]},{\"id\":\"edit_mode\",\"name\":\"Edit Mode\",\"description\":\"File edit anchor mode\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":")
+    std.json.push_str(mut out, edit_mode.as_str())
+    out.push_str(",\"options\":[{\"value\":\"hashline\",\"name\":\"Hashline (line:hash)\"},{\"value\":\"str_replace\",\"name\":\"String Replace\"}]}]")
+    out.to_str() ?? "[]"
+}
+
+pub fn encode_initialize_result(cfg: AcpConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"redquill-swe\",\"title\":\"redquill-swe\",\"version\":")
+    std.json.push_str(mut out, redquill_swe_core.VERSION)
+    out.push_str("},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":true},\"sessionCapabilities\":{\"resume\":{},\"close\":{}}},\"authMethods\":[],\"configOptions\":")
+    out.push_str(encode_config_options(cfg.effort, cfg.edit_mode))
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_session_meta(session_id: str, s: AgentSession) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"sessionId\":")
+    std.json.push_str(mut out, session_id)
+    out.push_str(",\"title\":")
+    std.json.push_str(mut out, s.title)
+    out.push_str(",\"modes\":{\"currentModeId\":")
+    std.json.push_str(mut out, s.edit_mode.as_str())
+    out.push_str(",\"availableModes\":[{\"id\":\"hashline\",\"name\":\"Hashline\",\"description\":\"Atomic batched line:hash edits\"},{\"id\":\"str_replace\",\"name\":\"String Replace\",\"description\":\"Exact string replacement edits\"}]},\"models\":{\"currentModelId\":")
+    std.json.push_str(mut out, s.model)
+    out.push_str(",\"availableModels\":[{\"modelId\":")
+    std.json.push_str(mut out, s.model)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, s.model)
+    out.push_byte('}')
+    if s.model != "Inkling-2-Mini" {
+        out.push_str(",{\"modelId\":\"Inkling-2-Mini\",\"name\":\"Inkling 2 Mini\"}")
+    }
+    out.push_str("]},\"configOptions\":")
+    out.push_str(encode_config_options(s.effort, s.edit_mode))
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn json_str_field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(f) { f.as_str() } else { .None }
+}
+
+pub fn extract_prompt_text(params: std.json.Value) -> Option<str> {
+    let .Some(pv) = params.get_view("prompt") else {
+        return json_str_field(params, "text")
+    }
+    if pv.as_str() is .Some(s) {
+        return .Some(s)
+    }
+    if !pv.is_array() { return .None }
+    let parts: Vec<str> = []
+    for i in 0..pv.len() {
+        let .Some(item) = pv.at_view(i) else { continue }
+        let kind = json_str_field(item, "type") ?? ""
+        if kind == "text" {
+            if json_str_field(item, "text") is .Some(t) {
+                parts.push(t)
+            }
+        } else if kind == "resource" {
+            if item.get_view("resource") is .Some(res) {
+                let uri = json_str_field(res, "uri") ?? ""
+                if json_str_field(res, "text") is .Some(t) {
+                    if !uri.is_empty() {
+                        parts.push("[resource ${uri}]\n${t}")
+                    } else {
+                        parts.push(t)
+                    }
+                }
+            }
+        } else if kind == "resource_link" {
+            let uri = json_str_field(item, "uri") ?? ""
+            if !uri.is_empty() {
+                parts.push("[resource ${uri}]")
+            }
+        }
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, "\n")) }
+}
+
+pub fn acp_tool_kind(name: str) -> str {
+    match name {
+        "read" => "read"
+        "search" | "outline" => "search"
+        "edit" | "write" => "edit"
+        "bash" => "execute"
+        _ => "other"
+    }
+}
+
+pub fn acp_tool_path(arguments: str) -> Option<str> {
+    let parsed = std.json.Value.parse(arguments) catch { std.json.Bad { .. } => return .None }
+    json_str_field(parsed, "path")
+}
+
+pub fn acp_tool_title(name: str, arguments: str) -> str {
+    let parsed_res = try std.json.Value.parse(arguments)
+    if parsed_res is .Ok(parsed) {
+        if json_str_field(parsed, "path") is .Some(p) && !p.is_empty() {
+            return "${name} ${p}"
+        }
+        if json_str_field(parsed, "command") is .Some(c) && !c.is_empty() {
+            let cap = if c.len() > 64 { c.floor_char_boundary(64) } else { c.len() }
+            let slice_v: view str = c[0..cap]
+            return "bash: ${slice_v.to_owned()}"
+        }
+        if json_str_field(parsed, "pattern") is .Some(pat) && !pat.is_empty() {
+            return "search ${pat}"
+        }
+    }
+    name.clone()
+}
+
+pub fn extract_diagnostics_section(output: str) -> str {
+    let marker = "\n[syntax diagnostic]\n"
+    let idx = output.find(marker) catch { NotFound => return "" }
+    let v: view str = output[idx + marker.len()..]
+    v.to_owned().trim()
+}
+
+pub fn extract_unified_diff_section(output: str) -> str {
+    let start = output.find("--- ") catch { NotFound => return "" }
+    let end = output.find("\n[syntax diagnostic]\n") catch { NotFound => output.len() }
+    if end <= start { return "" }
+    let v: view str = output[start..end]
+    v.to_owned()
+}
+
+priv fn parse_diff_old_new(diff: str) -> (str, str) {
+    let (lines, _) = redquill_swe_core.split_lines_exact(diff)
+    let old_lines: Vec<str> = []
+    let new_lines: Vec<str> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@ ") {
+            continue
+        }
+        if line.starts_with("-") {
+            let v: view str = line[1..]
+            old_lines.push(v.to_owned())
+        } else if line.starts_with("+") {
+            let v: view str = line[1..]
+            new_lines.push(v.to_owned())
+        } else if line.starts_with(" ") {
+            let v: view str = line[1..]
+            let s = v.to_owned()
+            old_lines.push(s.clone())
+            new_lines.push(s)
+        }
+    }
+    (std.text.join(old_lines, "\n"), std.text.join(new_lines, "\n"))
+}
+
+priv fn push_raw_input_json(mut out: std.bytes.Bytes, arguments: str) {
+    let parsed_res = try std.json.Value.parse(arguments)
+    if parsed_res is .Ok(v) {
+        out.push_str(v.encode())
+    } else {
+        out.push_str("{\"raw\":")
+        std.json.push_str(mut out, arguments)
+        out.push_byte('}')
+    }
+}
+
+priv fn push_str_array(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn cache_hit_pct(prompt_tokens: u64, cached_tokens: u64) -> f64 {
+    if prompt_tokens == 0 {
+        0.0
+    } else {
+        (cached_tokens.to_f64() * 100.0) / prompt_tokens.to_f64()
+    }
+}
+
+pub fn encode_session_update_params(session_id: str, update_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(update_json.len() + session_id.len() + 36)
+    out.push_str("{\"sessionId\":")
+    std.json.push_str(mut out, session_id)
+    out.push_str(",\"update\":")
+    out.push_str(update_json)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn encode_acp_event_update(
+    session_id: str,
+    max_ctx: u64,
+    guard_triggers: Vec<str>,
+    ev: redquill_swe_core.AgentEvent,
+    mut tool_paths: Map<str, str>,
+) -> Option<str> {
+    let u = std.bytes.Bytes.with_capacity(512)
+    match ev {
+        .ThinkingDelta { text, .. } => {
+            u.push_str("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+            std.json.push_str(mut u, text)
+            u.push_str("}}")
+        }
+        .ContentDelta { text, .. } => {
+            u.push_str("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+            std.json.push_str(mut u, text)
+            u.push_str("}}")
+        }
+        .ToolCall { id, name, arguments, .. } => {
+            let path_opt = acp_tool_path(arguments)
+            if path_opt is .Some(p) {
+                tool_paths.insert(id.clone(), p)
+            }
+            u.push_str("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":")
+            std.json.push_str(mut u, id)
+            u.push_str(",\"title\":")
+            std.json.push_str(mut u, acp_tool_title(name, arguments))
+            u.push_str(",\"kind\":")
+            std.json.push_str(mut u, acp_tool_kind(name))
+            u.push_str(",\"status\":\"in_progress\",\"rawInput\":")
+            push_raw_input_json(mut u, arguments)
+            if tool_paths.lookup(id) is .Some(path) {
+                u.push_str(",\"locations\":[{\"path\":")
+                std.json.push_str(mut u, path)
+                u.push_str("}]")
+            }
+            u.push_byte('}')
+        }
+        .ToolResult { id, name, is_error, output, spill_path, .. } => {
+            let diag = extract_diagnostics_section(output)
+            let diff = extract_unified_diff_section(output)
+            let path = tool_paths.lookup(id) ?? ""
+            u.push_str("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":")
+            std.json.push_str(mut u, id)
+            u.push_str(",\"status\":")
+            std.json.push_str(mut u, if is_error { "failed" } else { "completed" })
+            u.push_str(",\"isError\":")
+            u.push_str(if is_error { "true" } else { "false" })
+            u.push_str(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":")
+            std.json.push_str(mut u, output)
+            u.push_str("}}")
+            if !diff.is_empty() && !path.is_empty() {
+                let (old_t, new_t) = parse_diff_old_new(diff)
+                u.push_str(",{\"type\":\"diff\",\"path\":")
+                std.json.push_str(mut u, path)
+                u.push_str(",\"oldText\":")
+                std.json.push_str(mut u, old_t)
+                u.push_str(",\"newText\":")
+                std.json.push_str(mut u, new_t)
+                u.push_byte('}')
+            }
+            u.push_str("],\"rawOutput\":{\"tool\":")
+            std.json.push_str(mut u, name)
+            u.push_str(",\"output\":")
+            std.json.push_str(mut u, output)
+            u.push_str(",\"isError\":")
+            u.push_str(if is_error { "true" } else { "false" })
+            if !spill_path.is_empty() {
+                u.push_str(",\"spillPath\":")
+                std.json.push_str(mut u, spill_path)
+            }
+            if !diag.is_empty() {
+                u.push_str(",\"diagnostics\":")
+                std.json.push_str(mut u, diag)
+            }
+            if !diff.is_empty() {
+                u.push_str(",\"unifiedDiff\":")
+                std.json.push_str(mut u, diff)
+            }
+            u.push_byte('}')
+            if !path.is_empty() {
+                u.push_str(",\"locations\":[{\"path\":")
+                std.json.push_str(mut u, path)
+                u.push_str("}]")
+            }
+            u.push_byte('}')
+        }
+        .GuardTriggered { turn, kind, detail } => {
+            u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":0,\"size\":")
+            u.push_u64(max_ctx)
+            u.push_str(",\"_meta\":{\"turn\":")
+            u.push_u64(turn)
+            u.push_str(",\"guard_triggered\":")
+            std.json.push_str(mut u, kind)
+            u.push_str(",\"detail\":")
+            std.json.push_str(mut u, detail)
+            u.push_str(",\"guard_triggers\":")
+            push_str_array(mut u, guard_triggers)
+            u.push_str("}}")
+        }
+        .EpochCompacted { turn, epoch, masked_messages, saved_chars } => {
+            u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":0,\"size\":")
+            u.push_u64(max_ctx)
+            u.push_str(",\"_meta\":{\"turn\":")
+            u.push_u64(turn)
+            u.push_str(",\"epoch_compacted\":")
+            u.push_u64(epoch)
+            u.push_str(",\"masked_messages\":")
+            u.push_u64(masked_messages)
+            u.push_str(",\"saved_chars\":")
+            u.push_u64(saved_chars)
+            u.push_str("}}")
+        }
+        .TurnEnd { metrics } => {
+            let pct = cache_hit_pct(metrics.prompt_tokens, metrics.cached_tokens)
+            u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":")
+            u.push_u64(metrics.prompt_tokens)
+            u.push_str(",\"size\":")
+            u.push_u64(max_ctx)
+            u.push_str(",\"_meta\":{\"turn\":")
+            u.push_u64(metrics.turn)
+            u.push_str(",\"epoch\":")
+            u.push_u64(metrics.epoch)
+            u.push_str(",\"prompt_tokens\":")
+            u.push_u64(metrics.prompt_tokens)
+            u.push_str(",\"cached_tokens\":")
+            u.push_u64(metrics.cached_tokens)
+            u.push_str(",\"completion_tokens\":")
+            u.push_u64(metrics.completion_tokens)
+            u.push_str(",\"cache_hit_pct\":")
+            redquill_swe_core.push_f64_json(mut u, pct)
+            u.push_str(",\"prefill_ms\":")
+            redquill_swe_core.push_f64_json(mut u, metrics.prefill_ms)
+            u.push_str(",\"decode_ms\":")
+            redquill_swe_core.push_f64_json(mut u, metrics.decode_ms)
+            u.push_str(",\"edit_ok\":")
+            u.push_u64(metrics.edit_ok)
+            u.push_str(",\"edit_fail\":")
+            u.push_u64(metrics.edit_fail)
+            u.push_str(",\"tool_errors\":")
+            u.push_u64(metrics.tool_errors)
+            u.push_str(",\"guard_triggers\":")
+            push_str_array(mut u, guard_triggers)
+            u.push_str("}}")
+        }
+        _ => return .None
+    }
+    let params = encode_session_update_params(session_id, u.to_str() ?? "{}")
+    .Some(encode_rpc_notification("session/update", params))
+}
+
+pub fn encode_permission_request(
+    req_id: i64,
+    session_id: str,
+    tc: redquill_swe_core.ToolCallData,
+) -> str {
+    let params = std.bytes.Bytes.with_capacity(512)
+    params.push_str("{\"sessionId\":")
+    std.json.push_str(mut params, session_id)
+    params.push_str(",\"toolCall\":{\"toolCallId\":")
+    std.json.push_str(mut params, tc.id)
+    params.push_str(",\"title\":")
+    std.json.push_str(mut params, acp_tool_title(tc.name, tc.arguments))
+    params.push_str(",\"kind\":")
+    std.json.push_str(mut params, acp_tool_kind(tc.name))
+    params.push_str(",\"status\":\"pending\",\"rawInput\":")
+    push_raw_input_json(mut params, tc.arguments)
+    params.push_str("},\"options\":[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"allow_always\",\"name\":\"Always allow\",\"kind\":\"allow_always\"},{\"optionId\":\"reject_once\",\"name\":\"Reject\",\"kind\":\"reject_once\"},{\"optionId\":\"reject_always\",\"name\":\"Always reject\",\"kind\":\"reject_always\"}]}")
+    encode_rpc_request(req_id, "session/request_permission", params.to_str() ?? "{}")
+}
+
+pub fn parse_permission_response(line: str, expected_id: i64) -> Option<str> {
+    let root = std.json.Value.parse(line) catch { std.json.Bad { .. } => return .None }
+    let .Some(idv) = root.get_view("id") else { return .None }
+    let .Some(num) = idv.as_i64() else { return .None }
+    if num != expected_id { return .None }
+    if root.get_view("error") is .Some(_) {
+        return .Some("reject_once")
+    }
+    let .Some(res) = root.get_view("result") else { return .Some("reject_once") }
+    let .Some(outcome) = res.get_view("outcome") else { return .Some("reject_once") }
+    let kind = json_str_field(outcome, "outcome") ?? ""
+    if kind == "cancelled" {
+        return .Some("cancelled")
+    }
+    if kind == "selected" {
+        return .Some(json_str_field(outcome, "optionId") ?? "reject_once")
+    }
+    .Some("reject_once")
+}
+
+pub fn encode_prompt_result(m: redquill_swe_core.RunMetrics, guard_triggers: Vec<str>) -> str {
+    let stop_reason = match m.outcome {
+        .Completed => "end_turn"
+        .MaxTurns => "max_turn_requests"
+        .Aborted => "cancelled"
+        .Error => "end_turn"
+    }
+    let pct = cache_hit_pct(m.prompt_tokens, m.cached_tokens)
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"stopReason\":")
+    std.json.push_str(mut out, stop_reason)
+    out.push_str(",\"usage\":{\"inputTokens\":")
+    out.push_u64(m.prompt_tokens)
+    out.push_str(",\"outputTokens\":")
+    out.push_u64(m.completion_tokens)
+    out.push_str(",\"cachedReadTokens\":")
+    out.push_u64(m.cached_tokens)
+    out.push_str(",\"totalTokens\":")
+    out.push_u64(m.prompt_tokens + m.completion_tokens)
+    out.push_str("},\"_meta\":{\"turns\":")
+    out.push_u64(m.turns)
+    out.push_str(",\"epochs\":")
+    out.push_u64(m.epochs)
+    out.push_str(",\"prompt_tokens\":")
+    out.push_u64(m.prompt_tokens)
+    out.push_str(",\"cached_tokens\":")
+    out.push_u64(m.cached_tokens)
+    out.push_str(",\"cache_hit_pct\":")
+    redquill_swe_core.push_f64_json(mut out, pct)
+    out.push_str(",\"prefill_ms\":")
+    redquill_swe_core.push_f64_json(mut out, m.prefill_ms)
+    out.push_str(",\"decode_ms\":")
+    redquill_swe_core.push_f64_json(mut out, m.decode_ms)
+    out.push_str(",\"edit_ok\":")
+    out.push_u64(m.edit_ok)
+    out.push_str(",\"edit_fail\":")
+    out.push_u64(m.edit_fail)
+    out.push_str(",\"tool_errors\":")
+    out.push_u64(m.tool_errors)
+    out.push_str(",\"guard_triggers\":")
+    push_str_array(mut out, guard_triggers)
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+priv fn make_acp_session_id(seq: u64) -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.now() / 1_000_000u64
+    "sess_${ts}_${seq}"
+}
+
+priv fn replay_session_history(
+    session_id: str,
+    messages: Vec<redquill_swe_core.ChatMessage>,
+    send_line: str -> (),
+) {
+    for i in 0..messages.len() {
+        match messages[i] {
+            .User { content } => {
+                let u = std.bytes.Bytes.with_capacity(content.len() + 96)
+                u.push_str("{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+                std.json.push_str(mut u, content)
+                u.push_str("}}")
+                let params = encode_session_update_params(session_id, u.to_str() ?? "{}")
+                send_line(encode_rpc_notification("session/update", params))
+            }
+            .Assistant { reasoning_content, content, .. } => {
+                if !reasoning_content.is_empty() {
+                    let u = std.bytes.Bytes.with_capacity(reasoning_content.len() + 96)
+                    u.push_str("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut u, reasoning_content)
+                    u.push_str("}}")
+                    let params = encode_session_update_params(session_id, u.to_str() ?? "{}")
+                    send_line(encode_rpc_notification("session/update", params))
+                }
+                if !content.is_empty() {
+                    let u = std.bytes.Bytes.with_capacity(content.len() + 96)
+                    u.push_str("{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut u, content)
+                    u.push_str("}}")
+                    let params = encode_session_update_params(session_id, u.to_str() ?? "{}")
+                    send_line(encode_rpc_notification("session/update", params))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@derive(Copy)
+pub enum PermissionChoice {
+    AllowOnce
+    AllowAlways
+    RejectOnce
+    RejectAlways
+    Cancelled
+}
+
+priv fn run_acp_prompt(
+    mut sess: AgentSession,
+    mut policies: Map<str, bool>,
+    sid: str,
+    prompt_text: str,
+    auto_approve: bool,
+    is_cancelled: str -> bool,
+    request_permission: (str, redquill_swe_core.ToolCallData) -> PermissionChoice,
+    send_line: str -> (),
+) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let tool_paths: Map<str, str> = Map.new()
+    let max_ctx = sess.max_ctx
+    let guards_seen: Vec<str> = []
+    let sink = TraceSink.new(sess.cwd, sid)
+    let metrics = sess.run_prompt(
+        prompt_text,
+        { => is_cancelled(sid) },
+        { _, tc =>
+            if auto_approve { return .Allow }
+            if policies.lookup(tc.name) is .Some(allowed) {
+                if allowed { return .Allow }
+                return .Deny { reason: "always rejected by session policy" }
+            }
+            match request_permission(sid, tc) {
+                .AllowOnce => .Allow
+                .AllowAlways => {
+                    policies.insert(tc.name.clone(), true)
+                    .Allow
+                }
+                .RejectOnce => .Deny { reason: "rejected by client" }
+                .RejectAlways => {
+                    policies.insert(tc.name.clone(), false)
+                    .Deny { reason: "always rejected by client" }
+                }
+                .Cancelled => .Deny { reason: "cancelled by client" }
+            }
+        },
+    ) { ev =>
+        sink.record_event(ev)
+        if ev is .GuardTriggered { kind, .. } {
+            guards_seen.push(kind.clone())
+        }
+        if encode_acp_event_update(sid, max_ctx, guards_seen, ev, mut tool_paths) is .Some(notif) {
+            send_line(notif)
+        }
+    }
+    sink.flush(metrics) catch {
+        TraceError { message } => std.sys.Stdio.eprintln("acp trace persistence error: ${message}")
+    }
+    encode_prompt_result(metrics, guards_seen)
+}
+
+pub fn handle_acp_message(
+    mut state: AcpState,
+    raw_line: str,
+    is_cancelled: str -> bool,
+    clear_cancel: str -> (),
+    mark_cancel: str -> (),
+    request_permission: (str, redquill_swe_core.ToolCallData) -> PermissionChoice,
+    send_line: str -> (),
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let trimmed = raw_line.trim()
+    if trimmed.is_empty() { return }
+    let root = std.json.Value.parse(trimmed) catch {
+        std.json.Bad { at, .. } => {
+            send_line(encode_rpc_error(.Null, -32700, "parse error at byte ${at}"))
+            return
+        }
+    }
+    let id_opt = parse_rpc_id(root)
+    let .Some(method) = json_str_field(root, "method") else {
+        if id_opt is .Some(id) {
+            send_line(encode_rpc_error(id, -32600, "invalid request: missing method"))
+        }
+        return
+    }
+    let has_params = root.get_view("params").is_some()
+    match method {
+        "initialize" => {
+            state.initialized = true
+            if id_opt is .Some(id) {
+                send_line(encode_rpc_result(id, encode_initialize_result(state.config)))
+            }
+        }
+        "session/new" => {
+            let cwd = state.config.cwd.clone()
+            let model = state.config.model.clone()
+            let effort = state.config.effort
+            let edit_mode = state.config.edit_mode
+            if root.get_view("params") is .Some(p) {
+                if json_str_field(p, "cwd") is .Some(c) && !c.is_empty() { cwd = c }
+                if json_str_field(p, "model") is .Some(m) && !m.is_empty() { model = m }
+                if json_str_field(p, "mode") is .Some(md) {
+                    if redquill_swe_core.EditMode.parse(md) is .Some(parsed_mode) { edit_mode = parsed_mode }
+                }
+                if p.get_view("effort") is .Some(ev) {
+                    if parse_speed_value(ev) is .Some(pe) { effort = pe }
+                }
+            }
+            let sid = make_acp_session_id(state.next_session_seq)
+            state.next_session_seq += 1
+            let cfg = redquill_swe_core.RunConfig {
+                task: ""
+                base_url: state.config.base_url.clone()
+                model
+                effort
+                temperature: state.config.temperature
+                top_p: state.config.top_p
+                seed: state.config.seed
+                max_turns: state.config.max_turns
+                max_ctx: state.config.max_ctx
+                edit_mode
+                cwd
+            }
+            let sess = AgentSession.new(sid, cfg)
+            let meta = encode_session_meta(sid, sess)
+            state.sessions.insert(sid, AcpSessionEntry { session: sess, tool_policies: Map.new() })
+            if id_opt is .Some(id) {
+                send_line(encode_rpc_result(id, meta))
+            }
+        }
+        "session/resume" | "session/load" => {
+            let sid = if root.get_view("params") is .Some(p) { json_str_field(p, "sessionId") ?? "" } else { "" }
+            let .Some(entry) = state.sessions.remove(sid) else {
+                if id_opt is .Some(id) {
+                    send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'"))
+                }
+                return
+            }
+            if method == "session/load" {
+                replay_session_history(sid, entry.session.messages, send_line)
+            }
+            let meta = encode_session_meta(sid, entry.session)
+            state.sessions.insert(sid, move entry)
+            if id_opt is .Some(id) {
+                send_line(encode_rpc_result(id, meta))
+            }
+        }
+        "session/set_mode" => {
+            if !has_params {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
+                return
+            }
+            let .Some(p) = root.get_view("params") else { return }
+            let sid = json_str_field(p, "sessionId") ?? ""
+            let mode_raw = json_str_field(p, "modeId") ?? (json_str_field(p, "mode") ?? "")
+            let .Some(mode) = redquill_swe_core.EditMode.parse(mode_raw) else {
+                if id_opt is .Some(id) {
+                    send_line(encode_rpc_error(id, -32602, "invalid modeId '${mode_raw}'; expected hashline or str_replace"))
+                }
+                return
+            }
+            let .Some(entry) = state.sessions.remove(sid) else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'")) }
+                return
+            }
+            entry.session.set_edit_mode(mode)
+            let upd = "{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"${mode.as_str()}\"}"
+            send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, upd)))
+            state.sessions.insert(sid, move entry)
+            if id_opt is .Some(id) { send_line(encode_rpc_result(id, "{}")) }
+        }
+        "session/set_model" => {
+            let .Some(p) = root.get_view("params") else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
+                return
+            }
+            let sid = json_str_field(p, "sessionId") ?? ""
+            let model = json_str_field(p, "modelId") ?? (json_str_field(p, "model") ?? "")
+            if model.is_empty() {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing modelId")) }
+                return
+            }
+            let .Some(entry) = state.sessions.remove(sid) else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'")) }
+                return
+            }
+            entry.session.set_model(model)
+            state.sessions.insert(sid, move entry)
+            if id_opt is .Some(id) { send_line(encode_rpc_result(id, "{}")) }
+        }
+        "session/set_config_option" => {
+            let .Some(p) = root.get_view("params") else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
+                return
+            }
+            let sid = json_str_field(p, "sessionId") ?? ""
+            let config_id = json_str_field(p, "configId") ?? ""
+            let .Some(val) = p.get_view("value") else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing value")) }
+                return
+            }
+            let .Some(entry) = state.sessions.remove(sid) else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'")) }
+                return
+            }
+            if config_id == "speed" || config_id == "reasoning_effort" || config_id == "effort" {
+                let .Some(eff) = parse_speed_value(val) else {
+                    state.sessions.insert(sid, move entry)
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid speed/effort value")) }
+                    return
+                }
+                entry.session.set_effort(eff)
+            } else if config_id == "edit_mode" || config_id == "mode" {
+                let mode_str = val.as_str() ?? ""
+                let .Some(mode) = redquill_swe_core.EditMode.parse(mode_str) else {
+                    state.sessions.insert(sid, move entry)
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid edit_mode '${mode_str}'")) }
+                    return
+                }
+                entry.session.set_edit_mode(mode)
+            } else {
+                state.sessions.insert(sid, move entry)
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "unknown configId '${config_id}'")) }
+                return
+            }
+            let opts = encode_config_options(entry.session.effort, entry.session.edit_mode)
+            let upd = "{\"sessionUpdate\":\"config_option_update\",\"configOptions\":${opts}}"
+            send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, upd)))
+            state.sessions.insert(sid, move entry)
+            if id_opt is .Some(id) {
+                send_line(encode_rpc_result(id, "{\"configOptions\":${opts}}"))
+            }
+        }
+        "session/set_title" => {
+            let .Some(p) = root.get_view("params") else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
+                return
+            }
+            let sid = json_str_field(p, "sessionId") ?? ""
+            let title = json_str_field(p, "title") ?? ""
+            let .Some(entry) = state.sessions.remove(sid) else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'")) }
+                return
+            }
+            entry.session.title = title.clone()
+            let u = std.bytes.Bytes.with_capacity(title.len() + 64)
+            u.push_str("{\"sessionUpdate\":\"session_info_update\",\"title\":")
+            std.json.push_str(mut u, title)
+            u.push_byte('}')
+            send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, u.to_str() ?? "{}")))
+            state.sessions.insert(sid, move entry)
+            if id_opt is .Some(id) {
+                let res = std.bytes.Bytes.with_capacity(title.len() + 24)
+                res.push_str("{\"title\":")
+                std.json.push_str(mut res, title)
+                res.push_byte('}')
+                send_line(encode_rpc_result(id, res.to_str() ?? "{}"))
+            }
+        }
+        "session/cancel" => {
+            let sid = if root.get_view("params") is .Some(p) { json_str_field(p, "sessionId") ?? "" } else { "" }
+            if !sid.is_empty() { mark_cancel(sid) }
+            if id_opt is .Some(id) { send_line(encode_rpc_result(id, "{}")) }
+        }
+        "session/close" => {
+            let sid = if root.get_view("params") is .Some(p) { json_str_field(p, "sessionId") ?? "" } else { "" }
+            if !sid.is_empty() {
+                mark_cancel(sid)
+                let _ = state.sessions.remove(sid)
+            }
+            if id_opt is .Some(id) { send_line(encode_rpc_result(id, "{}")) }
+        }
+        "session/prompt" => {
+            let .Some(p) = root.get_view("params") else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing params")) }
+                return
+            }
+            let sid = json_str_field(p, "sessionId") ?? ""
+            let .Some(prompt_text) = extract_prompt_text(p) else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "missing prompt text")) }
+                return
+            }
+            let .Some(entry) = state.sessions.remove(sid) else {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'")) }
+                return
+            }
+            clear_cancel(sid)
+            let sess = entry.session
+            let policies = entry.tool_policies
+            let res_json = run_acp_prompt(
+                mut sess,
+                mut policies,
+                sid,
+                prompt_text,
+                state.config.auto_approve,
+                is_cancelled,
+                request_permission,
+                send_line,
+            )
+            state.sessions.insert(sid, AcpSessionEntry { session: sess, tool_policies: policies })
+            if id_opt is .Some(id) {
+                send_line(encode_rpc_result(id, res_json))
+            }
+        }
+        _ => {
+            if id_opt is .Some(id) {
+                send_line(encode_rpc_error(id, -32601, "method not found: ${method}"))
+            }
+        }
+    }
+}
+
+priv fn write_acp_stdout_line(out_lock: std.sync.Shared<std.sync.Mutex<u64>>, line: str) needs { std.sys.Stdio } {
+    out_lock.with_mutex { mut seq =>
+        seq += 1
+        let res = try std.sys.Stdio.write_out("${line}\n")
+        if res is .Err(e) {
+            std.sys.Stdio.eprintln("acp stdout write error: ${e.path}")
+        }
+    }
+}
+
+pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let cancel_map: std.sync.Shared<std.sync.Mutex<Map<str, bool>>> = std.sync.Shared.new_mutex(Map.new())
+    let out_lock: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+    let req_ch: std.sync.Channel<str> = std.sync.Channel.new(0)
+    let perm_ch: std.sync.Channel<str> = std.sync.Channel.new(0)
+    defer std.sync.Shared.release_mutex(move cancel_map)
+    defer std.sync.Shared.release_mutex(move out_lock)
+    defer std.sync.Channel.release(move req_ch)
+    defer std.sync.Channel.release(move perm_ch)
+    scope {
+        let reader_task = fork {
+            let reader_cancel = cancel_map.share()
+            let reader_req_sink = req_ch.sink()
+            let reader_perm_sink = perm_ch.sink()
+            defer std.sync.Shared.release_mutex(move reader_cancel)
+            defer std.sync.Sink.release(move reader_req_sink)
+            defer std.sync.Sink.release(move reader_perm_sink)
+            let lr = std.io.StdinLineReader.new(std.io.Options.bounded(16 * 1024 * 1024))
+            loop {
+                let line_opt = lr.next_line() catch {
+                    std.sys.IoError { path, .. } => {
+                        std.sys.Stdio.eprintln("acp stdin read error: ${path}")
+                        break
+                    }
+                    std.Malformed { at } => {
+                        std.sys.Stdio.eprintln("acp stdin invalid utf-8 at byte ${at}")
+                        continue
+                    }
+                    std.io.TooLong { .. } => {
+                        std.sys.Stdio.eprintln("acp stdin line exceeded max length")
+                        continue
+                    }
+                }
+                let .Some(line) = line_opt else { break }
+                let trimmed = line.trim()
+                if trimmed.is_empty() { continue }
+                let parsed_res = try std.json.Value.parse(trimmed)
+                if parsed_res is .Ok(root) {
+                    if json_str_field(root, "method") is .Some(m) {
+                        if m == "session/cancel" {
+                            if root.get_view("params") is .Some(p) {
+                                if json_str_field(p, "sessionId") is .Some(sid) && !sid.is_empty() {
+                                    reader_cancel.with_mutex { mut cm =>
+                                        cm.insert(sid, true)
+                                    }
+                                }
+                            }
+                            if root.get_view("id").is_some() {
+                                let _ = reader_req_sink.send(trimmed)
+                            }
+                        } else {
+                            let _ = reader_req_sink.send(trimmed)
+                        }
+                    } else if root.get_view("id").is_some() {
+                        let _ = reader_perm_sink.send(trimmed)
+                    } else {
+                        let _ = reader_req_sink.send(trimmed)
+                    }
+                } else {
+                    let _ = reader_req_sink.send(trimmed)
+                }
+            }
+        }
+        let state = AcpState.new(move cfg)
+        let next_req_id: i64 = 1
+        loop {
+            let line = req_ch.recv() catch {
+                std.sync.ChannelClosed => break
+            }
+            handle_acp_message(
+                mut state,
+                line,
+                { sid =>
+                    cancel_map.with_mutex { mut cm =>
+                        cm.lookup(sid) ?? false
+                    }
+                },
+                { sid =>
+                    cancel_map.with_mutex { mut cm =>
+                        cm.insert(sid.clone(), false)
+                    }
+                },
+                { sid =>
+                    cancel_map.with_mutex { mut cm =>
+                        cm.insert(sid.clone(), true)
+                    }
+                },
+                { sid, tc =>
+                    let req_id = next_req_id
+                    next_req_id += 1
+                    write_acp_stdout_line(out_lock, encode_permission_request(req_id, sid, tc))
+                    loop {
+                        let resp_line = perm_ch.recv() catch {
+                            std.sync.ChannelClosed => return .Cancelled
+                        }
+                        if parse_permission_response(resp_line, req_id) is .Some(choice) {
+                            match choice {
+                                "allow_once" => return .AllowOnce
+                                "allow_always" => return .AllowAlways
+                                "reject_always" => return .RejectAlways
+                                "cancelled" => return .Cancelled
+                                _ => return .RejectOnce
+                            }
+                        }
+                    }
+                },
+                { out_line =>
+                    write_acp_stdout_line(out_lock, out_line)
+                },
+            )
+        }
+        std.tasks.Task.join_ok(move reader_task)
+    }
+    0
+}
