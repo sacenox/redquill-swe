@@ -230,16 +230,25 @@ priv fn chunk_decoder_push(mut dec: ChunkDecoder, input: [u8], mut out: std.byte
 priv fn feed_stream_bytes(
     mut parser: redquill_swe_core.SseStreamParser,
     data: [u8],
-    on_delta: redquill_swe_core.SseDeltaEvent -> redquill_swe_core.ThinkingVerdict,
+    turn: u64,
+    mut gov: redquill_swe_core.ThinkingGovernor,
+    on_event: redquill_swe_core.AgentEvent -> (),
 ) -> Option<str> fails { HttpError } {
     if data.is_empty() { return .None }
     let evs = parser.feed_bytes(data) catch {
         std.json.Bad { at, .. } => fail HttpError { message: "malformed JSON in SSE event at byte ${at}" }
     }
     for i in 0..evs.len() {
-        let verdict = on_delta(evs[i])
-        if verdict is .Abort { reason } {
-            return .Some(reason)
+        let ev = evs[i]
+        if !ev.reasoning_delta.is_empty() {
+            on_event(.ThinkingDelta { turn, text: ev.reasoning_delta.clone() })
+            let verdict = gov.feed(ev.reasoning_delta)
+            if verdict is .Abort { reason } {
+                return .Some(reason)
+            }
+        }
+        if !ev.content_delta.is_empty() {
+            on_event(.ContentDelta { turn, text: ev.content_delta.clone() })
         }
     }
     .None
@@ -248,7 +257,9 @@ priv fn feed_stream_bytes(
 pub fn stream_chat_completion(
     base_url: str,
     req_json: str,
-    on_delta: redquill_swe_core.SseDeltaEvent -> redquill_swe_core.ThinkingVerdict,
+    turn: u64,
+    mut gov: redquill_swe_core.ThinkingGovernor,
+    on_event: redquill_swe_core.AgentEvent -> (),
 ) -> StreamOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Net } fails { HttpError } {
     let t0 = std.sys.Clock.now()
     let ep = parse_endpoint(base_url)?
@@ -315,7 +326,7 @@ pub fn stream_chat_completion(
         decoded.push_bytes(initial_body)
     }
     if meta.is_sse {
-        if feed_stream_bytes(mut parser, decoded, on_delta)? is .Some(reason) {
+        if feed_stream_bytes(mut parser, decoded, turn, mut gov, on_event)? is .Some(reason) {
             aborted = true
             abort_reason = reason
         }
@@ -323,7 +334,7 @@ pub fn stream_chat_completion(
         non_sse_body.push_bytes(decoded)
     }
     let recv_buf = std.bytes.Bytes.with_capacity(4096)
-    while !aborted && !(meta.is_sse && parser.is_done()) && !(meta.chunked && dec.done) {
+    while !aborted && !((meta.is_sse && parser.is_done()) && (!meta.chunked || dec.done)) && !(meta.chunked && dec.done) {
         recv_buf.clear()
         let n = std.sys.Net.recv(fd, mut recv_buf) catch {
             std.sys.IoError { .. } => fail HttpError { message: "socket read failed while streaming response" }
@@ -336,15 +347,17 @@ pub fn stream_chat_completion(
             decoded.push_bytes(recv_buf)
         }
         if meta.is_sse {
-            if feed_stream_bytes(mut parser, decoded, on_delta)? is .Some(reason) {
-                aborted = true
-                abort_reason = reason
+            if !parser.is_done() {
+                if feed_stream_bytes(mut parser, decoded, turn, mut gov, on_event)? is .Some(reason) {
+                    aborted = true
+                    abort_reason = reason
+                }
             }
         } else {
             non_sse_body.push_bytes(decoded)
         }
     }
-    let turn = if meta.is_sse {
+    let assistant_turn = if meta.is_sse {
         parser.finish() catch {
             std.json.Bad { at, .. } => fail HttpError { message: "malformed trailing SSE JSON at byte ${at}" }
         }
@@ -357,5 +370,5 @@ pub fn stream_chat_completion(
         }
     }
     let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
-    StreamOutcome { turn, thinking_aborted: aborted, abort_reason, elapsed_ms }
+    StreamOutcome { turn: assistant_turn, thinking_aborted: aborted, abort_reason, elapsed_ms }
 }

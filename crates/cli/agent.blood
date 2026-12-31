@@ -92,19 +92,7 @@ pub fn run_agent(
         }
         let req_json = redquill_swe_core.encode_chat_request_json(req)
         let gov = redquill_swe_core.ThinkingGovernor.new(cfg.max_thinking_chars, 4)
-        let stream_res = try stream_chat_completion(cfg.base_url, req_json) { ev =>
-            if !ev.reasoning_delta.is_empty() {
-                on_event(.ThinkingDelta { turn, text: ev.reasoning_delta.clone() })
-                let verdict = gov.feed(ev.reasoning_delta)
-                if verdict is .Abort { .. } {
-                    return verdict
-                }
-            }
-            if !ev.content_delta.is_empty() {
-                on_event(.ContentDelta { turn, text: ev.content_delta.clone() })
-            }
-            redquill_swe_core.ThinkingVerdict.Continue
-        }
+        let stream_res = try stream_chat_completion(cfg.base_url, req_json, turn, mut gov, on_event)
         let outcome = match stream_res {
             .Ok(o) => o
             .Err(err) => {
