@@ -25,8 +25,11 @@ pub fn TraceSink.record_event(mut sink: TraceSink, ev: redquill_swe_core.AgentEv
     sink.lines.push(redquill_swe_core.encode_event_json(ev))
     if ev is .TurnEnd { metrics } {
         sink.turns.push(redquill_swe_core.TurnMetrics {
+            attempt: metrics.attempt
             turn: metrics.turn
             epoch: metrics.epoch
+            context_tokens: metrics.context_tokens
+            context_exact: metrics.context_exact
             prompt_tokens: metrics.prompt_tokens
             cached_tokens: metrics.cached_tokens
             completion_tokens: metrics.completion_tokens
@@ -59,6 +62,7 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         edit_mode TEXT NOT NULL,
         effort REAL NOT NULL,
         outcome TEXT NOT NULL,
+        attempts INTEGER NOT NULL,
         turns INTEGER NOT NULL,
         epochs INTEGER NOT NULL,
         prompt_tokens INTEGER NOT NULL,
@@ -73,8 +77,11 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
     );
     CREATE TABLE IF NOT EXISTS turns (
         run_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
         turn INTEGER NOT NULL,
         epoch INTEGER NOT NULL,
+        context_tokens INTEGER NOT NULL,
+        context_exact INTEGER NOT NULL,
         prompt_tokens INTEGER NOT NULL,
         cached_tokens INTEGER NOT NULL,
         completion_tokens INTEGER NOT NULL,
@@ -98,6 +105,7 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         val_text(metrics.edit_mode.as_str())
         .Real(metrics.effort)
         val_text(metrics.outcome.as_str())
+        .Int(metrics.attempts.to_i64())
         .Int(metrics.turns.to_i64())
         .Int(metrics.epochs.to_i64())
         .Int(metrics.prompt_tokens.to_i64())
@@ -111,7 +119,7 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         .Int(metrics.elapsed_ms.to_i64())
     ]
     let _ = db.exec_params(
-        "INSERT OR REPLACE INTO runs (run_id, model, edit_mode, effort, outcome, turns, epochs, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, edit_ok, edit_fail, tool_errors, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO runs (run_id, model, edit_mode, effort, outcome, attempts, turns, epochs, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, edit_ok, edit_fail, tool_errors, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         run_params,
     ) catch {
         e => fail TraceError { message: "failed to insert run trace row: ${bsqlite.error_text(e)}" }
@@ -119,10 +127,14 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
     for i in 0..turns.len() {
         let t = turns[i]
         let aborted_i64: i64 = if t.thinking_aborted { 1 } else { 0 }
+        let exact_i64: i64 = if t.context_exact { 1 } else { 0 }
         let turn_params: Vec<bsqlite.OwnedVal> = [
             val_text(metrics.run_id)
+            .Int(t.attempt.to_i64())
             .Int(t.turn.to_i64())
             .Int(t.epoch.to_i64())
+            .Int(t.context_tokens.to_i64())
+            .Int(exact_i64)
             .Int(t.prompt_tokens.to_i64())
             .Int(t.cached_tokens.to_i64())
             .Int(t.completion_tokens.to_i64())
@@ -137,7 +149,7 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
             val_text(t.finish_reason)
         ]
         let _ = db.exec_params(
-            "INSERT INTO turns (run_id, turn, epoch, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, tool_calls, tool_errors, edit_ok, edit_fail, thinking_chars, thinking_aborted, finish_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO turns (run_id, attempt, turn, epoch, context_tokens, context_exact, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, tool_calls, tool_errors, edit_ok, edit_fail, thinking_chars, thinking_aborted, finish_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             turn_params,
         ) catch {
             e => fail TraceError { message: "failed to insert turn trace row: ${bsqlite.error_text(e)}" }

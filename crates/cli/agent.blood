@@ -23,8 +23,18 @@ pub struct AgentSession {
     pub messages: Vec<redquill_swe_core.ChatMessage>
     pub doom: redquill_swe_core.DoomLoopDetector
     pub gate: redquill_swe_core.CompletionGate
+    pub watermark: redquill_swe_core.TerminationWatermark
+    pub attempt: u64
     pub epoch: u64
     pub total_turns: u64
+    pub tokenize_supported: bool
+    pub last_context_tokens: u64
+    pub last_context_exact: bool
+    pub edited_files: Vec<str>
+    pub actions_taken: Vec<str>
+    pub last_verify_failed: bool
+    pub last_verify_summary: str
+    pub last_doom_summary: str
     pub metrics: redquill_swe_core.RunMetrics
     pub guard_triggers: Vec<str>
     pub event_log: Vec<str>
@@ -54,8 +64,18 @@ pub fn AgentSession.new(id: str, cfg: redquill_swe_core.RunConfig) -> AgentSessi
         messages: [.System { content: sys_prompt }]
         doom: redquill_swe_core.DoomLoopDetector.new(3)
         gate: redquill_swe_core.CompletionGate.new()
+        watermark: redquill_swe_core.TerminationWatermark.new(2)
+        attempt: 1
         epoch: 1
         total_turns: 0
+        tokenize_supported: true
+        last_context_tokens: 0
+        last_context_exact: false
+        edited_files: []
+        actions_taken: []
+        last_verify_failed: false
+        last_verify_summary: ""
+        last_doom_summary: ""
         metrics: redquill_swe_core.RunMetrics {
             run_id: id.clone()
             model: cfg.model.clone()
@@ -98,6 +118,7 @@ pub fn clone_run_metrics(m: redquill_swe_core.RunMetrics) -> redquill_swe_core.R
         edit_mode: m.edit_mode
         effort: m.effort
         outcome: m.outcome
+        attempts: m.attempts
         turns: m.turns
         epochs: m.epochs
         prompt_tokens: m.prompt_tokens
@@ -225,15 +246,43 @@ priv fn execute_approved_batch(
     (results, false)
 }
 
-pub fn AgentSession.run_prompt(
+priv fn push_unique_str(mut items: Vec<str>, val: str) {
+    if val.is_empty() { return }
+    for i in 0..items.len() {
+        if items[i] == val { return }
+    }
+    items.push(val.clone())
+}
+
+priv fn measure_context_tokens(
+    mut s: AgentSession,
+    tools_json: str,
+) -> redquill_swe_core.ContextTokenCount needs { std.sys.Dns, std.sys.Net } {
+    if s.tokenize_supported {
+        let rendered = redquill_swe_core.render_context_for_tokenize(s.messages, tools_json)
+        let res = try tokenize_text(s.base_url, rendered)
+        match res {
+            .Ok(.Exact { count }) => return .Exact { tokens: count }
+            .Ok(.Unsupported) => {
+                s.tokenize_supported = false
+            }
+            .Err(_) => {}
+        }
+    }
+    .Estimated { tokens: redquill_swe_core.estimate_context_tokens(s.messages, tools_json.len()) }
+}
+
+priv fn run_session_prompt(
     mut s: AgentSession,
     prompt: str,
+    emit_run_bounds: bool,
     is_cancelled: () -> bool,
     approve_tool: (u64, redquill_swe_core.ToolCallData) -> ToolApproval,
     on_event: redquill_swe_core.AgentEvent -> (),
 ) -> redquill_swe_core.RunMetrics needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     let run_t0 = std.sys.Clock.now()
-    let tools_len = redquill_swe_core.tools_schema_json(s.edit_mode).len()
+    let tools_json = redquill_swe_core.tools_schema_json(s.edit_mode)
+    s.watermark.on_new_user_prompt()
     s.messages.push(.User { content: prompt.clone() })
     let metrics = redquill_swe_core.RunMetrics {
         run_id: s.id.clone()
@@ -241,15 +290,18 @@ pub fn AgentSession.run_prompt(
         edit_mode: s.edit_mode
         effort: s.effort
         outcome: .MaxTurns
+        attempts: s.attempt
         epochs: s.epoch
     }
-    emit_session_event(mut s, .RunStart {
-        run_id: s.id.clone()
-        model: s.model.clone()
-        edit_mode: s.edit_mode.as_str()
-        effort: s.effort
-        cwd: s.cwd.clone()
-    }, on_event)
+    if emit_run_bounds {
+        emit_session_event(mut s, .RunStart {
+            run_id: s.id.clone()
+            model: s.model.clone()
+            edit_mode: s.edit_mode.as_str()
+            effort: s.effort
+            cwd: s.cwd.clone()
+        }, on_event)
+    }
     for local_turn in 1..=s.max_turns {
         if is_cancelled() {
             metrics.outcome = .Aborted
@@ -258,8 +310,8 @@ pub fn AgentSession.run_prompt(
         }
         s.total_turns += 1
         let turn = s.total_turns
-        let est_tokens = redquill_swe_core.estimate_context_tokens(s.messages, tools_len)
-        if redquill_swe_core.should_compact_epoch(est_tokens, s.max_ctx) {
+        let ctx_count = measure_context_tokens(mut s, tools_json)
+        if redquill_swe_core.should_compact_epoch(ctx_count.tokens(), s.max_ctx) {
             let comp = redquill_swe_core.mask_epoch_observations(mut s.messages, 6)
             if comp.masked_messages > 0 {
                 s.epoch += 1
@@ -271,9 +323,18 @@ pub fn AgentSession.run_prompt(
                     masked_messages: comp.masked_messages
                     saved_chars: comp.saved_chars
                 }, on_event)
+                ctx_count = measure_context_tokens(mut s, tools_json)
             }
         }
-        emit_session_event(mut s, .TurnStart { turn, epoch: s.epoch }, on_event)
+        s.last_context_tokens = ctx_count.tokens()
+        s.last_context_exact = ctx_count.is_exact()
+        emit_session_event(mut s, .TurnStart {
+            attempt: s.attempt
+            turn
+            epoch: s.epoch
+            context_tokens: ctx_count.tokens()
+            context_exact: ctx_count.is_exact()
+        }, on_event)
         let req = redquill_swe_core.ChatRequest {
             model: s.model.clone()
             messages: clone_messages(s.messages)
@@ -300,13 +361,18 @@ pub fn AgentSession.run_prompt(
                 s.metrics.outcome = .Error
                 s.metrics.turns = s.total_turns
                 s.metrics.elapsed_ms += metrics.elapsed_ms
-                emit_session_event(mut s, .RunEnd { metrics: clone_run_metrics(metrics) }, on_event)
+                if emit_run_bounds {
+                    emit_session_event(mut s, .RunEnd { metrics: clone_run_metrics(metrics) }, on_event)
+                }
                 return metrics
             }
         }
         let tm = redquill_swe_core.TurnMetrics {
+            attempt: s.attempt
             turn
             epoch: s.epoch
+            context_tokens: ctx_count.tokens()
+            context_exact: ctx_count.is_exact()
             prompt_tokens: outcome.turn.usage.prompt_tokens
             cached_tokens: outcome.turn.usage.cached_tokens
             completion_tokens: outcome.turn.usage.completion_tokens
@@ -414,17 +480,44 @@ pub fn AgentSession.run_prompt(
             break
         }
         let pivot_notes: Vec<str> = []
+        let turn_edited = false
+        let turn_verify: redquill_swe_core.VerifyOutcome = .None
         for i in 0..results.len() {
             let res = results[i]
             let tc = exec_calls[i]
             if res.is_error { tm.tool_errors += 1 }
             if res.edit_ok { tm.edit_ok += 1 }
             if res.edit_fail { tm.edit_fail += 1 }
-            if res.mutated_file { s.gate.record_edit() }
-            if tc.name == "bash" { s.gate.record_bash(res.bash_command, res.is_error) }
+            if res.mutated_file {
+                turn_edited = true
+                s.gate.record_edit()
+                push_unique_str(mut s.edited_files, res.target.clone())
+                if s.actions_taken.len() < 6 {
+                    push_unique_str(mut s.actions_taken, "${tc.name}(${res.target})")
+                }
+            }
+            if tc.name == "bash" {
+                s.gate.record_bash(res.bash_command, res.is_error)
+                if redquill_swe_core.is_verification_command(res.bash_command) {
+                    if s.actions_taken.len() < 6 {
+                        push_unique_str(mut s.actions_taken, "bash(${res.bash_command.trim()})")
+                    }
+                    if res.is_error {
+                        turn_verify = .Failed
+                        s.last_verify_failed = true
+                        let fp = redquill_swe_core.error_fingerprint(res.content)
+                        s.last_verify_summary = "${res.bash_command.trim()}: ${fp}"
+                    } else {
+                        turn_verify = .Passed
+                        s.last_verify_failed = false
+                        s.last_verify_summary = ""
+                    }
+                }
+            }
             if res.is_error {
                 let dv = s.doom.record_failure(tc.name, res.target, res.content)
                 if dv is .PivotRequired { guidance, .. } {
+                    s.last_doom_summary = guidance.clone()
                     s.guard_triggers.push("doom_loop")
                     emit_session_event(mut s, .GuardTriggered { turn, kind: "doom_loop", detail: guidance.clone() }, on_event)
                     pivot_notes.push(guidance)
@@ -449,6 +542,35 @@ pub fn AgentSession.run_prompt(
                 masked: false
             })
         }
+        let need_fp = (turn_verify is .Passed) || s.watermark.is_verified()
+        let ws_fp = if need_fp { workspace_fingerprint(s.cwd, s.edited_files) } else { "" }
+        let wm_verdict = s.watermark.record_turn(redquill_swe_core.TurnWatermarkSignal {
+            turn
+            edited: turn_edited
+            verify: turn_verify
+            fingerprint: ws_fp
+        })
+        match wm_verdict {
+            .NudgeFinish { guidance, .. } => {
+                s.guard_triggers.push("termination_watermark")
+                emit_session_event(mut s, .GuardTriggered {
+                    turn
+                    kind: "termination_watermark"
+                    detail: guidance.clone()
+                }, on_event)
+                pivot_notes.push(guidance)
+            }
+            .Regression { guidance, .. } => {
+                s.guard_triggers.push("termination_watermark")
+                emit_session_event(mut s, .GuardTriggered {
+                    turn
+                    kind: "termination_watermark"
+                    detail: guidance.clone()
+                }, on_event)
+                pivot_notes.push(guidance)
+            }
+            .Ok => {}
+        }
         metrics.tool_errors += tm.tool_errors
         metrics.edit_ok += tm.edit_ok
         metrics.edit_fail += tm.edit_fail
@@ -463,8 +585,59 @@ pub fn AgentSession.run_prompt(
     metrics.elapsed_ms = (std.sys.Clock.now() - run_t0) / 1_000_000u64
     s.metrics.outcome = metrics.outcome
     s.metrics.elapsed_ms += metrics.elapsed_ms
-    emit_session_event(mut s, .RunEnd { metrics: clone_run_metrics(metrics) }, on_event)
+    if emit_run_bounds {
+        emit_session_event(mut s, .RunEnd { metrics: clone_run_metrics(metrics) }, on_event)
+    }
     metrics
+}
+
+pub fn AgentSession.run_prompt(
+    mut s: AgentSession,
+    prompt: str,
+    is_cancelled: () -> bool,
+    approve_tool: (u64, redquill_swe_core.ToolCallData) -> ToolApproval,
+    on_event: redquill_swe_core.AgentEvent -> (),
+) -> redquill_swe_core.RunMetrics needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    run_session_prompt(mut s, prompt, true, is_cancelled, approve_tool, on_event)
+}
+
+priv fn attempt_failure_reason(s: AgentSession, m: redquill_swe_core.RunMetrics, check_verify_on_complete: bool) -> Option<str> {
+    match m.outcome {
+        .MaxTurns => .Some("exhausted max_turns (${s.max_turns})")
+        .Error => .Some(if m.final_text.is_empty() { "runtime error" } else { m.final_text.clone() })
+        .Aborted => .None
+        .Completed => {
+            if check_verify_on_complete {
+                if s.last_verify_failed {
+                    return .Some("verification failed (${s.last_verify_summary})")
+                }
+                if s.doom.has_active_loop() {
+                    return .Some("unrecovered doom loop (${s.last_doom_summary})")
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn make_attempt_config(cfg: redquill_swe_core.RunConfig, seed: Option<i64>) -> redquill_swe_core.RunConfig {
+    redquill_swe_core.RunConfig {
+        task: cfg.task.clone()
+        base_url: cfg.base_url.clone()
+        model: cfg.model.clone()
+        effort: cfg.effort
+        temperature: cfg.temperature
+        top_p: cfg.top_p
+        seed
+        max_turns: cfg.max_turns
+        max_ctx: cfg.max_ctx
+        max_thinking_chars: cfg.max_thinking_chars
+        edit_mode: cfg.edit_mode
+        json_output: cfg.json_output
+        reset_kv: cfg.reset_kv
+        retry: cfg.retry
+        cwd: cfg.cwd.clone()
+    }
 }
 
 pub fn run_agent(
@@ -472,7 +645,148 @@ pub fn run_agent(
     run_id: str,
     on_event: redquill_swe_core.AgentEvent -> (),
 ) -> redquill_swe_core.RunMetrics needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
-    let task = cfg.task.clone()
-    let sess = AgentSession.new(run_id, cfg)
-    sess.run_prompt(task, { => false }, { _, _ => .Allow }, on_event)
+    let total_t0 = std.sys.Clock.now()
+    let max_attempts = if cfg.retry == 0 { 1 } else { cfg.retry }
+    let workspace_root = std.path.resolve(cfg.cwd) catch {
+        std.sys.IoError { .. } => std.path.normalize(cfg.cwd)
+    }
+    let total_metrics = redquill_swe_core.RunMetrics {
+        run_id: run_id.clone()
+        model: cfg.model.clone()
+        edit_mode: cfg.edit_mode
+        effort: cfg.effort
+        outcome: .Error
+        attempts: 0
+        epochs: 1
+    }
+    on_event(.RunStart {
+        run_id: run_id.clone()
+        model: cfg.model.clone()
+        edit_mode: cfg.edit_mode.as_str()
+        effort: cfg.effort
+        cwd: workspace_root.clone()
+    })
+    let snap_opt: Option<GitWorkspaceSnapshot> = if max_attempts > 1 {
+        match prepare_retry_workspace(workspace_root) {
+            .Ok(snap) => .Some(snap)
+            .Err(msg) => {
+                on_event(.Error { turn: 0, message: msg.clone() })
+                total_metrics.outcome = .Error
+                total_metrics.final_text = msg
+                total_metrics.elapsed_ms = (std.sys.Clock.now() - total_t0) / 1_000_000u64
+                on_event(.RunEnd { metrics: clone_run_metrics(total_metrics) })
+                return total_metrics
+            }
+        }
+    } else {
+        .None
+    }
+    if cfg.reset_kv {
+        if (try reset_kv_cache(cfg.base_url)) is .Err(err) {
+            on_event(.Error { turn: 0, message: err.message.clone() })
+            total_metrics.outcome = .Error
+            total_metrics.final_text = err.message
+            total_metrics.elapsed_ms = (std.sys.Clock.now() - total_t0) / 1_000_000u64
+            on_event(.RunEnd { metrics: clone_run_metrics(total_metrics) })
+            return total_metrics
+        }
+    }
+    let post_mortems: Vec<str> = []
+    let tokenize_supported = true
+    for attempt in 1..=max_attempts {
+        let attempt_seed: Option<i64> = match cfg.seed {
+            .Some(base) => .Some(base + (attempt - 1).to_i64())
+            .None => .None
+        }
+        if attempt > 1 {
+            if (try reset_kv_cache(cfg.base_url)) is .Err(err) {
+                on_event(.Error { turn: 0, message: err.message.clone() })
+                total_metrics.outcome = .Error
+                total_metrics.final_text = err.message
+                break
+            }
+        }
+        on_event(.AttemptStart { attempt, max_attempts, seed: attempt_seed })
+        let attempt_cfg = make_attempt_config(cfg, attempt_seed)
+        let sess = AgentSession.new(run_id, attempt_cfg)
+        sess.attempt = attempt
+        sess.tokenize_supported = tokenize_supported
+        let attempt_prompt = if post_mortems.is_empty() {
+            cfg.task
+        } else {
+            let notes = std.text.join(post_mortems, "\n")
+            "${cfg.task}\n\n[Previous failed attempts]\n${notes}"
+        }
+        let m = run_session_prompt(mut sess, attempt_prompt, false, { => false }, { _, _ => .Allow }, on_event)
+        tokenize_supported = sess.tokenize_supported
+        total_metrics.attempts = attempt
+        total_metrics.turns += m.turns
+        total_metrics.epochs = m.epochs
+        total_metrics.prompt_tokens += m.prompt_tokens
+        total_metrics.cached_tokens += m.cached_tokens
+        total_metrics.completion_tokens += m.completion_tokens
+        total_metrics.prefill_ms += m.prefill_ms
+        total_metrics.decode_ms += m.decode_ms
+        total_metrics.edit_ok += m.edit_ok
+        total_metrics.edit_fail += m.edit_fail
+        total_metrics.tool_errors += m.tool_errors
+        total_metrics.outcome = m.outcome
+        total_metrics.final_text = m.final_text.clone()
+        let fail_opt = attempt_failure_reason(sess, m, max_attempts > 1)
+        match fail_opt {
+            .None => break
+            .Some(reason) => {
+                let actions_str = std.text.join(sess.actions_taken, ", ")
+                let pm = redquill_swe_core.build_retry_post_mortem(redquill_swe_core.AttemptSummary {
+                    attempt
+                    edited_files: sess.edited_files
+                    actions_summary: actions_str
+                    failure_reason: reason.clone()
+                })
+                if attempt < max_attempts {
+                    if snap_opt is .Some(snap) {
+                        if rollback_git_workspace(snap) is .Err(rb_err) {
+                            on_event(.Error { turn: 0, message: rb_err.clone() })
+                            on_event(.AttemptFailed {
+                                attempt
+                                max_attempts
+                                reason
+                                rolled_back: false
+                                post_mortem: pm
+                            })
+                            total_metrics.outcome = .Error
+                            total_metrics.final_text = rb_err
+                            break
+                        }
+                    }
+                    on_event(.AttemptFailed {
+                        attempt
+                        max_attempts
+                        reason
+                        rolled_back: true
+                        post_mortem: pm.clone()
+                    })
+                    post_mortems.push(pm)
+                } else {
+                    on_event(.AttemptFailed {
+                        attempt
+                        max_attempts
+                        reason: reason.clone()
+                        rolled_back: false
+                        post_mortem: pm
+                    })
+                    if total_metrics.outcome is .Completed {
+                        total_metrics.outcome = .Error
+                        if total_metrics.final_text.is_empty() {
+                            total_metrics.final_text = reason
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    total_metrics.elapsed_ms = (std.sys.Clock.now() - total_t0) / 1_000_000u64
+    on_event(.RunEnd { metrics: clone_run_metrics(total_metrics) })
+    total_metrics
 }

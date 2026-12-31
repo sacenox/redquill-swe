@@ -802,11 +802,11 @@ select.cfg-select:disabled {
     el.mKvHit.textContent = pct + '% (' + fmtK(cachedTok) + '/' + fmtK(promptTok) + ')';
 
     var maxCtx = s.max_ctx || 65536;
-    var used = s.last_prompt_tokens || 0;
+    var used = s.context_tokens || s.last_prompt_tokens || 0;
     var ratio = maxCtx > 0 ? Math.min(100, (used * 100) / maxCtx) : 0;
     el.mCtxFill.style.width = ratio.toFixed(1) + '%';
     el.mCtxFill.className = 'ctx-fill' + (ratio >= 85 ? ' high' : (ratio >= 65 ? ' warn' : ''));
-    el.mCtxText.textContent = fmtK(used) + ' / ' + fmtK(maxCtx);
+    el.mCtxText.textContent = (s.context_exact ? '' : '~') + fmtK(used) + ' / ' + fmtK(maxCtx);
 
     var prefill = s.prefill_ms || 0;
     el.mPrefill.textContent = Math.round(prefill) + ' ms';
@@ -1111,6 +1111,17 @@ select.cfg-select:disabled {
     if (!ev || !ev.type) return;
     if (ev.type === 'user_prompt') {
       appendUserMessage(ev.text || '');
+    } else if (ev.type === 'turn_start') {
+      if (state.currentSession && live) {
+        state.currentSession.epochs = ev.epoch || state.currentSession.epochs || 1;
+        state.currentSession.context_tokens = ev.context_tokens || state.currentSession.context_tokens || 0;
+        state.currentSession.context_exact = Boolean(ev.context_exact);
+        updateTelemetry(state.currentSession);
+      }
+    } else if (ev.type === 'attempt_start') {
+      appendStrip('attempt ' + ev.attempt + '/' + ev.max_attempts, ev.seed != null ? ('seed ' + ev.seed) : 'starting', false);
+    } else if (ev.type === 'attempt_failed') {
+      appendStrip('attempt ' + ev.attempt + ' failed', (ev.rolled_back ? '[rolled back] ' : '') + (ev.reason || ''), true);
     } else if (ev.type === 'thinking_delta') {
       var ref = ensureThinkingCard(ev.turn || 1);
       ref.body.textContent += ev.text || '';
@@ -1142,6 +1153,10 @@ select.cfg-select:disabled {
         state.currentSession.cached_tokens = (state.currentSession.cached_tokens || 0) + (ev.cached_tokens || 0);
         state.currentSession.completion_tokens = (state.currentSession.completion_tokens || 0) + (ev.completion_tokens || 0);
         state.currentSession.last_prompt_tokens = ev.prompt_tokens || 0;
+        if (ev.context_tokens) {
+          state.currentSession.context_tokens = ev.context_tokens;
+          state.currentSession.context_exact = Boolean(ev.context_exact);
+        }
         state.currentSession.prefill_ms = (state.currentSession.prefill_ms || 0) + (ev.prefill_ms || 0);
         state.currentSession.decode_ms = (state.currentSession.decode_ms || 0) + (ev.decode_ms || 0);
         state.currentSession.edit_ok = (state.currentSession.edit_ok || 0) + (ev.edit_ok || 0);

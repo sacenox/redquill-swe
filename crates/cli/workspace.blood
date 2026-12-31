@@ -1,0 +1,169 @@
+namespace redquill_swe
+
+pub struct GitWorkspaceSnapshot {
+    pub root: str
+    pub head_sha: str
+}
+
+priv fn run_git_cmd(cwd: str, args: Vec<str>) -> Result<(i64, str, str), str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { path, .. } => return .Err("failed to spawn git ('${path}') in '${cwd}'")
+    }
+    if out.timed_out {
+        return .Err("git command timed out in '${cwd}'")
+    }
+    let code: i64 = match out.status {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 0 - number.to_i64()
+        .Unknown => -1
+    }
+    .Ok((code, out.stdout, out.stderr))
+}
+
+pub fn is_git_repo(cwd: str) -> bool needs { std.sys.Process } {
+    let res = run_git_cmd(cwd, ["rev-parse", "--is-inside-work-tree"])
+    match res {
+        .Ok((code, stdout, _)) => code == 0 && stdout.trim() == "true"
+        .Err(_) => false
+    }
+}
+
+priv fn porcelain_path_is_internal(line: str) -> bool {
+    if line.len() < 4 { return false }
+    let raw_v: view str = line[3..]
+    let raw = raw_v.to_owned().trim()
+    let clean = if raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"' {
+        let inner_v: view str = raw[1..raw.len() - 1]
+        inner_v.to_owned()
+    } else {
+        raw
+    }
+    clean == ".redquill-swe" || clean.starts_with(".redquill-swe/")
+}
+
+priv fn sort_strings(mut items: Vec<str>) {
+    let n = items.len()
+    if n < 2 { return }
+    for i in 1..n {
+        let j = i
+        while j > 0 && items[j] < items[j - 1] {
+            let tmp = items[j].clone()
+            items[j] = items[j - 1].clone()
+            items[j - 1] = tmp
+            j -= 1
+        }
+    }
+}
+
+pub fn workspace_fingerprint(cwd: str, edited_files: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } {
+    let buf = std.bytes.Bytes.with_capacity(2048)
+    if is_git_repo(cwd) {
+        let has_head = match run_git_cmd(cwd, ["rev-parse", "--verify", "HEAD"]) {
+            .Ok((code, _, _)) => code == 0
+            .Err(_) => false
+        }
+        let diff_args: Vec<str> = if has_head { ["diff", "HEAD"] } else { ["diff"] }
+        if run_git_cmd(cwd, diff_args) is .Ok((_, stdout, _)) {
+            buf.push_str(stdout)
+            buf.push_byte('\n')
+        }
+        if run_git_cmd(cwd, ["status", "--porcelain", "--untracked-files=all"]) is .Ok((_, stdout, _)) {
+            let (lines, _) = redquill_swe_core.split_lines_exact(stdout)
+            for i in 0..lines.len() {
+                if !lines[i].is_empty() && !porcelain_path_is_internal(lines[i]) {
+                    buf.push_str(lines[i])
+                    buf.push_byte('\n')
+                }
+            }
+        }
+        if run_git_cmd(cwd, ["ls-files", "--others", "--exclude-standard"]) is .Ok((_, stdout, _)) {
+            let (untracked, _) = redquill_swe_core.split_lines_exact(stdout)
+            let files: Vec<str> = []
+            for i in 0..untracked.len() {
+                let p = untracked[i].trim()
+                if !p.is_empty() && p != ".redquill-swe" && !p.starts_with(".redquill-swe/") {
+                    files.push(p)
+                }
+            }
+            sort_strings(mut files)
+            for i in 0..files.len() {
+                let abs = redquill_swe_tools.resolve_path(cwd, files[i])
+                buf.push_str("UNTRACKED:")
+                buf.push_str(files[i])
+                buf.push_byte('\n')
+                let content_opt: Option<str> = try std.sys.Fs.read_text(abs)
+                if content_opt is .Some(content) {
+                    buf.push_str(content)
+                }
+                buf.push_byte('\n')
+            }
+        }
+    } else {
+        let sorted: Vec<str> = []
+        for i in 0..edited_files.len() {
+            sorted.push(edited_files[i].clone())
+        }
+        sort_strings(mut sorted)
+        for i in 0..sorted.len() {
+            if i > 0 && sorted[i] == sorted[i - 1] { continue }
+            let abs = redquill_swe_tools.resolve_path(cwd, sorted[i])
+            buf.push_str("FILE:")
+            buf.push_str(sorted[i])
+            buf.push_byte('\n')
+            let content_opt: Option<str> = try std.sys.Fs.read_text(abs)
+            if content_opt is .Some(content) {
+                buf.push_str(content)
+            }
+            buf.push_byte('\n')
+        }
+    }
+    redquill_swe_core.fnv1a_hex(buf.to_str() ?? "")
+}
+
+pub fn prepare_retry_workspace(workspace_root: str) -> Result<GitWorkspaceSnapshot, str> needs { std.sys.Process } {
+    if !is_git_repo(workspace_root) {
+        return .Err("--retry > 1 requires a git repository workspace; '${workspace_root}' is not a git worktree. Initialize git or use --retry 1.")
+    }
+    let head_sha = match run_git_cmd(workspace_root, ["rev-parse", "--verify", "HEAD"]) {
+        .Ok((0, stdout, _)) => stdout.trim()
+        .Ok((_, _, stderr)) => return .Err("--retry > 1 requires at least one commit (HEAD) in '${workspace_root}': ${stderr.trim()}")
+        .Err(e) => return .Err(e)
+    }
+    let status_out = match run_git_cmd(workspace_root, ["status", "--porcelain", "--untracked-files=all"]) {
+        .Ok((0, stdout, _)) => stdout
+        .Ok((code, _, stderr)) => return .Err("git status failed with exit ${code} in '${workspace_root}': ${stderr.trim()}")
+        .Err(e) => return .Err(e)
+    }
+    let (lines, _) = redquill_swe_core.split_lines_exact(status_out)
+    let dirty: Vec<str> = []
+    for i in 0..lines.len() {
+        if !lines[i].is_empty() && !porcelain_path_is_internal(lines[i]) {
+            dirty.push(lines[i].clone())
+        }
+    }
+    if !dirty.is_empty() {
+        let sample = dirty[0].trim()
+        return .Err("--retry > 1 refused: git worktree '${workspace_root}' has ${dirty.len()} uncommitted/untracked path(s) (e.g. '${sample}'). Commit or stash existing changes first.")
+    }
+    .Ok(GitWorkspaceSnapshot { root: workspace_root.clone(), head_sha })
+}
+
+pub fn rollback_git_workspace(snap: GitWorkspaceSnapshot) -> Result<(), str> needs { std.sys.Process } {
+    match run_git_cmd(snap.root, ["reset", "--hard", snap.head_sha.clone()]) {
+        .Ok((0, _, _)) => {}
+        .Ok((code, _, stderr)) => return .Err("git reset --hard failed (exit ${code}): ${stderr.trim()}")
+        .Err(e) => return .Err(e)
+    }
+    match run_git_cmd(snap.root, ["clean", "-fd", "-e", ".redquill-swe"]) {
+        .Ok((0, _, _)) => {}
+        .Ok((code, _, stderr)) => return .Err("git clean -fd failed (exit ${code}): ${stderr.trim()}")
+        .Err(e) => return .Err(e)
+    }
+    .Ok(())
+}

@@ -44,6 +44,9 @@ test "parse_cli accepts flags before and after task" {
         "--edit-mode"
         "str_replace"
         "--json"
+        "--reset-kv"
+        "--retry"
+        "3"
         "--cwd"
         "/tmp/ws"
         "fix the bug"
@@ -60,10 +63,14 @@ test "parse_cli accepts flags before and after task" {
             assert config.max_ctx == 32768
             assert config.edit_mode is .StrReplace
             assert config.json_output
+            assert config.reset_kv
+            assert config.retry == 3
             assert config.cwd == "/tmp/ws"
         }
         _ => assert false
     }
+    let bad_retry = try parse_cli(["run", "--retry", "0", "task"])
+    assert bad_retry.is_err()
 }
 
 test "trace sink writes both jsonl and sqlite via bsqlite" {
@@ -80,8 +87,11 @@ test "trace sink writes both jsonl and sqlite via bsqlite" {
         })
         sink.record_event(.TurnEnd {
             metrics: redquill_swe_core.TurnMetrics {
+                attempt: 2
                 turn: 1
                 epoch: 1
+                context_tokens: 480
+                context_exact: true
                 prompt_tokens: 500
                 cached_tokens: 450
                 completion_tokens: 40
@@ -98,6 +108,7 @@ test "trace sink writes both jsonl and sqlite via bsqlite" {
             edit_mode: .Hashline
             effort: 0.7
             outcome: .Completed
+            attempts: 2
             turns: 1
             epochs: 1
             prompt_tokens: 500
@@ -114,9 +125,9 @@ test "trace sink writes both jsonl and sqlite via bsqlite" {
         assert std.sys.Fs.exists(sink.db_path)?
         let db = bsqlite.Database.open(sink.db_path)?
         defer db.close()
-        let rows = db.query("SELECT run_id, cached_tokens, edit_ok, outcome FROM runs")?
+        let rows = db.query("SELECT run_id, attempts, cached_tokens, edit_ok, outcome FROM runs")?
         assert rows.len() == 1
-        let turn_rows = db.query("SELECT turn, cached_tokens FROM turns")?
+        let turn_rows = db.query("SELECT attempt, turn, context_tokens, context_exact, cached_tokens FROM turns")?
         assert turn_rows.len() == 1
     }
 }
@@ -169,5 +180,97 @@ test "parse_cli parses acp and web subcommand options" {
             assert config.edit_mode is .StrReplace
         }
         _ => assert false
+    }
+}
+
+test "tokenize and kv reset endpoint parsing and json codec" {
+    let t1 = parse_api_endpoint("http://127.0.0.1:8080/v1", "/tokenize")?
+    assert t1.path == "/v1/tokenize"
+    let t2 = parse_api_endpoint("http://127.0.0.1:8080/v1/", "/kv/reset")?
+    assert t2.path == "/v1/kv/reset"
+    let t3 = parse_api_endpoint("http://127.0.0.1:8080/v1/chat/completions", "/tokenize")?
+    assert t3.path == "/v1/tokenize"
+    let t4 = parse_api_endpoint("http://127.0.0.1:8080", "/tokenize")?
+    assert t4.path == "/tokenize"
+
+    let req = encode_tokenize_request_json("hello \"world\"")
+    let parsed_req = std.json.Value.parse(req)?
+    assert (parsed_req.get("text")?.as_str() ?? "") == "hello \"world\""
+    assert !(parsed_req.get("parse_special")?.as_bool() ?? true)
+
+    assert parse_tokenize_response_json("{\"count\":42,\"tokens\":[1,2,3]}") is .Some(42)
+    assert parse_tokenize_response_json("{\"tokens\":[10,20,30,40]}") is .Some(4)
+    assert parse_tokenize_response_json("{}") is .None
+    assert parse_tokenize_response_json("not json") is .None
+}
+
+test "tokenize_text and reset_kv_cache handle 200 exact and 404/405 fallback over loopback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+        scope {
+            let srv = fork {
+                for step in 0..4 {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let req_buf = std.bytes.Bytes.with_capacity(1024)
+                    let _ = try std.sys.Net.recv(cfd, mut req_buf)
+                    let resp = match step {
+                        0 => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"count\":17,\"tokens\":[1,2,3,4]}"
+                        1 => "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+                        2 => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                        _ => "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 10\r\nConnection: close\r\n\r\nno support"
+                    }
+                    let _ = try std.sys.Net.send(cfd, resp)
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+            let r0 = try tokenize_text(base_url, "exact test")
+            let r1 = try tokenize_text(base_url, "fallback test")
+            let k0 = try reset_kv_cache(base_url)
+            let k1 = try reset_kv_cache(base_url)
+            std.tasks.Task.join_ok(move srv)
+            assert r0 is .Ok(.Exact { count: 17 })
+            assert r1 is .Ok(.Unsupported)
+            assert k0 is .Ok(.Reset)
+            assert k1 is .Ok(.Unsupported)
+        }
+    }
+}
+
+test "retry workspace enforces clean git worktree and rolls back tracked and untracked changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_retry_ws")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        assert prepare_retry_workspace(root).is_err()
+
+        let init_cmd = std.sys.command("bash")
+        std.sys.arg(mut init_cmd, "-c")
+        std.sys.arg(mut init_cmd, "git init -q && git config user.email test@example.com && git config user.name test && printf 'v1\n' > app.txt && git add app.txt && git commit -qm init")
+        std.sys.in_dir(mut init_cmd, root)
+        let _ = std.sys.Process.run_status(init_cmd)?
+
+        std.sys.Fs.make_dir_all(std.path.join(root, ".redquill-swe/traces"))?
+        std.sys.write_text(std.path.join(root, ".redquill-swe/traces/run.jsonl"), "{}\n")?
+
+        let snap_res = prepare_retry_workspace(root)
+        assert snap_res.is_ok()
+        let .Ok(snap) = snap_res else { return }
+
+        let fp0 = workspace_fingerprint(root, ["app.txt"])
+        std.sys.write_text(std.path.join(root, "app.txt"), "broken\n")?
+        std.sys.write_text(std.path.join(root, "stray.txt"), "untracked\n")?
+        let fp1 = workspace_fingerprint(root, ["app.txt", "stray.txt"])
+        assert fp0 != fp1
+        assert prepare_retry_workspace(root).is_err()
+
+        let rb = rollback_git_workspace(snap)
+        assert rb.is_ok()
+        assert (std.sys.Fs.read_text(std.path.join(root, "app.txt"))?) == "v1\n"
+        assert !(std.sys.Fs.exists(std.path.join(root, "stray.txt"))?)
+        assert std.sys.Fs.exists(std.path.join(root, ".redquill-swe/traces/run.jsonl"))?
     }
 }

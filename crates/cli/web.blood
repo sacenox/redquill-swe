@@ -133,6 +133,8 @@ pub struct WebSessionSummary {
     pub cached_tokens: u64
     pub completion_tokens: u64
     pub last_prompt_tokens: u64
+    pub context_tokens: u64
+    pub context_exact: bool
     pub prefill_ms: f64
     pub decode_ms: f64
     pub edit_ok: u64
@@ -212,6 +214,8 @@ pub fn encode_web_summary_json(s: WebSessionSummary) -> str {
     push_web_kv_u64(mut out, "cached_tokens", s.cached_tokens, true)
     push_web_kv_u64(mut out, "completion_tokens", s.completion_tokens, true)
     push_web_kv_u64(mut out, "last_prompt_tokens", s.last_prompt_tokens, true)
+    push_web_kv_u64(mut out, "context_tokens", s.context_tokens, true)
+    push_web_kv_bool(mut out, "context_exact", s.context_exact, true)
     push_web_kv_f64(mut out, "prefill_ms", s.prefill_ms, true)
     push_web_kv_f64(mut out, "decode_ms", s.decode_ms, true)
     push_web_kv_u64(mut out, "edit_ok", s.edit_ok, true)
@@ -342,6 +346,8 @@ pub fn web_create_session(mut state: WebState, body: str) -> Result<str, str> ne
         cached_tokens: 0
         completion_tokens: 0
         last_prompt_tokens: 0
+        context_tokens: 0
+        context_exact: false
         prefill_ms: 0.0
         decode_ms: 0.0
         edit_ok: 0
@@ -593,6 +599,11 @@ priv fn handle_prompt_sse(
             if st.slots.remove(id) is .Some(slot) {
                 slot.summary.events.push(ev_json.clone())
                 match ev {
+                    .TurnStart { epoch, context_tokens, context_exact, .. } => {
+                        slot.summary.epochs = epoch
+                        slot.summary.context_tokens = context_tokens
+                        slot.summary.context_exact = context_exact
+                    }
                     .EpochCompacted { epoch, .. } => {
                         slot.summary.epochs = epoch
                     }
@@ -603,6 +614,10 @@ priv fn handle_prompt_sse(
                         slot.summary.cached_tokens += tm.cached_tokens
                         slot.summary.completion_tokens += tm.completion_tokens
                         slot.summary.last_prompt_tokens = tm.prompt_tokens
+                        if tm.context_tokens > 0 {
+                            slot.summary.context_tokens = tm.context_tokens
+                            slot.summary.context_exact = tm.context_exact
+                        }
                         slot.summary.prefill_ms += tm.prefill_ms
                         slot.summary.decode_ms += tm.decode_ms
                         slot.summary.edit_ok += tm.edit_ok

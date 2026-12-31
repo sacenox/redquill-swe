@@ -448,14 +448,21 @@ pub fn encode_acp_event_update(
         }
         .TurnEnd { metrics } => {
             let pct = cache_hit_pct(metrics.prompt_tokens, metrics.cached_tokens)
+            let used_ctx = if metrics.context_tokens > 0 { metrics.context_tokens } else { metrics.prompt_tokens }
             u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":")
-            u.push_u64(metrics.prompt_tokens)
+            u.push_u64(used_ctx)
             u.push_str(",\"size\":")
             u.push_u64(max_ctx)
-            u.push_str(",\"_meta\":{\"turn\":")
+            u.push_str(",\"_meta\":{\"attempt\":")
+            u.push_u64(metrics.attempt)
+            u.push_str(",\"turn\":")
             u.push_u64(metrics.turn)
             u.push_str(",\"epoch\":")
             u.push_u64(metrics.epoch)
+            u.push_str(",\"context_tokens\":")
+            u.push_u64(metrics.context_tokens)
+            u.push_str(",\"context_exact\":")
+            u.push_str(if metrics.context_exact { "true" } else { "false" })
             u.push_str(",\"prompt_tokens\":")
             u.push_u64(metrics.prompt_tokens)
             u.push_str(",\"cached_tokens\":")
