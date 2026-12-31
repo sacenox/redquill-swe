@@ -1,0 +1,122 @@
+namespace redquill_swe
+
+test "parse_endpoint normalizes base urls and rejects unsupported schemes" {
+    let ep1 = parse_endpoint("http://127.0.0.1:8080/v1")?
+    assert ep1.host == "127.0.0.1"
+    assert ep1.port == 8080u16
+    assert ep1.path == "/v1/chat/completions"
+    let ep2 = parse_endpoint("http://localhost:9000/v1/")?
+    assert ep2.host == "localhost"
+    assert ep2.port == 9000u16
+    assert ep2.path == "/v1/chat/completions"
+    let ep3 = parse_endpoint("http://127.0.0.1:8080")?
+    assert ep3.path == "/chat/completions"
+    let bad = try parse_endpoint("https://example.com/v1")
+    assert bad.is_err()
+}
+
+test "chunk decoder handles split HTTP chunked frames" {
+    let dec = chunk_decoder_new()
+    let out = std.bytes.Bytes.new()
+    chunk_decoder_push(mut dec, "5\r\nhel", mut out)?
+    chunk_decoder_push(mut dec, "lo\r\n6\r\n world\r\n0\r\n\r\n", mut out)?
+    assert dec.done
+    assert (out.to_str() ?? "") == "hello world"
+}
+
+test "parse_cli accepts flags before and after task" {
+    let a1 = parse_cli([
+        "run"
+        "--base-url"
+        "http://127.0.0.1:9999/v1"
+        "--model"
+        "Inkling-2-Mini"
+        "--effort"
+        "0.9"
+        "--temp"
+        "0"
+        "--seed"
+        "42"
+        "--max-turns"
+        "12"
+        "--max-ctx"
+        "32768"
+        "--edit-mode"
+        "str_replace"
+        "--json"
+        "--cwd"
+        "/tmp/ws"
+        "fix the bug"
+    ])?
+    match a1 {
+        .Run { config } => {
+            assert config.task == "fix the bug"
+            assert config.base_url == "http://127.0.0.1:9999/v1"
+            assert config.model == "Inkling-2-Mini"
+            assert config.effort > 0.89 && config.effort < 0.91
+            assert config.temperature < 0.01
+            assert config.seed is .Some(42)
+            assert config.max_turns == 12
+            assert config.max_ctx == 32768
+            assert config.edit_mode is .StrReplace
+            assert config.json_output
+            assert config.cwd == "/tmp/ws"
+        }
+        _ => assert false
+    }
+}
+
+test "trace sink writes both jsonl and sqlite via bsqlite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_trace")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sink = TraceSink.new(tmp.path(), "run_test_1")
+        sink.record_event(.RunStart {
+            run_id: "run_test_1"
+            model: "Inkling-2-Mini"
+            edit_mode: "hashline"
+            effort: 0.7
+            cwd: tmp.path()
+        })
+        sink.record_event(.TurnEnd {
+            metrics: redquill_swe_core.TurnMetrics {
+                turn: 1
+                epoch: 1
+                prompt_tokens: 500
+                cached_tokens: 450
+                completion_tokens: 40
+                prefill_ms: 14.5
+                decode_ms: 22.0
+                tool_calls: 1
+                edit_ok: 1
+                finish_reason: "tool_calls"
+            }
+        })
+        let metrics = redquill_swe_core.RunMetrics {
+            run_id: "run_test_1"
+            model: "Inkling-2-Mini"
+            edit_mode: .Hashline
+            effort: 0.7
+            outcome: .Completed
+            turns: 1
+            epochs: 1
+            prompt_tokens: 500
+            cached_tokens: 450
+            completion_tokens: 40
+            prefill_ms: 14.5
+            decode_ms: 22.0
+            edit_ok: 1
+            elapsed_ms: 100
+            final_text: "done"
+        }
+        sink.flush(metrics)?
+        assert std.sys.Fs.exists(sink.jsonl_path)?
+        assert std.sys.Fs.exists(sink.db_path)?
+        let db = bsqlite.Database.open(sink.db_path)?
+        defer db.close()
+        let rows = db.query("SELECT run_id, cached_tokens, edit_ok, outcome FROM runs")?
+        assert rows.len() == 1
+        let turn_rows = db.query("SELECT turn, cached_tokens FROM turns")?
+        assert turn_rows.len() == 1
+    }
+}

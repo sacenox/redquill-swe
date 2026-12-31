@@ -1,0 +1,361 @@
+namespace redquill_swe
+
+pub struct HttpError {
+    pub message: str
+}
+
+pub struct Endpoint {
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+pub struct StreamOutcome {
+    pub turn: redquill_swe_core.AssistantTurn
+    pub thinking_aborted: bool = false
+    pub abort_reason: str = ""
+    pub elapsed_ms: u64 = 0
+}
+
+pub fn parse_endpoint(base_url: str) -> Endpoint fails { HttpError } {
+    let parsed = std.url.parse(base_url) catch {
+        std.Malformed { at } => fail HttpError { message: "invalid --base-url '${base_url}' at byte ${at}" }
+    }
+    if parsed.scheme != "http" {
+        fail HttpError { message: "unsupported URL scheme '${parsed.scheme}' in '${base_url}'; expected http://" }
+    }
+    if parsed.host.is_empty() {
+        fail HttpError { message: "missing host in --base-url '${base_url}'" }
+    }
+    let port = parsed.port ?? 80u16
+    let raw_path = parsed.path
+    let trimmed = if raw_path.ends_with("/") && raw_path.len() > 1 {
+        let v: view str = raw_path[0..raw_path.len() - 1]
+        v.to_owned()
+    } else {
+        raw_path
+    }
+    let full_path = if trimmed.is_empty() || trimmed == "/" {
+        "/chat/completions"
+    } else if trimmed.ends_with("/chat/completions") {
+        trimmed
+    } else {
+        "${trimmed}/chat/completions"
+    }
+    Endpoint { host: parsed.host, port, path: full_path }
+}
+
+priv fn connect_endpoint(ep: Endpoint) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { HttpError } {
+    let addr_res = try std.sys.SocketAddr.parse_ip(ep.host, ep.port)
+    let addr = match addr_res {
+        .Ok(a) => a
+        .Err(_) => {
+            let addrs = std.sys.Dns.resolve(ep.host) catch {
+                std.sys.DnsError.InvalidHost { host } => fail HttpError { message: "invalid host '${host}'" }
+                std.sys.DnsError.NotFound { host } => fail HttpError { message: "host not found: '${host}'" }
+                std.sys.DnsError.TemporaryFailure { host } => fail HttpError { message: "DNS temporary failure for '${host}'" }
+                std.sys.DnsError.ServerFailure { host } => fail HttpError { message: "DNS server failure for '${host}'" }
+                std.sys.DnsError.OutOfMemory { host } => fail HttpError { message: "DNS out of memory for '${host}'" }
+                std.sys.DnsError.Platform { host, code } => fail HttpError { message: "DNS error ${code} for '${host}'" }
+            }
+            if addrs.is_empty() {
+                fail HttpError { message: "DNS returned no addresses for '${ep.host}'" }
+            }
+            std.sys.SocketAddr.parse_ip(addrs[0], ep.port) catch {
+                std.Malformed { .. } => fail HttpError { message: "invalid resolved IP '${addrs[0]}' for '${ep.host}'" }
+            }
+        }
+    }
+    std.sys.Net.connect(addr, .None) catch {
+        std.sys.IoError { .. } => fail HttpError { message: "failed to connect to ${ep.host}:${ep.port}" }
+    }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    for i in 0..(buf.len() - 3) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct ResponseMeta {
+    status: u16
+    chunked: bool
+    is_sse: bool
+}
+
+priv fn parse_response_meta(header_text: str) -> ResponseMeta fails { HttpError } {
+    let (lines, _) = redquill_swe_core.split_lines_exact(header_text)
+    if lines.is_empty() {
+        fail HttpError { message: "empty HTTP response" }
+    }
+    let status_line = lines[0]
+    let sp1 = status_line.find(" ") catch {
+        NotFound => fail HttpError { message: "malformed HTTP status line '${status_line}'" }
+    }
+    let after1: view str = status_line[sp1 + 1..]
+    let rest1 = after1.to_owned().trim()
+    let sp2 = rest1.find(" ") catch { NotFound => rest1.len() }
+    let code_v: view str = rest1[0..sp2]
+    let status_u64 = std.num.parse_u64(code_v.to_owned()) catch {
+        std.Malformed { .. } => fail HttpError { message: "invalid HTTP status code in '${status_line}'" }
+        std.Overflow => fail HttpError { message: "HTTP status code overflow in '${status_line}'" }
+    }
+    let chunked = false
+    let is_sse = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") catch { NotFound => continue }
+        let k_v: view str = line[0..colon]
+        let val_v: view str = line[colon + 1..]
+        let key = std.text.ascii_lower_str(k_v.to_owned().trim())
+        let val = std.text.ascii_lower_str(val_v.to_owned().trim())
+        if key == "transfer-encoding" && val.contains("chunked") {
+            chunked = true
+        }
+        if key == "content-type" && val.contains("text/event-stream") {
+            is_sse = true
+        }
+    }
+    ResponseMeta { status: status_u64.to_u16(), chunked, is_sse }
+}
+
+priv fn parse_hex_u64(raw: str) -> Option<u64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let end = trimmed.find(";") catch { NotFound => trimmed.len() }
+    let hex_v: view str = trimmed[0..end]
+    let hex = hex_v.to_owned().trim()
+    if hex.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..hex.len() {
+        let b = hex.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        acc = acc * 16 + digit
+    }
+    .Some(acc)
+}
+
+priv fn find_crlf(buf: [u8], from: u64) -> Option<u64> {
+    if buf.len() < from + 2 { return .None }
+    for i in from..(buf.len() - 1) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv struct ChunkDecoder {
+    buf: std.bytes.Bytes
+    remaining: u64
+    need_crlf: bool
+    done: bool
+}
+
+priv fn chunk_decoder_new() -> ChunkDecoder {
+    ChunkDecoder {
+        buf: std.bytes.Bytes.with_capacity(1024)
+        remaining: 0
+        need_crlf: false
+        done: false
+    }
+}
+
+priv fn consume_prefix(mut b: std.bytes.Bytes, count: u64) {
+    if count == 0 { return }
+    let raw = b.view_of()
+    if count >= raw.len() {
+        b.clear()
+        return
+    }
+    let next = std.bytes.Bytes.with_capacity(raw.len() - count)
+    next.push_bytes(raw[count..])
+    b = next
+}
+
+priv fn chunk_decoder_push(mut dec: ChunkDecoder, input: [u8], mut out: std.bytes.Bytes) fails { HttpError } {
+    dec.buf.push_bytes(input)
+    loop {
+        if dec.done { break }
+        if dec.need_crlf {
+            let raw = dec.buf.view_of()
+            if raw.len() < 2 { break }
+            consume_prefix(mut dec.buf, 2)
+            dec.need_crlf = false
+            continue
+        }
+        if dec.remaining > 0 {
+            let raw = dec.buf.view_of()
+            if raw.is_empty() { break }
+            let take = if raw.len() < dec.remaining { raw.len() } else { dec.remaining }
+            out.push_bytes(raw[0..take])
+            dec.remaining -= take
+            consume_prefix(mut dec.buf, take)
+            if dec.remaining == 0 {
+                dec.need_crlf = true
+            }
+            continue
+        }
+        let raw = dec.buf.view_of()
+        let .Some(eol) = find_crlf(raw, 0) else { break }
+        let line_bytes = raw[0..eol]
+        let line_str = std.text.from_utf8_slice(line_bytes) catch {
+            std.Malformed { .. } => fail HttpError { message: "invalid UTF-8 in chunk size header" }
+        }
+        let .Some(chunk_len) = parse_hex_u64(line_str) else {
+            fail HttpError { message: "invalid chunk size '${line_str}'" }
+        }
+        consume_prefix(mut dec.buf, eol + 2)
+        if chunk_len == 0 {
+            dec.done = true
+            break
+        }
+        dec.remaining = chunk_len
+    }
+}
+
+priv fn feed_stream_bytes(
+    mut parser: redquill_swe_core.SseStreamParser,
+    data: [u8],
+    on_delta: redquill_swe_core.SseDeltaEvent -> redquill_swe_core.ThinkingVerdict,
+) -> Option<str> fails { HttpError } {
+    if data.is_empty() { return .None }
+    let evs = parser.feed_bytes(data) catch {
+        std.json.Bad { at, .. } => fail HttpError { message: "malformed JSON in SSE event at byte ${at}" }
+    }
+    for i in 0..evs.len() {
+        let verdict = on_delta(evs[i])
+        if verdict is .Abort { reason } {
+            return .Some(reason)
+        }
+    }
+    .None
+}
+
+pub fn stream_chat_completion(
+    base_url: str,
+    req_json: str,
+    on_delta: redquill_swe_core.SseDeltaEvent -> redquill_swe_core.ThinkingVerdict,
+) -> StreamOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Net } fails { HttpError } {
+    let t0 = std.sys.Clock.now()
+    let ep = parse_endpoint(base_url)?
+    let fd = connect_endpoint(ep)?
+    defer std.sys.Net.close_quiet(move fd)
+    let wire = std.bytes.Bytes.with_capacity(req_json.len() + 256)
+    wire.push_str("POST ")
+    wire.push_str(ep.path)
+    wire.push_str(" HTTP/1.1\r\nHost: ")
+    wire.push_str(ep.host)
+    wire.push_byte(':')
+    wire.push_u64(ep.port.to_u64())
+    wire.push_str("\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nConnection: close\r\nContent-Length: ")
+    wire.push_u64(req_json.len())
+    wire.push_str("\r\n\r\n")
+    wire.push_str(req_json)
+    std.sys.Net.send(fd, wire) catch {
+        std.sys.IoError { .. } => fail HttpError { message: "failed to send HTTP request to ${ep.host}:${ep.port}" }
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: u64 = 0
+    loop {
+        let raw = rx.view_of()
+        if find_header_end(raw) is .Some(end_idx) {
+            hdr_end = end_idx
+            break
+        }
+        let n = std.sys.Net.recv(fd, mut rx) catch {
+            std.sys.IoError { .. } => fail HttpError { message: "failed reading HTTP response headers" }
+        }
+        if n == 0 {
+            fail HttpError { message: "connection closed before HTTP headers completed" }
+        }
+    }
+    let hdr_text = std.text.from_utf8_slice(rx.view_of()[0..hdr_end]) catch {
+        std.Malformed { .. } => fail HttpError { message: "HTTP response headers are not valid UTF-8" }
+    }
+    let meta = parse_response_meta(hdr_text)?
+    let initial_body = std.bytes.Bytes.with_capacity(rx.len() - hdr_end)
+    initial_body.push_bytes(rx.view_of()[hdr_end..])
+    if meta.status < 200u16 || meta.status >= 300u16 {
+        let err_buf = initial_body
+        let chunk = std.bytes.Bytes.with_capacity(2048)
+        while err_buf.len() < 4096 {
+            chunk.clear()
+            let n = std.sys.Net.recv(fd, mut chunk) catch {
+                std.sys.IoError { .. } => break
+            }
+            if n == 0 { break }
+            err_buf.push_bytes(chunk)
+        }
+        let snippet = err_buf.to_str() ?? ""
+        fail HttpError { message: "HTTP ${meta.status} from ${base_url}: ${snippet.trim()}" }
+    }
+    let parser = redquill_swe_core.SseStreamParser.new()
+    let dec = chunk_decoder_new()
+    let decoded = std.bytes.Bytes.with_capacity(4096)
+    let non_sse_body = std.bytes.Bytes.with_capacity(4096)
+    let aborted = false
+    let abort_reason = ""
+    if meta.chunked {
+        chunk_decoder_push(mut dec, initial_body, mut decoded)?
+    } else {
+        decoded.push_bytes(initial_body)
+    }
+    if meta.is_sse {
+        if feed_stream_bytes(mut parser, decoded, on_delta)? is .Some(reason) {
+            aborted = true
+            abort_reason = reason
+        }
+    } else {
+        non_sse_body.push_bytes(decoded)
+    }
+    let recv_buf = std.bytes.Bytes.with_capacity(4096)
+    while !aborted && !(meta.is_sse && parser.is_done()) && !(meta.chunked && dec.done) {
+        recv_buf.clear()
+        let n = std.sys.Net.recv(fd, mut recv_buf) catch {
+            std.sys.IoError { .. } => fail HttpError { message: "socket read failed while streaming response" }
+        }
+        if n == 0 { break }
+        decoded.clear()
+        if meta.chunked {
+            chunk_decoder_push(mut dec, recv_buf, mut decoded)?
+        } else {
+            decoded.push_bytes(recv_buf)
+        }
+        if meta.is_sse {
+            if feed_stream_bytes(mut parser, decoded, on_delta)? is .Some(reason) {
+                aborted = true
+                abort_reason = reason
+            }
+        } else {
+            non_sse_body.push_bytes(decoded)
+        }
+    }
+    let turn = if meta.is_sse {
+        parser.finish() catch {
+            std.json.Bad { at, .. } => fail HttpError { message: "malformed trailing SSE JSON at byte ${at}" }
+        }
+    } else {
+        let body_str = non_sse_body.to_str() catch {
+            std.Malformed { .. } => fail HttpError { message: "non-streaming JSON body is not valid UTF-8" }
+        }
+        redquill_swe_core.parse_non_streaming_response(body_str) catch {
+            std.json.Bad { at, .. } => fail HttpError { message: "malformed JSON completion body at byte ${at}" }
+        }
+    }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    StreamOutcome { turn, thinking_aborted: aborted, abort_reason, elapsed_ms }
+}

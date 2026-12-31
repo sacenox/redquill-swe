@@ -1,8 +1,204 @@
 namespace redquill_swe
 
+priv enum CliAction {
+    Help
+    Version
+    Run { config: redquill_swe_core.RunConfig }
+}
+
+priv struct CliError {
+    message: str
+}
+
+priv fn usage_text() -> str {
+    """
+    redquill-swe ${redquill_swe_core.VERSION}
+
+    Usage:
+      redquill-swe run <task> [options]
+
+    Options:
+      --base-url URL              OpenAI-compatible API base URL (default: http://127.0.0.1:8080/v1)
+      --model ID                  Model ID (default: Inkling-2-Mini)
+      --effort NUM                Fixed session reasoning_effort (default: 0.7)
+      --temp F                    Sampling temperature (default: 1.0)
+      --seed N                    Optional deterministic RNG seed
+      --max-turns N               Maximum agent turns (default: 40)
+      --max-ctx N                 Context window budget in tokens (default: 65536)
+      --edit-mode MODE            Edit mode: hashline | str_replace (default: hashline)
+      --json                      Stream typed AgentEvent JSONL to stdout
+      --cwd DIR                   Workspace directory (default: .)
+      -h, --help                  Show this help message
+      --version                   Print version
+    """
+}
+
+priv fn next_arg(args: Vec<str>, idx: u64, flag: str) -> str fails { CliError } {
+    if idx + 1 >= args.len() {
+        fail CliError { message: "missing value for ${flag}" }
+    }
+    args[idx + 1].clone()
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliAction fails { CliError } {
+    if args.is_empty() { return .Help }
+    if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        return .Help
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        return .Version
+    }
+    if args[0] != "run" {
+        fail CliError { message: "unknown command '${args[0]}'; expected 'run'" }
+    }
+    let cfg = redquill_swe_core.RunConfig { task: "" }
+    let task_parts: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            return .Help
+        } else if a == "--base-url" {
+            cfg.base_url = next_arg(args, i, a)?
+            i += 2
+        } else if a == "--model" {
+            cfg.model = next_arg(args, i, a)?
+            i += 2
+        } else if a == "--effort" {
+            let v = next_arg(args, i, a)?
+            cfg.effort = std.num.parse_f64(v) catch {
+                std.Malformed { .. } => fail CliError { message: "invalid --effort value '${v}'" }
+            }
+            i += 2
+        } else if a == "--temp" {
+            let v = next_arg(args, i, a)?
+            cfg.temperature = std.num.parse_f64(v) catch {
+                std.Malformed { .. } => fail CliError { message: "invalid --temp value '${v}'" }
+            }
+            i += 2
+        } else if a == "--seed" {
+            let v = next_arg(args, i, a)?
+            let parsed = std.num.parse_i64(v) catch {
+                std.Malformed { .. } => fail CliError { message: "invalid --seed value '${v}'" }
+                std.Overflow => fail CliError { message: "overflow in --seed value '${v}'" }
+            }
+            cfg.seed = .Some(parsed)
+            i += 2
+        } else if a == "--max-turns" {
+            let v = next_arg(args, i, a)?
+            let parsed = std.num.parse_u64(v) catch {
+                std.Malformed { .. } => fail CliError { message: "invalid --max-turns value '${v}'" }
+                std.Overflow => fail CliError { message: "overflow in --max-turns value '${v}'" }
+            }
+            if parsed == 0 {
+                fail CliError { message: "--max-turns must be >= 1" }
+            }
+            cfg.max_turns = parsed
+            i += 2
+        } else if a == "--max-ctx" {
+            let v = next_arg(args, i, a)?
+            let parsed = std.num.parse_u64(v) catch {
+                std.Malformed { .. } => fail CliError { message: "invalid --max-ctx value '${v}'" }
+                std.Overflow => fail CliError { message: "overflow in --max-ctx value '${v}'" }
+            }
+            if parsed < 512 {
+                fail CliError { message: "--max-ctx must be >= 512" }
+            }
+            cfg.max_ctx = parsed
+            i += 2
+        } else if a == "--edit-mode" {
+            let v = next_arg(args, i, a)?
+            let .Some(mode) = redquill_swe_core.EditMode.parse(v) else {
+                fail CliError { message: "invalid --edit-mode '${v}'; expected hashline or str_replace" }
+            }
+            cfg.edit_mode = mode
+            i += 2
+        } else if a == "--json" {
+            cfg.json_output = true
+            i += 1
+        } else if a == "--cwd" {
+            cfg.cwd = next_arg(args, i, a)?
+            i += 2
+        } else if a.starts_with("-") {
+            fail CliError { message: "unknown flag '${a}'" }
+        } else {
+            task_parts.push(a.clone())
+            i += 1
+        }
+    }
+    if task_parts.is_empty() {
+        fail CliError { message: "missing <task> operand for 'run'" }
+    }
+    cfg.task = std.text.join(task_parts, " ")
+    .Run { config: cfg }
+}
+
+priv fn make_run_id() -> str needs { std.sys.Clock, std.sys.Process } {
+    let ts = std.sys.Clock.now()
+    let pid = std.sys.Process.pid()
+    "run_${ts}_${pid}"
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let res = try std.sys.Stdio.write_out("${line}\n")
+    if res is .Err(e) {
+        std.sys.Stdio.eprintln("stdout write error: ${e.path}")
+    }
+}
+
+priv fn print_human_summary(m: redquill_swe_core.RunMetrics, trace_path: str) needs { std.sys.Stdio } {
+    if !m.final_text.is_empty() {
+        write_stdout_line(m.final_text)
+    }
+    let cache_pct: u64 = if m.prompt_tokens > 0 { (m.cached_tokens * 100) / m.prompt_tokens } else { 0 }
+    write_stdout_line(
+        "[redquill-swe] outcome=${m.outcome.as_str()} turns=${m.turns} epochs=${m.epochs} prompt=${m.prompt_tokens} cached=${m.cached_tokens} (${cache_pct}%) completion=${m.completion_tokens} edits=${m.edit_ok}/${m.edit_ok + m.edit_fail} tool_errors=${m.tool_errors} elapsed_ms=${m.elapsed_ms} trace=${trace_path}",
+    )
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let _ = try std.sys.Stdio.write_out("${redquill_swe_tools.tools_version()}\n")
-        0
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let action = parse_cli(args) catch {
+            CliError { message } => {
+                std.sys.Stdio.eprintln("error: ${message}")
+                std.sys.Stdio.eprintln(usage_text())
+                return 2
+            }
+        }
+        match action {
+            .Help => {
+                write_stdout_line(usage_text())
+                return 0
+            }
+            .Version => {
+                write_stdout_line("redquill-swe ${redquill_swe_core.VERSION}")
+                return 0
+            }
+            .Run { config } => {
+                let run_id = make_run_id()
+                let root = std.path.resolve(config.cwd) catch {
+                    std.sys.IoError { .. } => std.path.normalize(config.cwd)
+                }
+                let json_out = config.json_output
+                let sink = TraceSink.new(root, run_id)
+                let metrics = run_agent(config, run_id) { ev =>
+                    if json_out {
+                        write_stdout_line(redquill_swe_core.encode_event_json(ev))
+                    }
+                    sink.record_event(ev)
+                }
+                sink.flush(metrics) catch {
+                    TraceError { message } => {
+                        std.sys.Stdio.eprintln("trace persistence error: ${message}")
+                        return 1
+                    }
+                }
+                if !json_out {
+                    print_human_summary(metrics, sink.jsonl_path)
+                }
+                if metrics.outcome is .Completed { 0 } else { 1 }
+            }
+        }
     }
 }

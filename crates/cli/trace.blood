@@ -1,0 +1,165 @@
+namespace redquill_swe
+
+pub struct TraceError {
+    pub message: str
+}
+
+pub struct TraceSink {
+    pub jsonl_path: str
+    pub db_path: str
+    lines: Vec<str>
+    turns: Vec<redquill_swe_core.TurnMetrics>
+}
+
+pub fn TraceSink.new(workspace_root: str, run_id: str) -> TraceSink {
+    let dir = std.path.join(workspace_root, ".redquill-swe/traces")
+    TraceSink {
+        jsonl_path: std.path.join(dir, "${run_id}.jsonl")
+        db_path: std.path.join(dir, "traces.db")
+        lines: []
+        turns: []
+    }
+}
+
+pub fn TraceSink.record_event(mut sink: TraceSink, ev: redquill_swe_core.AgentEvent) {
+    sink.lines.push(redquill_swe_core.encode_event_json(ev))
+    if ev is .TurnEnd { metrics } {
+        sink.turns.push(redquill_swe_core.TurnMetrics {
+            turn: metrics.turn
+            epoch: metrics.epoch
+            prompt_tokens: metrics.prompt_tokens
+            cached_tokens: metrics.cached_tokens
+            completion_tokens: metrics.completion_tokens
+            prefill_ms: metrics.prefill_ms
+            decode_ms: metrics.decode_ms
+            tool_calls: metrics.tool_calls
+            tool_errors: metrics.tool_errors
+            edit_ok: metrics.edit_ok
+            edit_fail: metrics.edit_fail
+            thinking_chars: metrics.thinking_chars
+            thinking_aborted: metrics.thinking_aborted
+            finish_reason: metrics.finish_reason.clone()
+        })
+    }
+}
+
+priv fn val_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, turns: Vec<redquill_swe_core.TurnMetrics>) needs { std.sys.Fs } fails { TraceError } {
+    let db = bsqlite.Database.open_rw(db_path) catch {
+        e => fail TraceError { message: "failed to open trace sqlite '${db_path}': ${bsqlite.error_text(e)}" }
+    }
+    defer db.close()
+    let schema_sql = """
+    CREATE TABLE IF NOT EXISTS runs (
+        run_id TEXT PRIMARY KEY,
+        model TEXT NOT NULL,
+        edit_mode TEXT NOT NULL,
+        effort REAL NOT NULL,
+        outcome TEXT NOT NULL,
+        turns INTEGER NOT NULL,
+        epochs INTEGER NOT NULL,
+        prompt_tokens INTEGER NOT NULL,
+        cached_tokens INTEGER NOT NULL,
+        completion_tokens INTEGER NOT NULL,
+        prefill_ms REAL NOT NULL,
+        decode_ms REAL NOT NULL,
+        edit_ok INTEGER NOT NULL,
+        edit_fail INTEGER NOT NULL,
+        tool_errors INTEGER NOT NULL,
+        elapsed_ms INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS turns (
+        run_id TEXT NOT NULL,
+        turn INTEGER NOT NULL,
+        epoch INTEGER NOT NULL,
+        prompt_tokens INTEGER NOT NULL,
+        cached_tokens INTEGER NOT NULL,
+        completion_tokens INTEGER NOT NULL,
+        prefill_ms REAL NOT NULL,
+        decode_ms REAL NOT NULL,
+        tool_calls INTEGER NOT NULL,
+        tool_errors INTEGER NOT NULL,
+        edit_ok INTEGER NOT NULL,
+        edit_fail INTEGER NOT NULL,
+        thinking_chars INTEGER NOT NULL,
+        thinking_aborted INTEGER NOT NULL,
+        finish_reason TEXT NOT NULL
+    );
+    """
+    let _ = db.exec(schema_sql) catch {
+        e => fail TraceError { message: "failed to initialize trace schema: ${bsqlite.error_text(e)}" }
+    }
+    let run_params: Vec<bsqlite.OwnedVal> = [
+        val_text(metrics.run_id)
+        val_text(metrics.model)
+        val_text(metrics.edit_mode.as_str())
+        .Real(metrics.effort)
+        val_text(metrics.outcome.as_str())
+        .Int(metrics.turns.to_i64())
+        .Int(metrics.epochs.to_i64())
+        .Int(metrics.prompt_tokens.to_i64())
+        .Int(metrics.cached_tokens.to_i64())
+        .Int(metrics.completion_tokens.to_i64())
+        .Real(metrics.prefill_ms)
+        .Real(metrics.decode_ms)
+        .Int(metrics.edit_ok.to_i64())
+        .Int(metrics.edit_fail.to_i64())
+        .Int(metrics.tool_errors.to_i64())
+        .Int(metrics.elapsed_ms.to_i64())
+    ]
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO runs (run_id, model, edit_mode, effort, outcome, turns, epochs, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, edit_ok, edit_fail, tool_errors, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        run_params,
+    ) catch {
+        e => fail TraceError { message: "failed to insert run trace row: ${bsqlite.error_text(e)}" }
+    }
+    for i in 0..turns.len() {
+        let t = turns[i]
+        let aborted_i64: i64 = if t.thinking_aborted { 1 } else { 0 }
+        let turn_params: Vec<bsqlite.OwnedVal> = [
+            val_text(metrics.run_id)
+            .Int(t.turn.to_i64())
+            .Int(t.epoch.to_i64())
+            .Int(t.prompt_tokens.to_i64())
+            .Int(t.cached_tokens.to_i64())
+            .Int(t.completion_tokens.to_i64())
+            .Real(t.prefill_ms)
+            .Real(t.decode_ms)
+            .Int(t.tool_calls.to_i64())
+            .Int(t.tool_errors.to_i64())
+            .Int(t.edit_ok.to_i64())
+            .Int(t.edit_fail.to_i64())
+            .Int(t.thinking_chars.to_i64())
+            .Int(aborted_i64)
+            val_text(t.finish_reason)
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO turns (run_id, turn, epoch, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, tool_calls, tool_errors, edit_ok, edit_fail, thinking_chars, thinking_aborted, finish_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            turn_params,
+        ) catch {
+            e => fail TraceError { message: "failed to insert turn trace row: ${bsqlite.error_text(e)}" }
+        }
+    }
+}
+
+pub fn TraceSink.flush(sink: TraceSink, metrics: redquill_swe_core.RunMetrics) needs { std.sys.Fs } fails { TraceError } {
+    let dir_res = try std.path.parent(sink.jsonl_path)
+    if dir_res is .Ok(dir) && !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { path, .. } => fail TraceError { message: "failed to create trace directory '${path}'" }
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(sink.lines.len() * 128)
+    for i in 0..sink.lines.len() {
+        out.push_str(sink.lines[i])
+        out.push_byte('\n')
+    }
+    let text = out.to_str() ?? ""
+    std.sys.write_text(sink.jsonl_path, text) catch {
+        std.sys.IoError { path, .. } => fail TraceError { message: "failed to write trace jsonl '${path}'" }
+    }
+    write_sqlite_trace(sink.db_path, metrics, sink.turns)?
+}
