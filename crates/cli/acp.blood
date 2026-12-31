@@ -59,8 +59,29 @@ priv fn remember_dir(mut state: AcpState, dir: str) {
     state.known_dirs.push(norm)
 }
 
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
 priv fn is_absolute_path(p: str) -> bool {
-    !p.is_empty() && p.byte(0) == '/'
+    !p.is_empty() && p.byte(0) == '/' && !has_nul_byte(p)
+}
+
+priv fn validate_existing_dir_cwd(cwd: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !is_absolute_path(cwd) {
+        return .Err("invalid 'cwd': must be an absolute path without NUL bytes")
+    }
+    let st = std.sys.Fs.stat(cwd) catch {
+        std.sys.IoError { .. } => return .Err("invalid 'cwd': directory '${cwd}' does not exist or is not accessible")
+    }
+    if st.kind is .Dir {
+        .Ok(())
+    } else {
+        .Err("invalid 'cwd': '${cwd}' is not a directory")
+    }
 }
 
 priv fn rpc_id_eq(a: RpcId, b: RpcId) -> bool {
@@ -102,6 +123,7 @@ priv fn parse_rpc_id_checked(root: std.json.Value) -> RpcIdParse {
 }
 
 priv fn parse_rpc_id_value(v: std.json.Value) -> Option<RpcId> {
+    if v.is_null() { return .Some(.Null) }
     if v.as_i64() is .Some(n) { return .Some(.Num { value: n }) }
     if v.as_str() is .Some(s) { return .Some(.Str { value: s }) }
     .None
@@ -636,6 +658,8 @@ pub fn extract_unified_diff_section(output: str) -> str {
 priv struct ActiveToolSlot {
     raw_id: str
     acp_id: str
+    name: str
+    arguments: str
     path: str
     line: Option<u64>
     start_claimed: bool
@@ -650,6 +674,7 @@ pub struct AcpEventTracker {
     pub last_finish_reason: str
     pub seen_tool_call_ids: Map<str, bool>
     pub tool_call_seq: u64
+    pub denied_acp_ids: Map<str, bool>
     active_slots: Vec<ActiveToolSlot>
 }
 
@@ -662,6 +687,7 @@ pub fn AcpEventTracker.new(cwd: str, last_context_tokens: u64) -> AcpEventTracke
         last_finish_reason: ""
         seen_tool_call_ids: Map.new()
         tool_call_seq: 0
+        denied_acp_ids: Map.new()
         active_slots: []
     }
 }
@@ -696,11 +722,38 @@ priv fn alloc_unique_tool_call_id(mut tracker: AcpEventTracker, raw_id: str) -> 
     }
 }
 
-priv fn claim_start_slot(mut tracker: AcpEventTracker, raw_id: str) -> Option<str> {
+priv fn claim_start_slot(mut tracker: AcpEventTracker, raw_id: str, name: str, arguments: str) -> Option<str> {
     for i in 0..tracker.active_slots.len() {
-        if !tracker.active_slots[i].start_claimed && tracker.active_slots[i].raw_id == raw_id {
+        let ok = !tracker.active_slots[i].start_claimed
+            && !tracker.denied_acp_ids.contains(tracker.active_slots[i].acp_id)
+            && tracker.active_slots[i].raw_id == raw_id
+            && tracker.active_slots[i].name == name
+            && tracker.active_slots[i].arguments == arguments
+        if ok {
+            let aid = tracker.active_slots[i].acp_id.clone()
             tracker.active_slots[i].start_claimed = true
-            return .Some(tracker.active_slots[i].acp_id.clone())
+            return .Some(aid)
+        }
+    }
+    for i in 0..tracker.active_slots.len() {
+        let ok = !tracker.active_slots[i].start_claimed
+            && !tracker.denied_acp_ids.contains(tracker.active_slots[i].acp_id)
+            && tracker.active_slots[i].raw_id == raw_id
+            && tracker.active_slots[i].name == name
+        if ok {
+            let aid = tracker.active_slots[i].acp_id.clone()
+            tracker.active_slots[i].start_claimed = true
+            return .Some(aid)
+        }
+    }
+    for i in 0..tracker.active_slots.len() {
+        let ok = !tracker.active_slots[i].start_claimed
+            && !tracker.denied_acp_ids.contains(tracker.active_slots[i].acp_id)
+            && tracker.active_slots[i].raw_id == raw_id
+        if ok {
+            let aid = tracker.active_slots[i].acp_id.clone()
+            tracker.active_slots[i].start_claimed = true
+            return .Some(aid)
         }
     }
     .None
@@ -920,6 +973,8 @@ pub fn encode_acp_event_update(
             tracker.active_slots.push(ActiveToolSlot {
                 raw_id: id.clone()
                 acp_id: acp_id.clone()
+                name: name.clone()
+                arguments: arguments.clone()
                 path: resolved.clone()
                 line
                 start_claimed: false
@@ -937,8 +992,8 @@ pub fn encode_acp_event_update(
             let params = encode_session_update_params(session_id, body)
             return .Some(encode_rpc_notification("session/update", params))
         }
-        .ToolStart { id, .. } => {
-            let acp_id = claim_start_slot(mut tracker, id) ?? id.clone()
+        .ToolStart { id, name, arguments, .. } => {
+            let acp_id = claim_start_slot(mut tracker, id, name, arguments) ?? id.clone()
             u.push_str("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":")
             std.json.push_str(mut u, acp_id)
             u.push_str(",\"status\":\"in_progress\"}")
@@ -1041,9 +1096,7 @@ pub fn encode_acp_event_update(
             u.push_str("}}")
         }
         .TurnEnd { metrics } => {
-            if !metrics.finish_reason.is_empty() {
-                tracker.last_finish_reason = metrics.finish_reason.clone()
-            }
+            tracker.last_finish_reason = metrics.finish_reason.clone()
             let pct = cache_hit_pct(metrics.prompt_tokens, metrics.cached_tokens)
             let used_ctx = if metrics.prompt_tokens > 0 {
                 metrics.prompt_tokens + metrics.completion_tokens
@@ -1245,6 +1298,8 @@ pub enum PermissionChoice {
 priv struct PendingPermSlot {
     raw_id: str
     acp_id: str
+    name: str
+    arguments: str
     path: str
     line: Option<u64>
     claimed: bool
@@ -1350,7 +1405,9 @@ priv fn run_acp_prompt(
         tool_seq,
     )
     let perm_slots: std.sync.Shared<std.sync.Mutex<Vec<PendingPermSlot>>> = std.sync.Shared.new_mutex([])
+    let denied_ids: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
     defer std.sync.Shared.release_mutex(move perm_slots)
+    defer std.sync.Shared.release_mutex(move denied_ids)
     let max_ctx = sess.max_ctx
     let guards_seen: Vec<str> = []
     let sink = TraceSink.new(sess.cwd, sid)
@@ -1363,25 +1420,39 @@ priv fn run_acp_prompt(
                 let found_id = tc.id.clone()
                 let found_path = ""
                 let found_line: Option<u64> = .None
-                for i in 0..slots.len() {
-                    if !slots[i].claimed && slots[i].raw_id == tc.id {
+                let matched = for i in 0..slots.len() {
+                    if !slots[i].claimed && slots[i].raw_id == tc.id && slots[i].name == tc.name && slots[i].arguments == tc.arguments {
                         slots[i].claimed = true
                         found_id = slots[i].acp_id.clone()
                         found_path = slots[i].path.clone()
                         found_line = slots[i].line
-                        break
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !matched {
+                    for i in 0..slots.len() {
+                        if !slots[i].claimed && slots[i].raw_id == tc.id && slots[i].name == tc.name {
+                            slots[i].claimed = true
+                            found_id = slots[i].acp_id.clone()
+                            found_path = slots[i].path.clone()
+                            found_line = slots[i].line
+                            break
+                        }
                     }
                 }
                 (found_id, found_path, found_line)
             }
             let perm_tc = redquill_swe_core.ToolCallData {
-                id: mapped_id
+                id: mapped_id.clone()
                 name: tc.name.clone()
                 arguments: tc.arguments.clone()
             }
             if auto_approve { return .Allow }
             if policies.lookup(tc.name) is .Some(allowed) {
                 if allowed { return .Allow }
+                denied_ids.with_mutex { mut d => d.push(mapped_id.clone()) }
                 return .Deny { reason: "always rejected by session policy" }
             }
             match request_permission(sid, perm_tc, perm_path, perm_line) {
@@ -1390,12 +1461,19 @@ priv fn run_acp_prompt(
                     policies.insert(tc.name.clone(), true)
                     .Allow
                 }
-                .RejectOnce => .Deny { reason: "rejected by client" }
+                .RejectOnce => {
+                    denied_ids.with_mutex { mut d => d.push(mapped_id.clone()) }
+                    .Deny { reason: "rejected by client" }
+                }
                 .RejectAlways => {
                     policies.insert(tc.name.clone(), false)
+                    denied_ids.with_mutex { mut d => d.push(mapped_id.clone()) }
                     .Deny { reason: "always rejected by client" }
                 }
-                .Cancelled => .Cancelled
+                .Cancelled => {
+                    denied_ids.with_mutex { mut d => d.push(mapped_id.clone()) }
+                    .Cancelled
+                }
             }
         },
     ) { ev =>
@@ -1403,16 +1481,26 @@ priv fn run_acp_prompt(
         if ev is .GuardTriggered { kind, .. } {
             guards_seen.push(kind.clone())
         }
+        if ev is .ToolStart { .. } {
+            denied_ids.with_mutex { mut d =>
+                for i in 0..d.len() {
+                    tracker.denied_acp_ids.insert(d[i].clone(), true)
+                }
+                d.clear()
+            }
+        }
         if encode_acp_event_update(sid, max_ctx, guards_seen, ev, mut tracker) is .Some(notif) {
             send_line(notif)
         }
-        if ev is .ToolCall { id, .. } {
-            if !tracker.active_slots.is_empty() {
+        if ev is .ToolCall { id, name, arguments, .. } {
+            if !redquill_swe_tools.is_read_only_tool(name) && !tracker.active_slots.is_empty() {
                 let slot = tracker.active_slots[tracker.active_slots.len() - 1]
                 perm_slots.with_mutex { mut slots =>
                     slots.push(PendingPermSlot {
                         raw_id: id.clone()
                         acp_id: slot.acp_id.clone()
+                        name: name.clone()
+                        arguments: arguments.clone()
                         path: slot.path.clone()
                         line: slot.line
                         claimed: false
@@ -1580,9 +1668,12 @@ priv fn encode_session_list_result(
 
 priv fn is_rpc_response_message(root: std.json.Value) -> bool {
     if !root.is_object() { return false }
+    if !(json_str_field(root, "jsonrpc") is .Some("2.0")) { return false }
     if root.get_view("method").is_some() { return false }
-    if root.get_view("id").is_none() { return false }
-    root.get_view("result").is_some() || root.get_view("error").is_some()
+    if !(parse_rpc_id_checked(root) is .Valid { .. }) { return false }
+    let has_res = root.get_view("result").is_some()
+    let has_err = root.get_view("error").is_some()
+    has_res != has_err
 }
 
 pub fn handle_acp_message(
@@ -1705,8 +1796,8 @@ pub fn handle_acp_message(
                     return
                 }
             }
-            if !is_absolute_path(cwd) {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid 'cwd': must be an absolute path")) }
+            if validate_existing_dir_cwd(cwd) is .Err(msg) {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
                 return
             }
             if validate_mcp_servers(p, true) is .Err(msg) {
@@ -1811,8 +1902,8 @@ pub fn handle_acp_message(
                     return
                 }
             }
-            if !is_absolute_path(cwd) {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid 'cwd': must be an absolute path")) }
+            if validate_existing_dir_cwd(cwd) is .Err(msg) {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
                 return
             }
             let require_mcp = method == "session/load"
@@ -1913,7 +2004,13 @@ pub fn handle_acp_message(
                     return
                 }
             }
-            if json_str_field(p, "type") is .Some(t) {
+            if p.get_view("type") is .Some(tv) && !tv.is_null() {
+                let .Some(t) = tv.as_str() else {
+                    if id_opt is .Some(id) {
+                        send_line(encode_rpc_error(id, -32602, "invalid 'type'; expected string"))
+                    }
+                    return
+                }
                 if t == "boolean" {
                     if id_opt is .Some(id) {
                         send_line(encode_rpc_error(id, -32602, "boolean config options are not supported"))
@@ -2129,10 +2226,16 @@ priv struct QueuedRpc {
     line: str
 }
 
+priv struct PendingCancelReq {
+    id: RpcId
+    seq: u64
+}
+
 priv struct CancelTracker {
     cancel_seq: Map<str, u64>
     active_prompt_sid: str
     active_prompt_id: Option<RpcId>
+    cancelled_requests: Vec<PendingCancelReq>
 }
 
 priv fn write_acp_stdout_line(out_lock: std.sync.Shared<std.sync.Mutex<u64>>, line: str) needs { std.sys.Stdio } {
@@ -2150,6 +2253,7 @@ pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.
         cancel_seq: Map.new()
         active_prompt_sid: ""
         active_prompt_id: .None
+        cancelled_requests: []
     })
     let out_lock: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
     let req_ch: std.sync.Channel<QueuedRpc> = std.sync.Channel.new(0)
@@ -2215,6 +2319,21 @@ pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.
                                             let active_sid = ct.active_prompt_sid.clone()
                                             ct.cancel_seq.insert(active_sid.clone(), cur_seq)
                                             matched_sid = active_sid
+                                        } else {
+                                            if ct.cancelled_requests.len() >= 256 {
+                                                let trimmed_reqs: Vec<PendingCancelReq> = []
+                                                for k in 1..ct.cancelled_requests.len() {
+                                                    trimmed_reqs.push(PendingCancelReq {
+                                                        id: clone_rpc_id(ct.cancelled_requests[k].id)
+                                                        seq: ct.cancelled_requests[k].seq
+                                                    })
+                                                }
+                                                ct.cancelled_requests = trimmed_reqs
+                                            }
+                                            ct.cancelled_requests.push(PendingCancelReq {
+                                                id: clone_rpc_id(target_id)
+                                                seq: cur_seq
+                                            })
                                         }
                                     }
                                 }
@@ -2224,6 +2343,20 @@ pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.
                             let _ = reader_perm_sink.send("__cancel__:${matched_sid}")
                         }
                     } else {
+                        if json_str_field(root, "jsonrpc") is .Some("2.0") && json_str_field(root, "method") is .Some("session/close") {
+                            let close_sid = ""
+                            if root.get_view("params") is .Some(p) && p.is_object() {
+                                if json_str_field(p, "sessionId") is .Some(sid) && !sid.is_empty() {
+                                    close_sid = sid.clone()
+                                    reader_cancel.with_mutex { mut ct =>
+                                        ct.cancel_seq.insert(sid, cur_seq)
+                                    }
+                                }
+                            }
+                            if !close_sid.is_empty() {
+                                let _ = reader_perm_sink.send("__cancel__:${close_sid}")
+                            }
+                        }
                         let _ = reader_req_sink.send(QueuedRpc { seq: cur_seq, line: trimmed })
                     }
                 } else {
@@ -2245,8 +2378,33 @@ pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.
                         if json_str_field(p, "sessionId") is .Some(psid) && !psid.is_empty() {
                             let pid_opt = parse_rpc_id(root)
                             cancel_state.with_mutex { mut ct =>
-                                ct.active_prompt_sid = psid
-                                ct.active_prompt_id = pid_opt
+                                ct.active_prompt_sid = psid.clone()
+                                ct.active_prompt_id = match pid_opt {
+                                    .Some(id) => .Some(clone_rpc_id(id))
+                                    .None => .None
+                                }
+                                if pid_opt is .Some(pid) {
+                                    let max_cseq: u64 = 0
+                                    let keep: Vec<PendingCancelReq> = []
+                                    for i in 0..ct.cancelled_requests.len() {
+                                        let creq = ct.cancelled_requests[i]
+                                        if creq.seq > prompt_seq && rpc_id_eq(creq.id, pid) {
+                                            if creq.seq > max_cseq { max_cseq = creq.seq }
+                                        } else {
+                                            keep.push(PendingCancelReq {
+                                                id: clone_rpc_id(creq.id)
+                                                seq: creq.seq
+                                            })
+                                        }
+                                    }
+                                    ct.cancelled_requests = keep
+                                    if max_cseq > 0 {
+                                        let prev = ct.cancel_seq.lookup(psid) ?? 0
+                                        if max_cseq > prev {
+                                            ct.cancel_seq.insert(psid, max_cseq)
+                                        }
+                                    }
+                                }
                             }
                             tracked_prompt = true
                         }

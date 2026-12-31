@@ -725,6 +725,10 @@ pub fn load_image_attachments(
     .Ok(out)
 }
 
+priv fn pop_last_message(mut msgs: Vec<redquill_swe_core.ChatMessage>) {
+    let _ = msgs.pop() catch { std.NotFound => return }
+}
+
 priv fn run_session_prompt(
     mut s: AgentSession,
     prompt: str,
@@ -740,6 +744,7 @@ priv fn run_session_prompt(
     s.loop_guard.reset()
     let img_count = images.len()
     let img_meta = if img_count > 0 { redquill_swe_core.image_attachments_meta(images) } else { [] }
+    let prompt_start_msg_len = s.messages.len()
     s.messages.push(.User {
         content: prompt.clone()
         images: redquill_swe_core.clone_image_attachments(images)
@@ -772,6 +777,9 @@ priv fn run_session_prompt(
     }
     for local_turn in 1..=s.max_turns {
         if is_cancelled() {
+            if s.messages.len() > prompt_start_msg_len && s.messages[s.messages.len() - 1] is .User { .. } {
+                pop_last_message(mut s.messages)
+            }
             metrics.outcome = .Aborted
             metrics.final_text = "cancelled"
             break
@@ -848,6 +856,9 @@ priv fn run_session_prompt(
         let outcome = match stream_res {
             .Ok(o) => o
             .Err(err) => {
+                if s.messages.len() > prompt_start_msg_len && s.messages[s.messages.len() - 1] is .User { .. } {
+                    pop_last_message(mut s.messages)
+                }
                 emit_session_event(mut s, .Error { turn, message: err.message.clone() }, on_event)
                 metrics.outcome = .Error
                 metrics.final_text = err.message
@@ -927,6 +938,17 @@ priv fn run_session_prompt(
             s.last_context_tokens = tm.context_tokens + tm.completion_tokens
         }
         if outcome.cancelled || is_cancelled() {
+            if s.messages.len() > prompt_start_msg_len && s.messages[s.messages.len() - 1] is .User { .. } {
+                if !outcome.turn.content.is_empty() {
+                    s.messages.push(.Assistant {
+                        reasoning_content: ""
+                        content: outcome.turn.content.clone()
+                        tool_calls: []
+                    })
+                } else {
+                    pop_last_message(mut s.messages)
+                }
+            }
             metrics.outcome = .Aborted
             metrics.final_text = "cancelled"
             emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
@@ -957,6 +979,28 @@ priv fn run_session_prompt(
             continue
         }
         if outcome.turn.tool_calls.is_empty() {
+            if outcome.turn.finish_reason == "content_filter" {
+                while s.messages.len() > prompt_start_msg_len {
+                    pop_last_message(mut s.messages)
+                }
+                metrics.outcome = .Completed
+                metrics.final_text = outcome.turn.content.clone()
+                s.metrics.final_text = outcome.turn.content.clone()
+                emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
+                break
+            }
+            if outcome.turn.finish_reason == "length" {
+                metrics.outcome = .Completed
+                metrics.final_text = outcome.turn.content.clone()
+                s.metrics.final_text = outcome.turn.content.clone()
+                s.messages.push(.Assistant {
+                    reasoning_content: outcome.turn.reasoning_content
+                    content: outcome.turn.content
+                    tool_calls: []
+                })
+                emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
+                break
+            }
             let verdict = s.gate.check_finish()
             match verdict {
                 .Intercept { guidance } => {

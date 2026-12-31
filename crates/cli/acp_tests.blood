@@ -1594,3 +1594,93 @@ test "acp persistence: session/list, session/load replay fidelity (images, thoug
         assert req_body.contains("Second turn after load")
     }
 }
+
+
+test "acp adversarial regressions: cwd validation, tampered store files, malformed responses, non-string config type" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_adv_sec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let file_path = std.path.join(root, "plain.txt")
+        std.sys.Fs.write(file_path, std.bytes.of_str("hello\n"))?
+        let missing_dir = std.path.join(root, "does_not_exist_dir")
+        let state = AcpState.new(move AcpConfig { cwd: root.clone(), auto_approve: true })
+        init_acp_state(mut state)
+        let sent: Vec<str> = []
+
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${missing_dir}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32602")
+        assert !(std.sys.Fs.exists(missing_dir)?)
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"${file_path}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32602")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\\u0000evil\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32602")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"1.0\",\"id\":4,\"result\":{}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32600") && sent[0].contains("\"id\":4")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"id\":true,\"result\":{}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32600") && sent[0].contains("\"id\":null")
+
+        let sdir = std.path.join(root, ".redquill-swe/acp-sessions")
+        std.sys.Fs.make_dir_all(sdir)?
+        std.sys.Fs.write(std.path.join(sdir, "evil.json"), std.bytes.of_str("{\"sessionId\":\"../../evil\",\"cwd\":\"${root}\",\"title\":\"x\",\"updatedAt\":\"2026-01-01T00:00:00Z\"}"))?
+        std.sys.Fs.write(std.path.join(sdir, "relcwd.json"), std.bytes.of_str("{\"sessionId\":\"relcwd\",\"cwd\":\"relative/dir\",\"title\":\"x\",\"updatedAt\":\"not-iso\"}"))?
+        std.sys.Fs.write(std.path.join(sdir, "mismatch.json"), std.bytes.of_str("{\"version\":1,\"sessionId\":\"other_id\",\"cwd\":\"${root}\",\"title\":\"x\",\"updatedAt\":\"2026-01-01T00:00:00Z\"}"))?
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/list\",\"params\":{\"cwd\":\"${root}\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1
+        assert !sent[0].contains("../../evil")
+        assert !sent[0].contains("relcwd")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/load\",\"params\":{\"sessionId\":\"mismatch\",\"cwd\":\"${root}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32002")
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        let sid = std.json.Value.parse(sent[0])?.get("result")?.get("sessionId")?.as_str() ?? ""
+        assert !sid.is_empty()
+
+        sent.clear()
+        handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"speed\",\"type\":123,\"value\":\"0.5\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
+        assert sent.len() == 1 && sent[0].contains("-32602")
+    }
+}
+
+test "acp adversarial regressions: duplicate raw toolCallId permission and denied ToolStart isolation" {
+    let tracker = AcpEventTracker.new("/repo", 0)
+    let guards: Vec<str> = []
+    let n1 = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .ToolCall { turn: 1, id: "dup", name: "bash", arguments: "{\"command\":\"echo 1\"}" },
+        mut tracker,
+    )
+    let n2 = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .ToolCall { turn: 1, id: "dup", name: "bash", arguments: "{\"command\":\"echo 2\"}" },
+        mut tracker,
+    )
+    assert n1 is .Some(s1) && s1.contains("\"toolCallId\":\"dup\"")
+    assert n2 is .Some(s2) && s2.contains("\"toolCallId\":\"dup_1\"")
+    tracker.denied_acp_ids.insert("dup", true)
+    let start_ok = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .ToolStart { turn: 1, id: "dup", name: "bash", arguments: "{\"command\":\"echo 2\"}" },
+        mut tracker,
+    )
+    assert start_ok is .Some(st) && st.contains("\"toolCallId\":\"dup_1\"") && st.contains("\"status\":\"in_progress\"")
+}

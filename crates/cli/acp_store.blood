@@ -72,7 +72,7 @@ pub fn append_replay_message(mut replay: Vec<AcpReplayItem>, text: str) {
     replay.push(.AgentMessage { text: text.clone() })
 }
 
-priv fn is_safe_session_id(sid: str) -> bool {
+pub fn is_safe_session_id(sid: str) -> bool {
     if sid.is_empty() || sid.len() > 128 { return false }
     for i in 0..sid.len() {
         let b = sid.byte(i)
@@ -80,6 +80,33 @@ priv fn is_safe_session_id(sid: str) -> bool {
         if !ok { return false }
     }
     true
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_valid_iso8601_timestamp(s: str) -> bool {
+    if s.len() < 20 { return false }
+    if !is_ascii_digit(s.byte(0)) || !is_ascii_digit(s.byte(1)) || !is_ascii_digit(s.byte(2)) || !is_ascii_digit(s.byte(3)) { return false }
+    if s.byte(4) != '-' || !is_ascii_digit(s.byte(5)) || !is_ascii_digit(s.byte(6)) { return false }
+    if s.byte(7) != '-' || !is_ascii_digit(s.byte(8)) || !is_ascii_digit(s.byte(9)) { return false }
+    if s.byte(10) != 'T' || !is_ascii_digit(s.byte(11)) || !is_ascii_digit(s.byte(12)) { return false }
+    if s.byte(13) != ':' || !is_ascii_digit(s.byte(14)) || !is_ascii_digit(s.byte(15)) { return false }
+    if s.byte(16) != ':' || !is_ascii_digit(s.byte(17)) || !is_ascii_digit(s.byte(18)) { return false }
+    let last = s.byte(s.len() - 1)
+    last == 'Z' || last == 'z' || (s.len() >= 25 && (s.byte(s.len() - 6) == '+' || s.byte(s.len() - 6) == '-'))
+}
+
+priv fn store_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn store_is_valid_abs_cwd(p: str) -> bool {
+    !p.is_empty() && p.byte(0) == '/' && !store_has_nul(p)
 }
 
 priv fn acp_sessions_dir(cwd: str) -> str {
@@ -438,8 +465,10 @@ pub fn load_acp_session_from_dir(dir: str, sid: str, cfg: AcpConfig) -> Option<A
     }
     let root = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
     if !root.is_object() { return .None }
-    let stored_sid = store_json_str(root, "sessionId") ?? sid
+    let stored_sid = store_json_str(root, "sessionId") ?? ""
+    if stored_sid != sid || !is_safe_session_id(stored_sid) { return .None }
     let stored_cwd = store_json_str(root, "cwd") ?? dir
+    if !store_is_valid_abs_cwd(stored_cwd) { return .None }
     let model = store_json_str(root, "model") ?? cfg.model
     let effort = store_json_f64(root, "effort") ?? cfg.effort
     let edit_mode = match redquill_swe_core.EditMode.parse(store_json_str(root, "editMode") ?? "") {
@@ -498,6 +527,8 @@ pub fn load_acp_session_from_dir(dir: str, sid: str, cfg: AcpConfig) -> Option<A
     } else {
         []
     }
+    let raw_ts = store_json_str(root, "updatedAt") ?? ""
+    let safe_ts = if is_valid_iso8601_timestamp(raw_ts) { raw_ts } else { "" }
     .Some(AcpSessionEntry {
         session: sess
         tool_policies
@@ -505,7 +536,7 @@ pub fn load_acp_session_from_dir(dir: str, sid: str, cfg: AcpConfig) -> Option<A
         seen_tool_call_ids: seen_ids
         tool_call_seq: store_json_u64(root, "toolCallSeq") ?? 0
         title_user_set: store_json_bool(root, "titleUserSet") ?? false
-        updated_at: store_json_str(root, "updatedAt") ?? ""
+        updated_at: safe_ts
     })
 }
 
@@ -525,12 +556,14 @@ pub fn list_acp_sessions_in_dir(dir: str) -> Vec<AcpSessionSummary> needs { std.
         if !root.is_object() { continue }
         let sid = store_json_str(root, "sessionId") ?? ""
         let cwd = store_json_str(root, "cwd") ?? ""
-        if sid.is_empty() || cwd.is_empty() { continue }
+        if !is_safe_session_id(sid) || !store_is_valid_abs_cwd(cwd) { continue }
+        let raw_ts = store_json_str(root, "updatedAt") ?? ""
+        let safe_ts = if is_valid_iso8601_timestamp(raw_ts) { raw_ts } else { "" }
         out.push(AcpSessionSummary {
             session_id: sid
             cwd: std.path.normalize(cwd)
             title: store_json_str(root, "title") ?? "New session"
-            updated_at: store_json_str(root, "updatedAt") ?? ""
+            updated_at: safe_ts
         })
     }
     out
