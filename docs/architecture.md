@@ -28,7 +28,7 @@ docs/
 - `spill.blood`: 4-stage output virtualization (ANSI-stripped head 40 + tail 80 lines capped at ~10 KB with spill log reference).
 - `protocol.blood`: Static `<1,000`-token system prompt (no prompt-induced waste), static canonical JSON schemas for the 6 ACI tools, verbatim `reasoning_content` message history, native `is_error: true` tool error signaling, OpenAI request JSON encoding, and incremental SSE stream parsing (`delta.reasoning_content` / `delta.reasoning`, `delta.content`, `delta.tool_calls`, `usage`, `timings`, `finish_reason`).
 - `guards.blood`:
-  - `ThinkingGovernor`: streaming per-turn thinking cap + repeated n-gram detector.
+  - `ThinkingGovernor`: streaming per-turn thinking cap + hardened repetition detector (`>= 4,000`-char floor, 10-gram `>= 5x` and 48-byte suffix check ignoring backticked/quoted code spans).
   - `DoomLoopDetector`: tracks failing `(tool, target, error_fingerprint)` and triggers strategy-pivot guidance at 3x repeats.
   - `CompletionGate`: intercepts the first finish attempt after edits if no verification command ran afterward.
   - `TerminationWatermark` (`arXiv:2611.14960`): records a verified-green workspace diff fingerprint when verification passes after edits; emits `termination_watermark` nudging to review `git diff --stat` and finish concisely after `>= 2` consecutive turns of post-green churn, and flags regressions when subsequent edits break previously passing verification.
@@ -46,7 +46,7 @@ Lean static 6-tool ACI surface:
 5. `outline(path?)` — `.gitignore`-aware directory tree or symbol outline.
 6. `bash(command, timeout_sec?)` — persistent `cwd` tracking, strict timeout, ANSI stripping (`ansi`), 4-stage virtualization, and full raw spillover to `.redquill-swe/spill/<turn>_<id>.log`.
 
-Read-only tool calls (`read`, `search`, `outline`) execute concurrently via `std.tasks`; mutating calls (`edit`, `write`, `bash`) execute sequentially in tool-call order.
+Read-only tool calls (`read`, `search`, `outline`) and `edit` calls targeting distinct normalized file paths execute concurrently via `std.tasks`; same-file `edit` calls, `write`, and `bash` execute sequentially in tool-call order.
 
 ### `crates/cli` (`redquill_swe`)
 
@@ -63,6 +63,7 @@ Read-only tool calls (`read`, `search`, `outline`) execute concurrently via `std
 - **Stage 0 & 1 (Complete):** Workspace scaffold, pure core, 6-tool ACI, KV-cache epoch loop, control guards, structured traces, and `redquill-swe run` headless CLI.
 - **Stage 2 (Complete):** `redquill-swe acp` speaking ACP v1 + v2 Preview over `stdio` JSON-RPC 2.0 and `redquill-swe web` single-binary local HTTP/SSE developer cockpit UI, both sharing `AgentSession` and the typed `AgentEvent` stream.
 - **Stage 2b (Complete):** Exact `POST /v1/tokenize` context budgeting (with `404`/`405` fallback to `chars / 4`, `65%` epoch compaction trigger, and Web UI exact context gauge), `--reset-kv` (`POST /v1/kv/reset`), `TerminationWatermark` (`arXiv:2611.14960`) verified-state churn/regression guard, and `FailFast-RestartSmart` (`--retry N`) clean-worktree rollback + post-mortem retry loop with attempt-aware JSONL + SQLite traces.
+- **Stage 3b (Complete):** Trace-driven fixes from Stage 3a live `pi` A/B evals: `[read, edit, search, outline, write, bash]` tool schema order (`bash` last) + mode-accurate descriptions + concise tool-routing rules, hardened `ThinkingGovernor` (`>= 4,000`-char floor, 10-gram `>= 5x` ignoring quoted/backticked spans, partial `TurnMetrics` preservation + loop-breaking nudge on abort), and parallel distinct-file `edit` batch execution.
 
 Benchmark ladder against `pi` (`A0`) on matched `redquill.service` runs:
 
