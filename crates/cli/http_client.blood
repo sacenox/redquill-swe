@@ -2,6 +2,7 @@ namespace redquill_swe
 
 pub struct HttpError {
     pub message: str
+    pub retryable: bool = false
 }
 
 pub struct Endpoint {
@@ -81,8 +82,8 @@ priv fn connect_endpoint(ep: Endpoint) -> std.os.Fd needs { std.sys.Net, std.sys
             let addrs = std.sys.Dns.resolve(ep.host) catch {
                 std.sys.DnsError.InvalidHost { host } => fail HttpError { message: "invalid host '${host}'" }
                 std.sys.DnsError.NotFound { host } => fail HttpError { message: "host not found: '${host}'" }
-                std.sys.DnsError.TemporaryFailure { host } => fail HttpError { message: "DNS temporary failure for '${host}'" }
-                std.sys.DnsError.ServerFailure { host } => fail HttpError { message: "DNS server failure for '${host}'" }
+                std.sys.DnsError.TemporaryFailure { host } => fail HttpError { message: "DNS temporary failure for '${host}'", retryable: true }
+                std.sys.DnsError.ServerFailure { host } => fail HttpError { message: "DNS server failure for '${host}'", retryable: true }
                 std.sys.DnsError.OutOfMemory { host } => fail HttpError { message: "DNS out of memory for '${host}'" }
                 std.sys.DnsError.Platform { host, code } => fail HttpError { message: "DNS error ${code} for '${host}'" }
             }
@@ -95,7 +96,7 @@ priv fn connect_endpoint(ep: Endpoint) -> std.os.Fd needs { std.sys.Net, std.sys
         }
     }
     std.sys.Net.connect(addr, .None) catch {
-        std.sys.IoError { .. } => fail HttpError { message: "failed to connect to ${ep.host}:${ep.port}" }
+        std.sys.IoError { .. } => fail HttpError { message: "failed to connect to ${ep.host}:${ep.port}", retryable: true }
     }
 }
 
@@ -273,7 +274,7 @@ priv fn feed_stream_bytes(
 ) -> Option<str> fails { HttpError } {
     if data.is_empty() { return .None }
     let evs = parser.feed_bytes(data) catch {
-        std.json.Bad { at, .. } => fail HttpError { message: "malformed JSON in SSE event at byte ${at}" }
+        std.json.Bad { at, .. } => fail HttpError { message: "malformed JSON in SSE event at byte ${at}", retryable: true }
     }
     for i in 0..evs.len() {
         let ev = evs[i]
@@ -307,7 +308,7 @@ priv fn recv_cancellable(
                     std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
                     continue
                 }
-                fail HttpError { message: err_msg.clone() }
+                fail HttpError { message: err_msg.clone(), retryable: true }
             }
         }
     }
@@ -351,7 +352,7 @@ pub fn stream_chat_completion(
     wire.push_str("\r\n\r\n")
     wire.push_str(req_json)
     std.sys.Net.send(fd, wire) catch {
-        std.sys.IoError { .. } => fail HttpError { message: "failed to send HTTP request to ${ep.host}:${ep.port}" }
+        std.sys.IoError { .. } => fail HttpError { message: "failed to send HTTP request to ${ep.host}:${ep.port}", retryable: true }
     }
     std.sys.Net.set_nonblocking(fd, true) catch {
         std.sys.IoError { .. } => fail HttpError { message: "failed to enable non-blocking mode on HTTP socket" }
@@ -380,7 +381,7 @@ pub fn stream_chat_completion(
             }
         }
         if n == 0 {
-            fail HttpError { message: "connection closed before HTTP headers completed" }
+            fail HttpError { message: "connection closed before HTTP headers completed", retryable: true }
         }
     }
     let hdr_text = std.text.from_utf8_slice(rx.view_of()[0..hdr_end]) catch {
@@ -464,9 +465,16 @@ pub fn stream_chat_completion(
         }
     }
     let assistant_turn = if meta.is_sse {
-        parser.finish() catch {
-            std.json.Bad { at, .. } => fail HttpError { message: "malformed trailing SSE JSON at byte ${at}" }
+        let parsed_turn = parser.finish() catch {
+            std.json.Bad { at, .. } => fail HttpError { message: "malformed trailing SSE JSON at byte ${at}", retryable: true }
         }
+        if !cancelled && !aborted && !parser.is_done() && parsed_turn.finish_reason.is_empty() {
+            fail HttpError {
+                message: "truncated SSE stream: unexpected EOF before finish_reason/[DONE]"
+                retryable: true
+            }
+        }
+        parsed_turn
     } else if cancelled {
         redquill_swe_core.AssistantTurn {
             reasoning_content: ""

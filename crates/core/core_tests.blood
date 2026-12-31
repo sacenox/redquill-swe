@@ -871,3 +871,25 @@ test "estimate_message_tokens uses fixed fallback per image instead of base64 ch
     assert ev_json.contains("\"bytes\":30000")
     assert !ev_json.contains("data:image/")
 }
+
+
+test "thinking governor budget cap returns thinking_budget_exceeded and 0 disables cap" {
+    let default_cfg = RunConfig { task: "t" }
+    assert default_cfg.max_thinking_chars == 8000
+    assert default_cfg.min_kv_drop_tokens == MIN_KV_DROP_TOKENS
+    assert MIN_KV_DROP_TOKENS == 128u32
+
+    let capped = ThinkingGovernor.new(40)
+    assert capped.feed("twenty chars here...") is .Continue
+    match capped.feed("twenty more chars...") {
+        .Abort { reason } => assert reason == "thinking_budget_exceeded"
+        .Continue => assert false
+    }
+
+    let unlimited = ThinkingGovernor.new(0)
+    for k in 0..350 {
+        let chunk = "unique_thought_${k}_delta_text_segment "
+        assert unlimited.feed(chunk) is .Continue
+    }
+    assert unlimited.total_chars() > 10000
+}

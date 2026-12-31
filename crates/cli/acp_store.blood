@@ -486,6 +486,7 @@ pub fn load_acp_session_from_dir(dir: str, sid: str, cfg: AcpConfig) -> Option<A
         seed: cfg.seed
         max_turns: cfg.max_turns
         max_ctx
+        max_thinking_chars: cfg.max_thinking_chars
         edit_mode
         kv_drop: cfg.kv_drop
         kv_drop_threshold: cfg.kv_drop_threshold

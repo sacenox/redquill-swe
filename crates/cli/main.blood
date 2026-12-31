@@ -29,6 +29,7 @@ priv fn usage_text() -> str {
       --seed N                    Optional deterministic RNG seed
       --max-turns N               Maximum agent turns per prompt (default: 40)
       --max-ctx N                 Context window budget in tokens (default: 65536)
+      --max-thinking-chars N      Per-turn thinking char cap (default: 8000, 0 = unlimited)
       --edit-mode MODE            Edit mode: hashline | str_replace (default: hashline)
       --kv-drop-threshold RATIO   Trigger POST /kv/drop above context ratio (default: 0.65)
       --no-kv-drop                Disable POST /kv/drop zero-re-prefill compaction
@@ -126,6 +127,9 @@ priv fn parse_run_cli(args: Vec<str>) -> CliAction fails { CliError } {
             if parsed < 512 { fail CliError { message: "--max-ctx must be >= 512" } }
             cfg.max_ctx = parsed
             i += 2
+        } else if a == "--max-thinking-chars" {
+            cfg.max_thinking_chars = parse_u64_flag(next_arg(args, i, a)?, a)?
+            i += 2
         } else if a == "--edit-mode" {
             cfg.edit_mode = parse_edit_mode_flag(next_arg(args, i, a)?)?
             i += 2
@@ -202,6 +206,9 @@ priv fn parse_acp_cli(args: Vec<str>) -> CliAction fails { CliError } {
             if parsed < 512 { fail CliError { message: "--max-ctx must be >= 512" } }
             cfg.max_ctx = parsed
             i += 2
+        } else if a == "--max-thinking-chars" {
+            cfg.max_thinking_chars = parse_u64_flag(next_arg(args, i, a)?, a)?
+            i += 2
         } else if a == "--edit-mode" {
             cfg.edit_mode = parse_edit_mode_flag(next_arg(args, i, a)?)?
             i += 2
@@ -263,6 +270,9 @@ priv fn parse_web_cli(args: Vec<str>) -> CliAction fails { CliError } {
             let parsed = parse_u64_flag(next_arg(args, i, a)?, a)?
             if parsed < 512 { fail CliError { message: "--max-ctx must be >= 512" } }
             cfg.max_ctx = parsed
+            i += 2
+        } else if a == "--max-thinking-chars" {
+            cfg.max_thinking_chars = parse_u64_flag(next_arg(args, i, a)?, a)?
             i += 2
         } else if a == "--edit-mode" {
             cfg.edit_mode = parse_edit_mode_flag(next_arg(args, i, a)?)?

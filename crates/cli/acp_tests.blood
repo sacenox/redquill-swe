@@ -1684,3 +1684,75 @@ test "acp adversarial regressions: duplicate raw toolCallId permission and denie
     )
     assert start_ok is .Some(st) && st.contains("\"toolCallId\":\"dup_1\"") && st.contains("\"status\":\"in_progress\"")
 }
+
+
+test "acp truncated SSE exhausting retries returns JSON-RPC -32603 error instead of end_turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_trunc_sse")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let state = AcpState.new(move AcpConfig { base_url, cwd: root.clone(), auto_approve: true })
+        init_acp_state(mut state)
+        let sent: Vec<str> = []
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\",\"mcpServers\":[]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        let sid = std.json.Value.parse(sent[0])?.get("result")?.get("sessionId")?.as_str() ?? ""
+        sent.clear()
+
+        scope {
+            let srv = fork {
+                let chat_n: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, _)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    } else if head.path == "/v1/chat/completions" {
+                        chat_n += 1
+                        let wire = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\"},\"finish_reason\":null}]}\n\n"
+                        let _ = try std.sys.Net.send(cfd, std.bytes.of_str(wire))
+                        std.sys.Net.close_quiet(move cfd)
+                        if chat_n >= 4 { break }
+                        continue
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            handle_acp_message(
+                mut state,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"hello\"}]}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, _, _, _ => .AllowOnce },
+                { l => sent.push(l.clone()) },
+            )
+            std.tasks.Task.join_ok(move srv)
+        }
+
+        let last = sent[sent.len() - 1]
+        let resp = std.json.Value.parse(last)?
+        assert (resp.get("error")?.get("code")?.as_i64() ?? 0) == -32603
+        assert (resp.get("error")?.get("message")?.as_str() ?? "").contains("truncated SSE stream")
+    }
+}

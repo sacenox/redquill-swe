@@ -11,6 +11,7 @@ pub struct WebConfig {
     pub seed: Option<i64> = .None
     pub max_turns: u64 = 40
     pub max_ctx: u64 = 65536
+    pub max_thinking_chars: u64 = redquill_swe_core.DEFAULT_MAX_THINKING_CHARS
     pub edit_mode: redquill_swe_core.EditMode = .Hashline
     pub kv_drop: bool = true
     pub kv_drop_threshold: f64 = redquill_swe_core.DEFAULT_KV_DROP_THRESHOLD
@@ -325,6 +326,7 @@ pub fn web_create_session(mut state: WebState, body: str) -> Result<str, str> ne
         seed: state.config.seed
         max_turns
         max_ctx
+        max_thinking_chars: state.config.max_thinking_chars
         edit_mode
         kv_drop: state.config.kv_drop
         kv_drop_threshold: state.config.kv_drop_threshold

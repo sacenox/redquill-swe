@@ -33,6 +33,7 @@ pub struct AgentSession {
     pub chat_tokenize_supported: bool
     pub kv_drop_enabled: bool
     pub kv_drop_threshold: f64
+    pub min_kv_drop_tokens: u32
     pub kv_drop_supported: bool
     pub last_context_tokens: u64
     pub last_context_exact: bool
@@ -79,6 +80,7 @@ pub fn AgentSession.new(id: str, cfg: redquill_swe_core.RunConfig) -> AgentSessi
         chat_tokenize_supported: true
         kv_drop_enabled: cfg.kv_drop
         kv_drop_threshold: cfg.kv_drop_threshold
+        min_kv_drop_tokens: cfg.min_kv_drop_tokens
         kv_drop_supported: true
         last_context_tokens: 0
         last_context_exact: false
@@ -464,7 +466,7 @@ priv fn run_kv_drop_pass(
         match tok_res {
             .Ok(.Exact { tokens: tokens_after, .. }) => {
                 let span_opt = redquill_swe_core.find_exact_single_span_drop(tokens_before, tokens_after)
-                if span_opt is .Some((start_pos, end_pos)) {
+                if span_opt is .Some((start_pos, end_pos)) && (end_pos - start_pos) >= s.min_kv_drop_tokens {
                     let drop_res = try drop_kv_span(s.base_url, start_pos, end_pos)
                     match drop_res {
                         .Ok(.Dropped { dropped, full_kv_len, logical_pos, drop_ms }) => {
@@ -578,7 +580,7 @@ priv fn run_kv_drop_pass(
                 match tok_res {
                     .Ok(.Exact { tokens: tokens_after, .. }) => {
                         let span_opt = redquill_swe_core.find_exact_single_span_drop(tokens_before, tokens_after)
-                        if span_opt is .Some((start_pos, end_pos)) {
+                        if span_opt is .Some((start_pos, end_pos)) && (end_pos - start_pos) >= s.min_kv_drop_tokens {
                             let drop_res = try drop_kv_span(s.base_url, start_pos, end_pos)
                             match drop_res {
                                 .Ok(.Dropped { dropped, full_kv_len, logical_pos, drop_ms }) => {
@@ -725,6 +727,71 @@ pub fn load_image_attachments(
     .Ok(out)
 }
 
+priv fn sleep_cancellable_ms(total_ms: u64, is_cancelled: () -> bool) -> bool needs { std.sys.Clock } {
+    let waited: u64 = 0
+    while waited < total_ms {
+        if is_cancelled() { return true }
+        let step = if total_ms - waited < 25u64 { total_ms - waited } else { 25u64 }
+        std.sys.Clock.sleep(std.time.Duration { ns: (step * 1_000_000u64).to_i64() })
+        waited += step
+    }
+    is_cancelled()
+}
+
+priv fn stream_chat_completion_with_retries(
+    base_url: str,
+    req_json: str,
+    turn: u64,
+    max_thinking_chars: u64,
+    is_cancelled: () -> bool,
+    on_event: redquill_swe_core.AgentEvent -> (),
+) -> Result<StreamOutcome, HttpError> needs { std.sys.Clock, std.sys.Dns, std.sys.Net } {
+    let backoffs: [u64; 3] = [500u64, 1500u64, 3000u64]
+    let retry_idx: u64 = 0
+    loop {
+        if is_cancelled() {
+            return .Ok(StreamOutcome {
+                turn: redquill_swe_core.AssistantTurn {
+                    reasoning_content: ""
+                    content: ""
+                    tool_calls: []
+                    finish_reason: "cancelled"
+                    usage: redquill_swe_core.StreamUsage {}
+                }
+                cancelled: true
+                abort_reason: "cancelled"
+                elapsed_ms: 0
+            })
+        }
+        let gov = redquill_swe_core.ThinkingGovernor.new(max_thinking_chars)
+        let res = try stream_chat_completion(base_url, req_json, turn, mut gov, is_cancelled, on_event)
+        match res {
+            .Ok(outcome) => return .Ok(outcome)
+            .Err(err) => {
+                if !err.retryable || retry_idx >= 3u64 || is_cancelled() {
+                    return .Err(err)
+                }
+                let delay_ms = backoffs[retry_idx]
+                retry_idx += 1
+                if sleep_cancellable_ms(delay_ms, is_cancelled) {
+                    return .Ok(StreamOutcome {
+                        turn: redquill_swe_core.AssistantTurn {
+                            reasoning_content: ""
+                            content: ""
+                            tool_calls: []
+                            finish_reason: "cancelled"
+                            usage: redquill_swe_core.StreamUsage {}
+                        }
+                        cancelled: true
+                        abort_reason: "cancelled"
+                        elapsed_ms: 0
+                    })
+                }
+            }
+        }
+    }
+}
+
 priv fn pop_last_message(mut msgs: Vec<redquill_swe_core.ChatMessage>) {
     let _ = msgs.pop() catch { std.NotFound => return }
 }
@@ -848,9 +915,8 @@ priv fn run_session_prompt(
             seed: s.seed
         }
         let req_json = redquill_swe_core.encode_chat_request_json(req)
-        let gov = redquill_swe_core.ThinkingGovernor.new(s.max_thinking_chars)
         let base_url = s.base_url.clone()
-        let stream_res = try stream_chat_completion(base_url, req_json, turn, mut gov, is_cancelled) { ev =>
+        let stream_res = stream_chat_completion_with_retries(base_url, req_json, turn, s.max_thinking_chars, is_cancelled) { ev =>
             emit_session_event(mut s, ev, on_event)
         }
         let outcome = match stream_res {
@@ -955,10 +1021,17 @@ priv fn run_session_prompt(
             break
         }
         if outcome.thinking_aborted {
-            s.guard_triggers.push("thinking_governor")
+            let is_budget = outcome.abort_reason == "thinking_budget_exceeded"
+            let guard_kind = if is_budget { "thinking_budget" } else { "thinking_governor" }
+            let nudge = if is_budget {
+                "Thinking budget reached for this turn; immediately emit your next tool call or concise final answer."
+            } else {
+                "Reasoning loop detected; stop re-checking and immediately emit your next tool call or final answer."
+            }
+            s.guard_triggers.push(guard_kind.clone())
             emit_session_event(mut s, .GuardTriggered {
                 turn
-                kind: "thinking_governor"
+                kind: guard_kind
                 detail: outcome.abort_reason.clone()
             }, on_event)
             let safe_content = if outcome.turn.content.is_empty() {
@@ -972,7 +1045,7 @@ priv fn run_session_prompt(
                 tool_calls: []
             })
             s.messages.push(.User {
-                content: "Reasoning loop detected; stop re-checking and immediately emit your next tool call or final answer."
+                content: nudge
                 images: []
             })
             emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
@@ -1310,6 +1383,7 @@ priv fn make_attempt_config(cfg: redquill_swe_core.RunConfig, seed: Option<i64>)
         retry: cfg.retry
         kv_drop: cfg.kv_drop
         kv_drop_threshold: cfg.kv_drop_threshold
+        min_kv_drop_tokens: cfg.min_kv_drop_tokens
         cwd: cfg.cwd.clone()
     }
 }

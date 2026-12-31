@@ -97,7 +97,7 @@ priv fn has_triple_suffix_repeat(buf: std.bytes.Bytes, unit_len: u64) -> bool {
 pub fn ThinkingGovernor.feed(mut g: ThinkingGovernor, delta: str) -> ThinkingVerdict {
     g.total_chars += delta.len()
     if g.max_chars > 0 && g.total_chars >= g.max_chars {
-        return .Abort { reason: "thinking budget reached (${g.total_chars} chars)" }
+        return .Abort { reason: "thinking_budget_exceeded" }
     }
     for i in 0..delta.len() {
         let b = delta.byte(i)
@@ -701,6 +701,7 @@ pub fn estimate_context_tokens(messages: Vec<ChatMessage>, tools_chars: u64) -> 
 }
 
 pub const KV_DROP_SWA_TAIL_MARGIN: u64 = 1056
+pub const MIN_KV_DROP_TOKENS: u32 = 128u32
 pub const KV_DROP_TOOL_MIN_CHARS: u64 = 1000
 pub const KV_DROP_MAX_TARGET_RATIO: f64 = 0.45
 pub const KV_DROP_TARGET_SCALE: f64 = 0.75
