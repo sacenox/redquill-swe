@@ -137,10 +137,20 @@ pub fn parse_speed_value(val: std.json.Value) -> Option<f64> {
     }
 }
 
-pub fn encode_config_options(effort: f64, edit_mode: redquill_swe_core.EditMode) -> str {
+pub fn encode_config_options(model: str, effort: f64, edit_mode: redquill_swe_core.EditMode) -> str {
     let effort_str = format_effort_str(effort)
-    let out = std.bytes.Bytes.with_capacity(768)
-    out.push_str("[{\"id\":\"speed\",\"name\":\"Reasoning Effort\",\"description\":\"Inkling 2 Mini reasoning_effort (0.0 to 1.0)\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":")
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("[{\"id\":\"model\",\"name\":\"Model\",\"description\":\"Model identifier sent to the inference endpoint\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":")
+    std.json.push_str(mut out, model)
+    out.push_str(",\"options\":[{\"value\":")
+    std.json.push_str(mut out, model)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, if model == "Inkling-2-Mini" { "Inkling 2 Mini" } else { model })
+    out.push_byte('}')
+    if model != "Inkling-2-Mini" {
+        out.push_str(",{\"value\":\"Inkling-2-Mini\",\"name\":\"Inkling 2 Mini\"}")
+    }
+    out.push_str("]},{\"id\":\"speed\",\"name\":\"Reasoning Effort\",\"description\":\"Inkling 2 Mini reasoning_effort (0.0 to 1.0)\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":")
     std.json.push_str(mut out, effort_str)
     out.push_str(",\"options\":[{\"value\":\"0.0\",\"name\":\"Off (0.0)\"},{\"value\":\"0.2\",\"name\":\"Fast (0.2)\"},{\"value\":\"0.5\",\"name\":\"Balanced (0.5)\"},{\"value\":\"0.7\",\"name\":\"Default (0.7)\"},{\"value\":\"0.9\",\"name\":\"Deep (0.9)\"},{\"value\":\"0.99\",\"name\":\"Max (0.99)\"}]},{\"id\":\"edit_mode\",\"name\":\"Edit Mode\",\"description\":\"File edit anchor mode\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":")
     std.json.push_str(mut out, edit_mode.as_str())
@@ -149,17 +159,17 @@ pub fn encode_config_options(effort: f64, edit_mode: redquill_swe_core.EditMode)
 }
 
 pub fn encode_initialize_result(cfg: AcpConfig) -> str {
-    let out = std.bytes.Bytes.with_capacity(1024)
+    let out = std.bytes.Bytes.with_capacity(1280)
     out.push_str("{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"redquill-swe\",\"title\":\"redquill-swe\",\"version\":")
     std.json.push_str(mut out, redquill_swe_core.VERSION)
     out.push_str("},\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true},\"sessionCapabilities\":{\"resume\":{},\"close\":{}}},\"authMethods\":[],\"configOptions\":")
-    out.push_str(encode_config_options(cfg.effort, cfg.edit_mode))
+    out.push_str(encode_config_options(cfg.model, cfg.effort, cfg.edit_mode))
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
 
 pub fn encode_session_meta(session_id: str, s: AgentSession) -> str {
-    let out = std.bytes.Bytes.with_capacity(1024)
+    let out = std.bytes.Bytes.with_capacity(1280)
     out.push_str("{\"sessionId\":")
     std.json.push_str(mut out, session_id)
     out.push_str(",\"title\":")
@@ -177,7 +187,7 @@ pub fn encode_session_meta(session_id: str, s: AgentSession) -> str {
         out.push_str(",{\"modelId\":\"Inkling-2-Mini\",\"name\":\"Inkling 2 Mini\"}")
     }
     out.push_str("]},\"configOptions\":")
-    out.push_str(encode_config_options(s.effort, s.edit_mode))
+    out.push_str(encode_config_options(s.model, s.effort, s.edit_mode))
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
@@ -296,29 +306,18 @@ pub fn extract_unified_diff_section(output: str) -> str {
     v.to_owned()
 }
 
-priv fn parse_diff_old_new(diff: str) -> (str, str) {
-    let (lines, _) = redquill_swe_core.split_lines_exact(diff)
-    let old_lines: Vec<str> = []
-    let new_lines: Vec<str> = []
-    for i in 0..lines.len() {
-        let line = lines[i]
-        if line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("@@ ") {
-            continue
-        }
-        if line.starts_with("-") {
-            let v: view str = line[1..]
-            old_lines.push(v.to_owned())
-        } else if line.starts_with("+") {
-            let v: view str = line[1..]
-            new_lines.push(v.to_owned())
-        } else if line.starts_with(" ") {
-            let v: view str = line[1..]
-            let s = v.to_owned()
-            old_lines.push(s.clone())
-            new_lines.push(s)
-        }
+pub struct AcpEventTracker {
+    pub cwd: str
+    pub tool_paths: Map<str, str>
+    pub last_context_tokens: u64
+}
+
+pub fn AcpEventTracker.new(cwd: str, last_context_tokens: u64) -> AcpEventTracker {
+    AcpEventTracker {
+        cwd: cwd.clone()
+        tool_paths: Map.new()
+        last_context_tokens
     }
-    (std.text.join(old_lines, "\n"), std.text.join(new_lines, "\n"))
 }
 
 priv fn push_raw_input_json(mut out: std.bytes.Bytes, arguments: str) {
@@ -364,10 +363,16 @@ pub fn encode_acp_event_update(
     max_ctx: u64,
     guard_triggers: Vec<str>,
     ev: redquill_swe_core.AgentEvent,
-    mut tool_paths: Map<str, str>,
+    mut tracker: AcpEventTracker,
 ) -> Option<str> {
     let u = std.bytes.Bytes.with_capacity(512)
     match ev {
+        .TurnStart { context_tokens, .. } => {
+            if context_tokens > 0 {
+                tracker.last_context_tokens = context_tokens
+            }
+            return .None
+        }
         .ThinkingDelta { text, .. } => {
             u.push_str("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":")
             std.json.push_str(mut u, text)
@@ -381,7 +386,12 @@ pub fn encode_acp_event_update(
         .ToolCall { id, name, arguments, .. } => {
             let path_opt = acp_tool_path(arguments)
             if path_opt is .Some(p) {
-                tool_paths.insert(id.clone(), p)
+                let resolved = if !tracker.cwd.is_empty() {
+                    redquill_swe_tools.resolve_path(tracker.cwd, p)
+                } else {
+                    p
+                }
+                tracker.tool_paths.insert(id.clone(), resolved)
             }
             u.push_str("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":")
             std.json.push_str(mut u, id)
@@ -391,17 +401,21 @@ pub fn encode_acp_event_update(
             std.json.push_str(mut u, acp_tool_kind(name))
             u.push_str(",\"status\":\"in_progress\",\"rawInput\":")
             push_raw_input_json(mut u, arguments)
-            if tool_paths.lookup(id) is .Some(path) {
+            if tracker.tool_paths.lookup(id) is .Some(path) {
                 u.push_str(",\"locations\":[{\"path\":")
                 std.json.push_str(mut u, path)
                 u.push_str("}]")
             }
             u.push_byte('}')
         }
-        .ToolResult { id, name, is_error, output, spill_path, .. } => {
+        .ToolResult { id, name, is_error, output, spill_path, file_diff, .. } => {
             let diag = extract_diagnostics_section(output)
             let diff = extract_unified_diff_section(output)
-            let path = tool_paths.lookup(id) ?? ""
+            let fallback_path = tracker.tool_paths.lookup(id) ?? ""
+            let path = match file_diff {
+                .Some(fd) => if !fd.path.is_empty() { fd.path.clone() } else { fallback_path }
+                .None => fallback_path
+            }
             u.push_str("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":")
             std.json.push_str(mut u, id)
             u.push_str(",\"status\":")
@@ -411,15 +425,19 @@ pub fn encode_acp_event_update(
             u.push_str(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":")
             std.json.push_str(mut u, output)
             u.push_str("}}")
-            if !diff.is_empty() && !path.is_empty() {
-                let (old_t, new_t) = parse_diff_old_new(diff)
-                u.push_str(",{\"type\":\"diff\",\"path\":")
-                std.json.push_str(mut u, path)
-                u.push_str(",\"oldText\":")
-                std.json.push_str(mut u, old_t)
-                u.push_str(",\"newText\":")
-                std.json.push_str(mut u, new_t)
-                u.push_byte('}')
+            if !is_error && !path.is_empty() {
+                if file_diff is .Some(fd) {
+                    u.push_str(",{\"type\":\"diff\",\"path\":")
+                    std.json.push_str(mut u, path)
+                    u.push_str(",\"oldText\":")
+                    match fd.old_text {
+                        .Some(old_t) => std.json.push_str(mut u, old_t)
+                        .None => u.push_str("null")
+                    }
+                    u.push_str(",\"newText\":")
+                    std.json.push_str(mut u, fd.new_text)
+                    u.push_byte('}')
+                }
             }
             u.push_str("],\"rawOutput\":{\"tool\":")
             std.json.push_str(mut u, name)
@@ -448,7 +466,12 @@ pub fn encode_acp_event_update(
             u.push_byte('}')
         }
         .GuardTriggered { turn, kind, detail } => {
-            u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":0,\"size\":")
+            if tracker.last_context_tokens == 0 {
+                return .None
+            }
+            u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":")
+            u.push_u64(tracker.last_context_tokens)
+            u.push_str(",\"size\":")
             u.push_u64(max_ctx)
             u.push_str(",\"_meta\":{\"turn\":")
             u.push_u64(turn)
@@ -461,6 +484,9 @@ pub fn encode_acp_event_update(
             u.push_str("}}")
         }
         .KvDrop { turn, kind, start_pos, end_pos, dropped, full_kv_len, logical_pos, drop_ms } => {
+            if full_kv_len > 0 {
+                tracker.last_context_tokens = full_kv_len
+            }
             u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":")
             u.push_u64(full_kv_len)
             u.push_str(",\"size\":")
@@ -483,8 +509,14 @@ pub fn encode_acp_event_update(
             redquill_swe_core.push_f64_json(mut u, drop_ms)
             u.push_str("}}")
         }
-        .EpochCompacted { turn, epoch, masked_messages, saved_chars } => {
-            u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":0,\"size\":")
+        .EpochCompacted { turn, epoch, masked_messages, saved_chars, context_tokens } => {
+            if context_tokens == 0 {
+                return .None
+            }
+            tracker.last_context_tokens = context_tokens
+            u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":")
+            u.push_u64(context_tokens)
+            u.push_str(",\"size\":")
             u.push_u64(max_ctx)
             u.push_str(",\"_meta\":{\"turn\":")
             u.push_u64(turn)
@@ -498,7 +530,16 @@ pub fn encode_acp_event_update(
         }
         .TurnEnd { metrics } => {
             let pct = cache_hit_pct(metrics.prompt_tokens, metrics.cached_tokens)
-            let used_ctx = if metrics.context_tokens > 0 { metrics.context_tokens } else { metrics.prompt_tokens }
+            let used_ctx = if metrics.context_tokens > 0 {
+                metrics.context_tokens
+            } else if metrics.prompt_tokens > 0 {
+                metrics.prompt_tokens
+            } else {
+                tracker.last_context_tokens
+            }
+            if used_ctx > 0 {
+                tracker.last_context_tokens = used_ctx
+            }
             u.push_str("{\"sessionUpdate\":\"usage_update\",\"used\":")
             u.push_u64(used_ctx)
             u.push_str(",\"size\":")
@@ -716,7 +757,7 @@ priv fn run_acp_prompt(
     request_permission: (str, redquill_swe_core.ToolCallData) -> PermissionChoice,
     send_line: str -> (),
 ) -> str needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
-    let tool_paths: Map<str, str> = Map.new()
+    let tracker = AcpEventTracker.new(sess.cwd, sess.last_context_tokens)
     let max_ctx = sess.max_ctx
     let guards_seen: Vec<str> = []
     let sink = TraceSink.new(sess.cwd, sid)
@@ -749,7 +790,7 @@ priv fn run_acp_prompt(
         if ev is .GuardTriggered { kind, .. } {
             guards_seen.push(kind.clone())
         }
-        if encode_acp_event_update(sid, max_ctx, guards_seen, ev, mut tool_paths) is .Some(notif) {
+        if encode_acp_event_update(sid, max_ctx, guards_seen, ev, mut tracker) is .Some(notif) {
             send_line(notif)
         }
     }
@@ -905,7 +946,16 @@ pub fn handle_acp_message(
                 if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32002, "unknown session '${sid}'")) }
                 return
             }
-            if config_id == "speed" || config_id == "reasoning_effort" || config_id == "effort" {
+            if config_id == "model" {
+                let model_raw = val.as_str() ?? ""
+                let model_trimmed = model_raw.trim()
+                if model_trimmed.is_empty() {
+                    state.sessions.insert(sid, move entry)
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid model value; expected non-empty string")) }
+                    return
+                }
+                entry.session.set_model(model_trimmed)
+            } else if config_id == "speed" || config_id == "reasoning_effort" || config_id == "effort" {
                 let .Some(eff) = parse_speed_value(val) else {
                     state.sessions.insert(sid, move entry)
                     if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "invalid speed/effort value")) }
@@ -925,7 +975,7 @@ pub fn handle_acp_message(
                 if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, "unknown configId '${config_id}'")) }
                 return
             }
-            let opts = encode_config_options(entry.session.effort, entry.session.edit_mode)
+            let opts = encode_config_options(entry.session.model, entry.session.effort, entry.session.edit_mode)
             let upd = "{\"sessionUpdate\":\"config_option_update\",\"configOptions\":${opts}}"
             send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, upd)))
             state.sessions.insert(sid, move entry)

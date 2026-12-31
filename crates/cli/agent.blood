@@ -228,16 +228,7 @@ priv fn execute_approved_batch(
             }
             let batch_out = redquill_swe_tools.execute_tool_batch(mut tool_ctx, turn, batch)
             for k in 0..batch_out.len() {
-                results.push(redquill_swe_tools.ToolOutput {
-                    content: batch_out[k].content.clone()
-                    is_error: batch_out[k].is_error
-                    spill_path: batch_out[k].spill_path.clone()
-                    target: batch_out[k].target.clone()
-                    mutated_file: batch_out[k].mutated_file
-                    edit_ok: batch_out[k].edit_ok
-                    edit_fail: batch_out[k].edit_fail
-                    bash_command: batch_out[k].bash_command.clone()
-                })
+                results.push(redquill_swe_tools.clone_tool_output(batch_out[k]))
             }
         } else if calls[i].name == "edit" {
             let run_start = i
@@ -290,16 +281,7 @@ priv fn execute_approved_batch(
             let ok_idx: u64 = 0
             for idx in 0..slot_approved.len() {
                 if slot_approved[idx] {
-                    results.push(redquill_swe_tools.ToolOutput {
-                        content: batch_out[ok_idx].content.clone()
-                        is_error: batch_out[ok_idx].is_error
-                        spill_path: batch_out[ok_idx].spill_path.clone()
-                        target: batch_out[ok_idx].target.clone()
-                        mutated_file: batch_out[ok_idx].mutated_file
-                        edit_ok: batch_out[ok_idx].edit_ok
-                        edit_fail: batch_out[ok_idx].edit_fail
-                        bash_command: batch_out[ok_idx].bash_command.clone()
-                    })
+                    results.push(redquill_swe_tools.clone_tool_output(batch_out[ok_idx]))
                     ok_idx += 1
                 } else {
                     let tc = calls[run_start + idx]
@@ -784,14 +766,15 @@ priv fn run_session_prompt(
                 s.epoch += 1
                 metrics.epochs = s.epoch
                 s.metrics.epochs = s.epoch
+                let (next_ctx, _) = measure_context_tokens(mut s, tools_json)
+                ctx_count = next_ctx
                 emit_session_event(mut s, .EpochCompacted {
                     turn
                     epoch: s.epoch
                     masked_messages: comp.masked_messages
                     saved_chars: comp.saved_chars
+                    context_tokens: ctx_count.tokens()
                 }, on_event)
-                let (next_ctx, _) = measure_context_tokens(mut s, tools_json)
-                ctx_count = next_ctx
             }
         }
         s.last_context_tokens = ctx_count.tokens()
@@ -1064,6 +1047,7 @@ priv fn run_session_prompt(
                 is_error: res.is_error
                 output: tool_content.clone()
                 spill_path: res.spill_path.clone()
+                file_diff: redquill_swe_core.clone_file_diff_opt(res.file_diff)
             }, on_event)
             s.messages.push(.Tool {
                 tool_call_id: tc.id.clone()

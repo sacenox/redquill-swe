@@ -110,6 +110,31 @@ pub struct RunMetrics {
     pub final_text: str = ""
 }
 
+pub struct FileDiff {
+    pub path: str
+    pub old_text: Option<str>
+    pub new_text: str
+}
+
+pub fn clone_file_diff(d: FileDiff) -> FileDiff {
+    let old_copy: Option<str> = match d.old_text {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    FileDiff {
+        path: d.path.clone()
+        old_text: old_copy
+        new_text: d.new_text.clone()
+    }
+}
+
+pub fn clone_file_diff_opt(opt: Option<FileDiff>) -> Option<FileDiff> {
+    match opt {
+        .Some(d) => .Some(clone_file_diff(d))
+        .None => .None
+    }
+}
+
 pub enum AgentEvent {
     RunStart { run_id: str, model: str, edit_mode: str, effort: f64, cwd: str }
     ImagesAttached { turn: u64, images: Vec<ImageMeta> }
@@ -119,10 +144,10 @@ pub enum AgentEvent {
     ThinkingDelta { turn: u64, text: str }
     ContentDelta { turn: u64, text: str }
     ToolCall { turn: u64, id: str, name: str, arguments: str }
-    ToolResult { turn: u64, id: str, name: str, is_error: bool, output: str, spill_path: str }
+    ToolResult { turn: u64, id: str, name: str, is_error: bool, output: str, spill_path: str, file_diff: Option<FileDiff> }
     GuardTriggered { turn: u64, kind: str, detail: str }
     KvDrop { turn: u64, kind: str, start_pos: u32, end_pos: u32, dropped: u64, full_kv_len: u64, logical_pos: u64, drop_ms: f64 }
-    EpochCompacted { turn: u64, epoch: u64, masked_messages: u64, saved_chars: u64 }
+    EpochCompacted { turn: u64, epoch: u64, masked_messages: u64, saved_chars: u64, context_tokens: u64 }
     TurnEnd { metrics: TurnMetrics }
     RunEnd { metrics: RunMetrics }
     Error { turn: u64, message: str }
@@ -267,7 +292,7 @@ pub fn encode_event_json(ev: AgentEvent) -> str {
             push_json_kv_str(mut out, "name", name, true)
             push_json_kv_str(mut out, "arguments", arguments, true)
         }
-        .ToolResult { turn, id, name, is_error, output, spill_path } => {
+        .ToolResult { turn, id, name, is_error, output, spill_path, .. } => {
             push_json_kv_str(mut out, "type", "tool_result", false)
             push_json_kv_u64(mut out, "turn", turn, true)
             push_json_kv_str(mut out, "id", id, true)
@@ -293,12 +318,13 @@ pub fn encode_event_json(ev: AgentEvent) -> str {
             push_json_kv_u64(mut out, "logical_pos", logical_pos, true)
             push_json_kv_f64(mut out, "drop_ms", drop_ms, true)
         }
-        .EpochCompacted { turn, epoch, masked_messages, saved_chars } => {
+        .EpochCompacted { turn, epoch, masked_messages, saved_chars, context_tokens } => {
             push_json_kv_str(mut out, "type", "epoch_compacted", false)
             push_json_kv_u64(mut out, "turn", turn, true)
             push_json_kv_u64(mut out, "epoch", epoch, true)
             push_json_kv_u64(mut out, "masked_messages", masked_messages, true)
             push_json_kv_u64(mut out, "saved_chars", saved_chars, true)
+            push_json_kv_u64(mut out, "context_tokens", context_tokens, true)
         }
         .TurnEnd { metrics } => {
             push_json_kv_str(mut out, "type", "turn_end", false)

@@ -12,6 +12,7 @@ pub struct ToolOutput {
     pub edit_ok: bool = false
     pub edit_fail: bool = false
     pub bash_command: str = ""
+    pub file_diff: Option<redquill_swe_core.FileDiff> = .None
 }
 
 pub struct ToolContext {
@@ -145,7 +146,12 @@ priv struct WriteTarget {
     display_path: str
 }
 
-priv fn finalize_written_file(target: WriteTarget, updated: str, header: str) -> ToolOutput needs { std.sys.Fs, std.sys.Process } {
+priv fn finalize_written_file(
+    target: WriteTarget,
+    updated: str,
+    header: str,
+    move file_diff: Option<redquill_swe_core.FileDiff>,
+) -> ToolOutput needs { std.sys.Fs, std.sys.Process } {
     std.sys.write_text(target.abs_path, updated) catch {
         std.sys.IoError { path, .. } => return ToolOutput {
             content: "write failed for '${path}'"
@@ -165,6 +171,7 @@ priv fn finalize_written_file(target: WriteTarget, updated: str, header: str) ->
         target: target.display_path.clone()
         mutated_file: true
         edit_ok: true
+        file_diff
     }
 }
 
@@ -215,7 +222,12 @@ priv fn exec_edit(ctx: ToolContext, args: std.json.Value) -> ToolOutput needs { 
     match outcome {
         .Applied { content, diff, lines_added, lines_removed } => {
             let header = "[edited ${path_raw}: +${lines_added} -${lines_removed}]\n${diff}"
-            finalize_written_file(WriteTarget { abs_path, display_path: path_raw }, content, header)
+            let fdiff = redquill_swe_core.FileDiff {
+                path: abs_path.clone()
+                old_text: .Some(original)
+                new_text: content.clone()
+            }
+            finalize_written_file(WriteTarget { abs_path, display_path: path_raw }, content, header, move .Some(fdiff))
         }
         .Mismatch { message, refreshed_context } => {
             let body = if refreshed_context.is_empty() {
@@ -242,6 +254,13 @@ priv fn exec_write(cwd: str, args: std.json.Value) -> ToolOutput needs { std.sys
         return ToolOutput { content: "write failed: missing required string argument 'content'", is_error: true, target: path_raw }
     }
     let abs_path = resolve_path(cwd, path_raw)
+    let existed = (try std.sys.Fs.exists(abs_path)) is .Ok(true)
+    let old_text: Option<str> = if existed {
+        let prev: Option<str> = try std.sys.Fs.read_text(abs_path)
+        prev
+    } else {
+        .None
+    }
     let parent_res = try std.path.parent(abs_path)
     if parent_res is .Ok(parent) && !parent.is_empty() {
         std.sys.Fs.make_dir_all(parent) catch {
@@ -254,7 +273,12 @@ priv fn exec_write(cwd: str, args: std.json.Value) -> ToolOutput needs { std.sys
     }
     let (lines, _) = redquill_swe_core.split_lines_exact(content)
     let header = "[wrote ${path_raw}: ${lines.len()} lines, ${content.len()} bytes]"
-    finalize_written_file(WriteTarget { abs_path, display_path: path_raw }, content, header)
+    let fdiff = redquill_swe_core.FileDiff {
+        path: abs_path.clone()
+        old_text
+        new_text: content.clone()
+    }
+    finalize_written_file(WriteTarget { abs_path, display_path: path_raw }, content, header, move .Some(fdiff))
 }
 
 priv fn exec_bash(mut ctx: ToolContext, turn: u64, call_id: str, args: std.json.Value) -> ToolOutput needs { std.sys.Fs, std.sys.Process } {
@@ -434,7 +458,7 @@ priv fn execute_edit_job(job: EditJob) -> ToolOutput needs { std.sys.Fs, std.sys
     exec_edit(ctx, args)
 }
 
-priv fn clone_tool_output(o: ToolOutput) -> ToolOutput {
+pub fn clone_tool_output(o: ToolOutput) -> ToolOutput {
     ToolOutput {
         content: o.content.clone()
         is_error: o.is_error
@@ -444,6 +468,7 @@ priv fn clone_tool_output(o: ToolOutput) -> ToolOutput {
         edit_ok: o.edit_ok
         edit_fail: o.edit_fail
         bash_command: o.bash_command.clone()
+        file_diff: redquill_swe_core.clone_file_diff_opt(o.file_diff)
     }
 }
 

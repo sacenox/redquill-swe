@@ -652,8 +652,11 @@ priv fn handle_prompt_sse(
                         slot.summary.context_tokens = full_kv_len
                         slot.summary.context_exact = true
                     }
-                    .EpochCompacted { epoch, .. } => {
+                    .EpochCompacted { epoch, context_tokens, .. } => {
                         slot.summary.epochs = epoch
+                        if context_tokens > 0 {
+                            slot.summary.context_tokens = context_tokens
+                        }
                     }
                     .TurnEnd { metrics: tm } => {
                         slot.summary.turns = tm.turn

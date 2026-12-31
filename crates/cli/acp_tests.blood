@@ -22,7 +22,7 @@ test "acp initialize, session/new, set_mode, set_model, set_config_option, set_t
         assert (init_res.get("agentInfo")?.get("name")?.as_str() ?? "") == "redquill-swe"
         assert init_res.get("agentCapabilities")?.get("loadSession")?.as_bool() ?? false
         assert init_res.get("agentCapabilities")?.get("promptCapabilities")?.get("image")?.as_bool() ?? false
-        assert init_res.get("configOptions")?.len() == 2
+        assert init_res.get("configOptions")?.len() == 3
 
         sent.clear()
         handle_acp_message(
@@ -122,12 +122,12 @@ test "acp initialize, session/new, set_mode, set_model, set_config_option, set_t
 }
 
 test "acp encodes AgentEvents into session/update notifications and permission roundtrip" {
-    let tool_paths: Map<str, str> = Map.new()
+    let tracker = AcpEventTracker.new("", 0)
     let guards: Vec<str> = []
-    let t_notif = encode_acp_event_update("s1", 65536, guards, .ThinkingDelta { turn: 1, text: "checking" }, mut tool_paths)
+    let t_notif = encode_acp_event_update("s1", 65536, guards, .ThinkingDelta { turn: 1, text: "checking" }, mut tracker)
     assert t_notif is .Some(s) && s.contains("agent_thought_chunk") && s.contains("checking")
 
-    let c_notif = encode_acp_event_update("s1", 65536, guards, .ContentDelta { turn: 1, text: "hello" }, mut tool_paths)
+    let c_notif = encode_acp_event_update("s1", 65536, guards, .ContentDelta { turn: 1, text: "hello" }, mut tracker)
     assert c_notif is .Some(s) && s.contains("agent_message_chunk") && s.contains("hello")
 
     let tc_notif = encode_acp_event_update(
@@ -135,7 +135,7 @@ test "acp encodes AgentEvents into session/update notifications and permission r
         65536,
         guards,
         .ToolCall { turn: 1, id: "call_1", name: "edit", arguments: "{\"path\":\"app.py\",\"edits\":[]}" },
-        mut tool_paths,
+        mut tracker,
     )
     assert tc_notif is .Some(s) && s.contains("\"sessionUpdate\":\"tool_call\"") && s.contains("app.py")
 
@@ -150,10 +150,81 @@ test "acp encodes AgentEvents into session/update notifications and permission r
             is_error: false
             output: "[edited app.py: +1 -1]\n--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,1 @@\n-old\n+new\n[syntax diagnostic]\nok"
             spill_path: ""
+            file_diff: .Some(redquill_swe_core.FileDiff {
+                path: "/repo/app.py"
+                old_text: .Some("line1\nold\nline3\n")
+                new_text: "line1\nnew\nline3\n"
+            })
         },
-        mut tool_paths,
+        mut tracker,
     )
-    assert tr_notif is .Some(s) && s.contains("tool_call_update") && s.contains("\"type\":\"diff\"") && s.contains("\"diagnostics\"")
+    assert tr_notif is .Some(s) && s.contains("tool_call_update") && s.contains("\"type\":\"diff\"") && s.contains("\"diagnostics\"") && s.contains("line1\\nold\\nline3\\n") && s.contains("line1\\nnew\\nline3\\n")
+
+    let tr_new = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .ToolResult {
+            turn: 1
+            id: "call_new"
+            name: "write"
+            is_error: false
+            output: "[wrote created.py: 1 lines, 6 bytes]"
+            spill_path: ""
+            file_diff: .Some(redquill_swe_core.FileDiff {
+                path: "/repo/created.py"
+                old_text: .None
+                new_text: "x = 1\n"
+            })
+        },
+        mut tracker,
+    )
+    assert tr_new is .Some(s) && s.contains("\"type\":\"diff\"") && s.contains("\"oldText\":null") && s.contains("\"newText\":\"x = 1\\n\"")
+
+    let g_zero = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .GuardTriggered { turn: 1, kind: "doom_loop", detail: "pivot" },
+        mut tracker,
+    )
+    assert g_zero is .None
+
+    let ep_zero = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .EpochCompacted { turn: 1, epoch: 2, masked_messages: 3, saved_chars: 900, context_tokens: 0 },
+        mut tracker,
+    )
+    assert ep_zero is .None
+
+    let ts_notif = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .TurnStart { attempt: 1, turn: 1, epoch: 1, context_tokens: 4200, context_exact: true },
+        mut tracker,
+    )
+    assert ts_notif is .None
+
+    let g_live = encode_acp_event_update(
+        "s1",
+        65536,
+        ["doom_loop"],
+        .GuardTriggered { turn: 1, kind: "doom_loop", detail: "pivot" },
+        mut tracker,
+    )
+    assert g_live is .Some(s) && s.contains("\"used\":4200") && s.contains("\"guard_triggered\":\"doom_loop\"")
+
+    let ep_live = encode_acp_event_update(
+        "s1",
+        65536,
+        guards,
+        .EpochCompacted { turn: 2, epoch: 2, masked_messages: 4, saved_chars: 1800, context_tokens: 2100 },
+        mut tracker,
+    )
+    assert ep_live is .Some(s) && s.contains("\"used\":2100") && s.contains("\"epoch_compacted\":2")
 
     let u_notif = encode_acp_event_update(
         "s1",
@@ -170,7 +241,7 @@ test "acp encodes AgentEvents into session/update notifications and permission r
                 decode_ms: 25.0
             }
         },
-        mut tool_paths,
+        mut tracker,
     )
     assert u_notif is .Some(s) && s.contains("usage_update") && s.contains("90.00")
 
@@ -294,5 +365,251 @@ test "acp session/prompt forwards image content blocks to chat completions over 
             assert last_resp.contains("\"stopReason\":\"end_turn\"")
             assert last_resp.contains("\"images_attached\":1")
         }
+    }
+}
+
+priv fn make_custom_tool_call_json(call_id: str, name: str, args_json: str, prompt_toks: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(args_json.len() + 320)
+    out.push_str("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":")
+    std.json.push_str(mut out, call_id)
+    out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"arguments\":")
+    std.json.push_str(mut out, args_json)
+    out.push_str("}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":")
+    out.push_u64(prompt_toks)
+    out.push_str(",\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":")
+    out.push_u64(prompt_toks)
+    out.push_str("}},\"timings\":{\"prompt_ms\":2.0,\"predicted_ms\":8.0}}")
+    out.to_str() ?? "{}"
+}
+
+test "acp issue 1 regression: full-file diff on multi-hunk edit and write, no zero usage_update, model configOption" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_issue1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let orig_lines: Vec<str> = []
+        let expected_lines: Vec<str> = []
+        for i in 1..=16 {
+            orig_lines.push("line_${i}_orig")
+            if i == 2 {
+                expected_lines.push("line_2_edited")
+            } else if i == 15 {
+                expected_lines.push("line_15_edited")
+            } else {
+                expected_lines.push("line_${i}_orig")
+            }
+        }
+        let orig_text = "${std.text.join(orig_lines, "\n")}\n"
+        let expected_text = "${std.text.join(expected_lines, "\n")}\n"
+        let target_path = std.path.join(root, "multi.txt")
+        std.sys.write_text(target_path, orig_text)?
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let state = AcpState.new(move AcpConfig {
+            base_url
+            cwd: root.clone()
+            auto_approve: true
+        })
+        let sent: Vec<str> = []
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        let new_v = std.json.Value.parse(sent[0])?
+        let new_res = new_v.get("result")?
+        let sid = new_res.get("sessionId")?.as_str() ?? ""
+        let cfg_opts = new_res.get("configOptions")?
+        let has_model_cfg = false
+        for i in 0..cfg_opts.len() {
+            if cfg_opts.at_view(i) is .Some(opt) {
+                let cid = if opt.get_view("id") is .Some(v) { v.as_str() ?? "" } else { "" }
+                let cat = if opt.get_view("category") is .Some(v) { v.as_str() ?? "" } else { "" }
+                if cid == "model" && cat == "model" {
+                    has_model_cfg = true
+                }
+            }
+        }
+        assert has_model_cfg
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"model\",\"value\":\"   \"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 1
+        assert sent[0].contains("-32602")
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"${sid}\",\"configId\":\"model\",\"value\":\"Inkling-2-Pro\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _ => .AllowOnce },
+            { line => sent.push(line.clone()) },
+        )
+        assert sent.len() == 2
+        let notif_v = std.json.Value.parse(sent[0])?
+        let notif_opts = notif_v.get("params")?.get("update")?.get("configOptions")?
+        assert notif_opts.len() == 3
+        let resp_v = std.json.Value.parse(sent[1])?
+        let resp_opts = resp_v.get("result")?.get("configOptions")?
+        assert resp_opts.len() == 3
+        assert (resp_opts.at(0)?.get("currentValue")?.as_str() ?? "") == "Inkling-2-Pro"
+
+        sent.clear()
+        let empty_path = std.path.join(root, "empty.txt")
+        std.sys.write_text(empty_path, "")?
+        let h2 = redquill_swe_core.line_hash("line_2_orig")
+        let h15 = redquill_swe_core.line_hash("line_15_orig")
+        let edit_args = "{\"path\":\"multi.txt\",\"edits\":[{\"op\":\"replace\",\"anchor\":\"2:${h2}\",\"content\":\"line_2_edited\"},{\"op\":\"replace\",\"anchor\":\"15:${h15}\",\"content\":\"line_15_edited\"}]}"
+        let write_new_args = "{\"path\":\"brand_new.txt\",\"content\":\"hello new\\n\"}"
+        let write_over_args = "{\"path\":\"brand_new.txt\",\"content\":\"hello updated\\n\"}"
+        let write_empty_args = "{\"path\":\"empty.txt\",\"content\":\"now filled\\n\"}"
+        let captured_model_body: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move captured_model_body)
+
+        scope {
+            let srv = fork {
+                let cap_bg = captured_model_body.share()
+                defer std.sync.Shared.release_mutex(move cap_bg)
+                let chat_turn: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 200u16, "OK", "{\"count\":420,\"tokens\":[1,2,3]}")
+                    } else if head.path == "/v1/chat/completions" {
+                        chat_turn += 1
+                        if chat_turn == 1 {
+                            cap_bg.with_mutex { mut st => st = body.clone() }
+                            send_mock_http_json(cfd, 200u16, "OK", make_custom_tool_call_json("tc_edit", "edit", edit_args, 420))
+                        } else if chat_turn == 2 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_custom_tool_call_json("tc_wnew", "write", write_new_args, 520))
+                        } else if chat_turn == 3 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_custom_tool_call_json("tc_wover", "write", write_over_args, 620))
+                        } else if chat_turn == 4 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_custom_tool_call_json("tc_wempty", "write", write_empty_args, 660))
+                        } else if chat_turn == 5 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("Done without verifying.", 700))
+                        } else {
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("Confirmed complete.", 760))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            handle_acp_message(
+                mut state,
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"prompt\":[{\"type\":\"text\",\"text\":\"Edit and write files\"}]}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, _ => .AllowOnce },
+                { line => sent.push(line.clone()) },
+            )
+            std.tasks.Task.join_ok(move srv)
+        }
+
+        let first_req_body = captured_model_body.with_mutex { mut st => st.clone() }
+        assert first_req_body.contains("\"model\":\"Inkling-2-Pro\"")
+
+        let expected_new_path = std.path.normalize(std.path.join(root, "brand_new.txt"))
+        let expected_edit_path = std.path.normalize(target_path)
+        let expected_empty_path = std.path.normalize(empty_path)
+        let saw_edit_diff = false
+        let saw_write_new_diff = false
+        let saw_write_over_diff = false
+        let saw_write_empty_diff = false
+        let saw_guard_usage = false
+        let saw_zero_usage = false
+        for i in 0..sent.len() {
+            let msg = std.json.Value.parse(sent[i])?
+            if msg.get_view("method") is .Some(mv) && (mv.as_str() ?? "") == "session/update" {
+                let upd = msg.get("params")?.get("update")?
+                let kind = upd.get("sessionUpdate")?.as_str() ?? ""
+                if kind == "usage_update" {
+                    let used = upd.get("used")?.as_u64() ?? 0
+                    if used == 0 {
+                        saw_zero_usage = true
+                    }
+                    if upd.get_view("_meta") is .Some(meta) {
+                        if meta.get_view("guard_triggered") is .Some(gv) && (gv.as_str() ?? "") == "completion_gate" {
+                            assert used > 0
+                            saw_guard_usage = true
+                        }
+                    }
+                }
+                if kind == "tool_call_update" {
+                    let tcid = upd.get("toolCallId")?.as_str() ?? ""
+                    let content_arr = upd.get("content")?
+                    for j in 0..content_arr.len() {
+                        if content_arr.at_view(j) is .Some(item) {
+                            let ctype = if item.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+                            if ctype == "diff" {
+                                let dpath = if item.get_view("path") is .Some(pv) { pv.as_str() ?? "" } else { "" }
+                                let new_t = if item.get_view("newText") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+                                if tcid == "tc_edit" {
+                                    let old_t = if item.get_view("oldText") is .Some(ov) { ov.as_str() ?? "" } else { "" }
+                                    assert dpath == expected_edit_path
+                                    assert old_t == orig_text
+                                    assert new_t == expected_text
+                                    saw_edit_diff = true
+                                } else if tcid == "tc_wnew" {
+                                    assert dpath == expected_new_path
+                                    assert item.get_view("oldText") is .Some(ov) && ov.is_null()
+                                    assert new_t == "hello new\n"
+                                    saw_write_new_diff = true
+                                } else if tcid == "tc_wover" {
+                                    assert dpath == expected_new_path
+                                    let old_t = if item.get_view("oldText") is .Some(ov) { ov.as_str() ?? "" } else { "" }
+                                    assert old_t == "hello new\n"
+                                    assert new_t == "hello updated\n"
+                                    saw_write_over_diff = true
+                                } else if tcid == "tc_wempty" {
+                                    assert dpath == expected_empty_path
+                                    assert item.get_view("oldText") is .Some(ov) && !ov.is_null() && (ov.as_str() ?? "x") == ""
+                                    assert new_t == "now filled\n"
+                                    saw_write_empty_diff = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert saw_edit_diff
+        assert saw_write_new_diff
+        assert saw_write_over_diff
+        assert saw_write_empty_diff
+        assert saw_guard_usage
+        assert !saw_zero_usage
     }
 }
