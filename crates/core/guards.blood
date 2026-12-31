@@ -618,8 +618,15 @@ pub fn render_context_for_tokenize(messages: Vec<ChatMessage>, tools_json: str) 
                 out.push_str(content)
                 out.push_byte('\n')
             }
-            .User { content } => {
+            .User { content, images } => {
                 out.push_str("user:\n")
+                for j in 0..images.len() {
+                    out.push_str("[image: ")
+                    out.push_str(images[j].label)
+                    out.push_str(" (")
+                    out.push_str(images[j].mime)
+                    out.push_str(")]\n")
+                }
                 out.push_str(content)
                 out.push_byte('\n')
             }
@@ -652,12 +659,33 @@ pub fn render_context_for_tokenize(messages: Vec<ChatMessage>, tools_json: str) 
     out.to_str() ?? ""
 }
 
+pub fn estimate_message_tokens(msg: ChatMessage) -> u64 {
+    match msg {
+        .System { content } => (content.len() + 16 + 3) / 4
+        .User { content, images } => {
+            (content.len() + 16 + 3) / 4 + images.len() * IMAGE_FALLBACK_TOKENS
+        }
+        .Assistant { reasoning_content, content, tool_calls } => {
+            let chars = reasoning_content.len() + content.len() + 24
+            for j in 0..tool_calls.len() {
+                chars += tool_calls[j].name.len() + tool_calls[j].arguments.len() + 24
+            }
+            (chars + 3) / 4
+        }
+        .Tool { name, content, .. } => (name.len() + content.len() + 24 + 3) / 4
+    }
+}
+
 pub fn estimate_context_tokens(messages: Vec<ChatMessage>, tools_chars: u64) -> u64 {
     let chars = tools_chars
+    let image_tokens: u64 = 0
     for i in 0..messages.len() {
         match messages[i] {
             .System { content } => { chars += content.len() + 16 }
-            .User { content } => { chars += content.len() + 16 }
+            .User { content, images } => {
+                chars += content.len() + 16
+                image_tokens += images.len() * IMAGE_FALLBACK_TOKENS
+            }
             .Assistant { reasoning_content, content, tool_calls } => {
                 chars += reasoning_content.len() + content.len() + 24
                 for j in 0..tool_calls.len() {
@@ -669,7 +697,7 @@ pub fn estimate_context_tokens(messages: Vec<ChatMessage>, tools_chars: u64) -> 
             }
         }
     }
-    (chars + 3) / 4
+    (chars + 3) / 4 + image_tokens
 }
 
 pub const KV_DROP_SWA_TAIL_MARGIN: u64 = 1056

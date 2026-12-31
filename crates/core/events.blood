@@ -58,6 +58,7 @@ pub struct RunConfig {
     pub retry: u64 = 1
     pub kv_drop: bool = true
     pub kv_drop_threshold: f64 = DEFAULT_KV_DROP_THRESHOLD
+    pub image_paths: Vec<str> = []
     pub cwd: str = "."
 }
 
@@ -104,12 +105,14 @@ pub struct RunMetrics {
     pub kv_drops_count: u64 = 0
     pub kv_tokens_dropped: u64 = 0
     pub kv_drop_ms_total: f64 = 0.0
+    pub images_attached: u64 = 0
     pub elapsed_ms: u64 = 0
     pub final_text: str = ""
 }
 
 pub enum AgentEvent {
     RunStart { run_id: str, model: str, edit_mode: str, effort: f64, cwd: str }
+    ImagesAttached { turn: u64, images: Vec<ImageMeta> }
     AttemptStart { attempt: u64, max_attempts: u64, seed: Option<i64> }
     AttemptFailed { attempt: u64, max_attempts: u64, reason: str, rolled_back: bool, post_mortem: str }
     TurnStart { attempt: u64, turn: u64, epoch: u64, context_tokens: u64, context_exact: bool }
@@ -204,6 +207,21 @@ pub fn encode_event_json(ev: AgentEvent) -> str {
             push_json_kv_str(mut out, "edit_mode", edit_mode, true)
             push_json_kv_f64(mut out, "effort", effort, true)
             push_json_kv_str(mut out, "cwd", cwd, true)
+        }
+        .ImagesAttached { turn, images } => {
+            push_json_kv_str(mut out, "type", "images_attached", false)
+            push_json_kv_u64(mut out, "turn", turn, true)
+            push_json_kv_u64(mut out, "count", images.len(), true)
+            out.push_str(",\"images\":[")
+            for i in 0..images.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_byte('{')
+                push_json_kv_str(mut out, "label", images[i].label, false)
+                push_json_kv_str(mut out, "mime", images[i].mime, true)
+                push_json_kv_u64(mut out, "bytes", images[i].bytes, true)
+                out.push_byte('}')
+            }
+            out.push_byte(']')
         }
         .AttemptStart { attempt, max_attempts, seed } => {
             push_json_kv_str(mut out, "type", "attempt_start", false)
@@ -307,6 +325,7 @@ pub fn encode_event_json(ev: AgentEvent) -> str {
             push_json_kv_u64(mut out, "kv_drops_count", metrics.kv_drops_count, true)
             push_json_kv_u64(mut out, "kv_tokens_dropped", metrics.kv_tokens_dropped, true)
             push_json_kv_f64(mut out, "kv_drop_ms_total", metrics.kv_drop_ms_total, true)
+            push_json_kv_u64(mut out, "images_attached", metrics.images_attached, true)
             push_json_kv_u64(mut out, "elapsed_ms", metrics.elapsed_ms, true)
             push_json_kv_str(mut out, "final_text", metrics.final_text, true)
         }

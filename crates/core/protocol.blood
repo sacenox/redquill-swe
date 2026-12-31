@@ -89,7 +89,7 @@ pub struct ToolCallData {
 
 pub enum ChatMessage {
     System { content: str }
-    User { content: str }
+    User { content: str, images: Vec<ImageAttachment> }
     Assistant { reasoning_content: str, content: str, tool_calls: Vec<ToolCallData> }
     Tool { tool_call_id: str, name: str, content: str, is_error: bool, spill_path: str, masked: bool }
 }
@@ -115,9 +115,25 @@ priv fn push_chat_messages_json(mut out: std.bytes.Bytes, messages: Vec<ChatMess
                 push_json_kv_str(mut out, "role", "system", false)
                 push_json_kv_str(mut out, "content", content, true)
             }
-            .User { content } => {
+            .User { content, images } => {
                 push_json_kv_str(mut out, "role", "user", false)
-                push_json_kv_str(mut out, "content", content, true)
+                if images.is_empty() {
+                    push_json_kv_str(mut out, "content", content, true)
+                } else {
+                    out.push_str(",\"content\":[")
+                    for j in 0..images.len() {
+                        if j > 0 { out.push_byte(',') }
+                        out.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":")
+                        std.json.push_str(mut out, images[j].data_url)
+                        out.push_str("}}")
+                    }
+                    if !content.is_empty() {
+                        out.push_str(",{\"type\":\"text\",\"text\":")
+                        std.json.push_str(mut out, content)
+                        out.push_byte('}')
+                    }
+                    out.push_byte(']')
+                }
             }
             .Assistant { reasoning_content, content, tool_calls } => {
                 push_json_kv_str(mut out, "role", "assistant", false)

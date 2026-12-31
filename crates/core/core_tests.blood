@@ -223,7 +223,7 @@ test "epoch masking compacts old tool payloads and reasoning while keeping recen
     let big_str = big.to_str() ?? ""
     let msgs: Vec<ChatMessage> = [
         .System { content: "sys" }
-        .User { content: "fix bug" }
+        .User { content: "fix bug", images: [] }
         .Assistant { reasoning_content: big_str.clone(), content: "", tool_calls: [ToolCallData { id: "c1", name: "bash", arguments: "{}" }] }
         .Tool { tool_call_id: "c1", name: "bash", content: big_str.clone(), is_error: false, spill_path: ".redquill-swe/spill/1_c1.log", masked: false }
         .Assistant { reasoning_content: "recent think", content: "", tool_calls: [ToolCallData { id: "c2", name: "read", arguments: "{}" }] }
@@ -306,7 +306,7 @@ test "request json echoes reasoning_content verbatim and sets is_error on failed
         model: "Inkling-2-Mini"
         messages: [
             .System { content: prompt }
-            .User { content: "hi" }
+            .User { content: "hi", images: [] }
             .Assistant {
                 reasoning_content: "exact thought"
                 content: ""
@@ -371,7 +371,7 @@ test "epoch compaction triggers at 65 percent and renders tokenize text" {
     assert est.tokens() == 999 && !est.is_exact()
     let msgs: Vec<ChatMessage> = [
         .System { content: "sys" }
-        .User { content: "fix bug" }
+        .User { content: "fix bug", images: [] }
         .Assistant { reasoning_content: "thought", content: "ok", tool_calls: [ToolCallData { id: "c1", name: "read", arguments: "{\"path\":\"a.py\"}" }] }
         .Tool { tool_call_id: "c1", name: "read", content: "1:aa|x", is_error: false, spill_path: "", masked: false }
     ]
@@ -605,7 +605,7 @@ test "kv drop json codecs, KvDropResult parsing, and threshold helpers" {
     assert parse_kv_drop_response_json(500u16, "internal error") is .None
 
     let tok_json = encode_tokenize_messages_json(
-        [.System { content: "sys" }, .User { content: "hi" }],
+        [.System { content: "sys" }, .User { content: "hi", images: [] }],
         .Hashline,
         0.7,
     )
@@ -688,4 +688,186 @@ test "LoopGuard tracks consecutive noop bash calls and resets on real tool calls
     assert lg.record_tool("bash", ":") is .Some(.Hint { consecutive: 1 })
     assert lg.record_tool("bash", "echo hi > out.txt") is .None
     assert lg.consecutive_noop_bash() == 0
+}
+
+test "detect_image_mime identifies PNG, JPEG, GIF, WebP, BMP and rejects unknown or empty bytes" {
+    let empty: Vec<u8> = []
+    assert detect_image_mime(empty).is_err()
+
+    let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    assert detect_image_mime(png) is .Ok("image/png")
+
+    let jpg: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8]
+    assert detect_image_mime(jpg) is .Ok("image/jpeg")
+
+    let gif: Vec<u8> = ['G', 'I', 'F', '8', '9', 'a']
+    assert detect_image_mime(gif) is .Ok("image/gif")
+
+    let webp: Vec<u8> = ['R', 'I', 'F', 'F', 0u8, 0u8, 0u8, 0u8, 'W', 'E', 'B', 'P']
+    assert detect_image_mime(webp) is .Ok("image/webp")
+
+    let bmp: Vec<u8> = ['B', 'M', 0x10u8, 0x00u8]
+    assert detect_image_mime(bmp) is .Ok("image/bmp")
+
+    let bad_riff: Vec<u8> = ['R', 'I', 'F', 'F', 0u8, 0u8, 0u8, 0u8, 'W', 'A', 'V', 'E']
+    assert detect_image_mime(bad_riff).is_err()
+
+    let txt: Vec<u8> = ['h', 'e', 'l', 'l', 'o']
+    assert detect_image_mime(txt).is_err()
+}
+
+test "encode_base64 matches RFC 4648 vectors and binary payloads" {
+    let empty: Vec<u8> = []
+    assert encode_base64(empty) == ""
+    assert encode_base64(std.bytes.of_str("f")) == "Zg=="
+    assert encode_base64(std.bytes.of_str("fo")) == "Zm8="
+    assert encode_base64(std.bytes.of_str("foo")) == "Zm9v"
+    assert encode_base64(std.bytes.of_str("foob")) == "Zm9vYg=="
+    assert encode_base64(std.bytes.of_str("fooba")) == "Zm9vYmE="
+    assert encode_base64(std.bytes.of_str("foobar")) == "Zm9vYmFy"
+    let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    assert encode_base64(png) == "iVBORw0KGgo="
+}
+
+test "build_image_data_url and validate_image_data_url enforce format and reject remote URLs" {
+    let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    let built = build_image_data_url(png, "shot.png")
+    assert built.is_ok()
+    if built is .Ok(att) {
+        assert att.mime == "image/png"
+        assert att.label == "shot.png"
+        assert att.raw_bytes == 8
+        assert att.data_url == "data:image/png;base64,iVBORw0KGgo="
+        assert strip_data_url_base64(att.data_url) == "iVBORw0KGgo="
+    }
+
+    assert validate_image_data_url("https://example.com/a.png", "remote").is_err()
+    assert validate_image_data_url("http://127.0.0.1/a.png", "remote").is_err()
+    assert validate_image_data_url("data:text/plain;base64,Zm9v", "txt").is_err()
+    assert validate_image_data_url("data:image/svg+xml;base64,Zm9v", "svg").is_err()
+    assert validate_image_data_url("data:image/png;base64,", "empty").is_err()
+    let valid = validate_image_data_url("data:image/jpg;base64,iVBORw0KGgo=", "photo.jpg")
+    assert valid is .Ok(v) && v.mime == "image/jpeg" && v.raw_bytes == 8
+    let from_b64 = image_attachment_from_base64("image/webp", "UklGRgAA", "clip.webp")
+    assert from_b64 is .Ok(w) && w.mime == "image/webp" && w.data_url == "data:image/webp;base64,UklGRgAA"
+}
+
+test "multimodal messages serialize identically for chat completions and tokenize while keeping text-only as string" {
+    let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+    let .Ok(img) = build_image_data_url(png, "ui.png") else {
+        assert false
+        return
+    }
+    let text_only_msgs: Vec<ChatMessage> = [
+        .System { content: "sys" }
+        .User { content: "plain text", images: [] }
+    ]
+    let text_only_tok = encode_tokenize_messages_json(text_only_msgs, .Hashline, 0.7)
+    let text_only_v = std.json.Value.parse(text_only_tok)?
+    let text_only_msgs_v = text_only_v.get("messages")?
+    let text_only_u = if text_only_msgs_v.at_view(1) is .Some(m) {
+        if m.get_view("content") is .Some(cv) { cv.as_str() ?? "" } else { "" }
+    } else { "" }
+    assert text_only_u == "plain text"
+
+    let mm_msgs: Vec<ChatMessage> = [
+        .System { content: "sys" }
+        .User { content: "describe this screenshot", images: [img] }
+    ]
+    let chat_json = encode_chat_request_json(ChatRequest {
+        model: "Inkling-2-Mini"
+        messages: [
+            .System { content: "sys" }
+            .User {
+                content: "describe this screenshot"
+                images: [ImageAttachment {
+                    mime: "image/png"
+                    data_url: "data:image/png;base64,iVBORw0KGgo="
+                    label: "ui.png"
+                    raw_bytes: 8
+                }]
+            }
+        ]
+        edit_mode: .Hashline
+        reasoning_effort: 0.7
+        temperature: 1.0
+        top_p: 1.0
+    })
+    let tok_json = encode_tokenize_messages_json(mm_msgs, .Hashline, 0.7)
+    let chat_v = std.json.Value.parse(chat_json)?
+    let tok_v = std.json.Value.parse(tok_json)?
+    let chat_msgs_encoded = chat_v.get("messages")?.encode()
+    let tok_msgs_encoded = tok_v.get("messages")?.encode()
+    assert chat_msgs_encoded == tok_msgs_encoded
+
+    let tok_msgs_v = tok_v.get("messages")?
+    let .Some(u1) = tok_msgs_v.at_view(1) else {
+        assert false
+        return
+    }
+    let .Some(user_content) = u1.get_view("content") else {
+        assert false
+        return
+    }
+    assert user_content.is_array()
+    assert user_content.len() == 2
+    let .Some(p0) = user_content.at_view(0) else {
+        assert false
+        return
+    }
+    let .Some(p1) = user_content.at_view(1) else {
+        assert false
+        return
+    }
+    let p0_type = if p0.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+    let p0_url = if p0.get_view("image_url") is .Some(iu) {
+        if iu.get_view("url") is .Some(uv) { uv.as_str() ?? "" } else { "" }
+    } else { "" }
+    let p1_type = if p1.get_view("type") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+    let p1_text = if p1.get_view("text") is .Some(tv) { tv.as_str() ?? "" } else { "" }
+    assert p0_type == "image_url"
+    assert p0_url == "data:image/png;base64,iVBORw0KGgo="
+    assert p1_type == "text"
+    assert p1_text == "describe this screenshot"
+}
+
+test "estimate_message_tokens uses fixed fallback per image instead of base64 char count" {
+    let huge_b64 = std.bytes.Bytes.with_capacity(40032)
+    huge_b64.push_str("data:image/png;base64,")
+    for _ in 0..10000 {
+        huge_b64.push_str("AAAA")
+    }
+    let big_url = huge_b64.to_str() ?? ""
+    assert big_url.len() > 40000
+    let text_msg = ChatMessage.User { content: "fix layout", images: [] }
+    let img_msg = ChatMessage.User {
+        content: "fix layout"
+        images: [
+            ImageAttachment { mime: "image/png", data_url: big_url.clone(), label: "a.png", raw_bytes: 30000 }
+            ImageAttachment { mime: "image/png", data_url: big_url.clone(), label: "b.png", raw_bytes: 30000 }
+        ]
+    }
+    let t_text = estimate_message_tokens(text_msg)
+    let t_img = estimate_message_tokens(img_msg)
+    assert t_img == t_text + 2 * IMAGE_FALLBACK_TOKENS
+    assert t_img < 600
+
+    let ctx_est = estimate_context_tokens([
+        .System { content: "sys" }
+        .User {
+            content: "fix layout"
+            images: [ImageAttachment { mime: "image/png", data_url: "data:image/png;base64,${big_url}", label: "a.png", raw_bytes: 30000 }]
+        }
+    ], 100)
+    assert ctx_est < 400
+
+    let ev_json = encode_event_json(.ImagesAttached {
+        turn: 1
+        images: [ImageMeta { label: "a.png", mime: "image/png", bytes: 30000 }]
+    })
+    assert ev_json.contains("\"type\":\"images_attached\"")
+    assert ev_json.contains("\"label\":\"a.png\"")
+    assert ev_json.contains("\"mime\":\"image/png\"")
+    assert ev_json.contains("\"bytes\":30000")
+    assert !ev_json.contains("data:image/")
 }
