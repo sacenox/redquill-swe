@@ -53,12 +53,17 @@ pub struct RunConfig {
     pub max_thinking_chars: u64 = 24000
     pub edit_mode: EditMode = .Hashline
     pub json_output: bool = false
+    pub reset_kv: bool = false
+    pub retry: u64 = 1
     pub cwd: str = "."
 }
 
 pub struct TurnMetrics {
+    pub attempt: u64 = 1
     pub turn: u64
     pub epoch: u64
+    pub context_tokens: u64 = 0
+    pub context_exact: bool = false
     pub prompt_tokens: u64 = 0
     pub cached_tokens: u64 = 0
     pub completion_tokens: u64 = 0
@@ -79,6 +84,7 @@ pub struct RunMetrics {
     pub edit_mode: EditMode
     pub effort: f64
     pub outcome: RunOutcome
+    pub attempts: u64 = 1
     pub turns: u64 = 0
     pub epochs: u64 = 1
     pub prompt_tokens: u64 = 0
@@ -95,7 +101,9 @@ pub struct RunMetrics {
 
 pub enum AgentEvent {
     RunStart { run_id: str, model: str, edit_mode: str, effort: f64, cwd: str }
-    TurnStart { turn: u64, epoch: u64 }
+    AttemptStart { attempt: u64, max_attempts: u64, seed: Option<i64> }
+    AttemptFailed { attempt: u64, max_attempts: u64, reason: str, rolled_back: bool, post_mortem: str }
+    TurnStart { attempt: u64, turn: u64, epoch: u64, context_tokens: u64, context_exact: bool }
     ThinkingDelta { turn: u64, text: str }
     ContentDelta { turn: u64, text: str }
     ToolCall { turn: u64, id: str, name: str, arguments: str }
@@ -153,8 +161,11 @@ priv fn push_json_kv_f64(mut out: std.bytes.Bytes, key: str, val: f64, comma: bo
 }
 
 pub fn encode_turn_metrics_fields(mut out: std.bytes.Bytes, m: TurnMetrics) {
+    push_json_kv_u64(mut out, "attempt", m.attempt, true)
     push_json_kv_u64(mut out, "turn", m.turn, true)
     push_json_kv_u64(mut out, "epoch", m.epoch, true)
+    push_json_kv_u64(mut out, "context_tokens", m.context_tokens, true)
+    push_json_kv_bool(mut out, "context_exact", m.context_exact, true)
     push_json_kv_u64(mut out, "prompt_tokens", m.prompt_tokens, true)
     push_json_kv_u64(mut out, "cached_tokens", m.cached_tokens, true)
     push_json_kv_u64(mut out, "completion_tokens", m.completion_tokens, true)
@@ -181,10 +192,32 @@ pub fn encode_event_json(ev: AgentEvent) -> str {
             push_json_kv_f64(mut out, "effort", effort, true)
             push_json_kv_str(mut out, "cwd", cwd, true)
         }
-        .TurnStart { turn, epoch } => {
+        .AttemptStart { attempt, max_attempts, seed } => {
+            push_json_kv_str(mut out, "type", "attempt_start", false)
+            push_json_kv_u64(mut out, "attempt", attempt, true)
+            push_json_kv_u64(mut out, "max_attempts", max_attempts, true)
+            out.push_str(",\"seed\":")
+            if seed is .Some(sv) {
+                out.push_i64(sv)
+            } else {
+                out.push_str("null")
+            }
+        }
+        .AttemptFailed { attempt, max_attempts, reason, rolled_back, post_mortem } => {
+            push_json_kv_str(mut out, "type", "attempt_failed", false)
+            push_json_kv_u64(mut out, "attempt", attempt, true)
+            push_json_kv_u64(mut out, "max_attempts", max_attempts, true)
+            push_json_kv_str(mut out, "reason", reason, true)
+            push_json_kv_bool(mut out, "rolled_back", rolled_back, true)
+            push_json_kv_str(mut out, "post_mortem", post_mortem, true)
+        }
+        .TurnStart { attempt, turn, epoch, context_tokens, context_exact } => {
             push_json_kv_str(mut out, "type", "turn_start", false)
+            push_json_kv_u64(mut out, "attempt", attempt, true)
             push_json_kv_u64(mut out, "turn", turn, true)
             push_json_kv_u64(mut out, "epoch", epoch, true)
+            push_json_kv_u64(mut out, "context_tokens", context_tokens, true)
+            push_json_kv_bool(mut out, "context_exact", context_exact, true)
         }
         .ThinkingDelta { turn, text } => {
             push_json_kv_str(mut out, "type", "thinking_delta", false)
@@ -236,6 +269,7 @@ pub fn encode_event_json(ev: AgentEvent) -> str {
             push_json_kv_str(mut out, "edit_mode", metrics.edit_mode.as_str(), true)
             push_json_kv_f64(mut out, "effort", metrics.effort, true)
             push_json_kv_str(mut out, "outcome", metrics.outcome.as_str(), true)
+            push_json_kv_u64(mut out, "attempts", metrics.attempts, true)
             push_json_kv_u64(mut out, "turns", metrics.turns, true)
             push_json_kv_u64(mut out, "epochs", metrics.epochs, true)
             push_json_kv_u64(mut out, "prompt_tokens", metrics.prompt_tokens, true)

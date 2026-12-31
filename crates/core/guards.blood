@@ -149,6 +149,249 @@ pub fn DoomLoopDetector.record_success(mut d: DoomLoopDetector, tool: str, targe
     }
 }
 
+pub fn DoomLoopDetector.has_active_loop(d: DoomLoopDetector) -> bool {
+    let active = false
+    d.counts.for_each { _, count =>
+        if count >= d.threshold {
+            active = true
+        }
+    }
+    active
+}
+
+@overflow(wrap)
+pub fn fnv1a_hex(data: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..data.len() {
+        h = (h ^ data.byte(i).to_u64()) * 1099511628211u64
+    }
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16)
+    let shift: u64 = 60
+    loop {
+        let nibble = (h >> shift) & 15u64
+        out.push_byte(hex_chars.byte(nibble))
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+pub enum WatermarkState {
+    NoEdits
+    EditedUnverified
+    Verified {
+        fingerprint: str
+        verified_turn: u64
+        churn_turns: u64
+        nudge_sent: bool
+        regression_flagged: bool
+        edited_since_green: bool
+    }
+}
+
+pub enum WatermarkVerdict {
+    Ok
+    NudgeFinish {
+        verified_turn: u64
+        fingerprint: str
+        churn_turns: u64
+        guidance: str
+    }
+    Regression {
+        verified_turn: u64
+        fingerprint: str
+        guidance: str
+    }
+}
+
+pub struct TerminationWatermark {
+    churn_threshold: u64
+    state: WatermarkState
+}
+
+pub fn TerminationWatermark.new(churn_threshold: u64 = 2) -> TerminationWatermark {
+    let cap = if churn_threshold == 0 { 2 } else { churn_threshold }
+    TerminationWatermark { churn_threshold: cap, state: .NoEdits }
+}
+
+pub fn TerminationWatermark.on_new_user_prompt(mut w: TerminationWatermark) {
+    w.state = .NoEdits
+}
+
+pub fn TerminationWatermark.is_verified(w: TerminationWatermark) -> bool {
+    w.state is .Verified { .. }
+}
+
+pub fn TerminationWatermark.verified_fingerprint(w: TerminationWatermark) -> Option<str> {
+    match w.state {
+        .Verified { fingerprint, .. } => .Some(fingerprint.clone())
+        _ => .None
+    }
+}
+
+pub fn TerminationWatermark.churn_turns(w: TerminationWatermark) -> u64 {
+    match w.state {
+        .Verified { churn_turns, .. } => churn_turns
+        _ => 0
+    }
+}
+
+@derive(Copy, Eq)
+pub enum VerifyOutcome {
+    None
+    Passed
+    Failed
+}
+
+pub struct TurnWatermarkSignal {
+    pub turn: u64
+    pub edited: bool = false
+    pub verify: VerifyOutcome = .None
+    pub fingerprint: str = ""
+}
+
+pub fn TerminationWatermark.record_turn(
+    mut w: TerminationWatermark,
+    sig: TurnWatermarkSignal,
+) -> WatermarkVerdict {
+    let turn = sig.turn
+    let turn_edited = sig.edited
+    let verify_passed = sig.verify is .Passed
+    let verify_failed = sig.verify is .Failed
+    let current_fingerprint = sig.fingerprint
+    match w.state {
+        .NoEdits => {
+            if turn_edited {
+                if verify_passed && !verify_failed {
+                    w.state = .Verified {
+                        fingerprint: current_fingerprint.clone()
+                        verified_turn: turn
+                        churn_turns: 0
+                        nudge_sent: false
+                        regression_flagged: false
+                        edited_since_green: false
+                    }
+                } else {
+                    w.state = .EditedUnverified
+                }
+            }
+            .Ok
+        }
+        .EditedUnverified => {
+            if verify_passed && !verify_failed {
+                w.state = .Verified {
+                    fingerprint: current_fingerprint.clone()
+                    verified_turn: turn
+                    churn_turns: 0
+                    nudge_sent: false
+                    regression_flagged: false
+                    edited_since_green: false
+                }
+            }
+            .Ok
+        }
+        .Verified { fingerprint, verified_turn, churn_turns, nudge_sent, regression_flagged, edited_since_green } => {
+            let fp = fingerprint.clone()
+            if verify_failed {
+                let mutated = edited_since_green || turn_edited || (!current_fingerprint.is_empty() && current_fingerprint != fp)
+                if mutated {
+                    w.state = .Verified {
+                        fingerprint: fp.clone()
+                        verified_turn
+                        churn_turns: 0
+                        nudge_sent: false
+                        regression_flagged: true
+                        edited_since_green: true
+                    }
+                    return .Regression {
+                        verified_turn
+                        fingerprint: fp.clone()
+                        guidance: "Subsequent edits broke previously passing verification (green watermark at turn ${verified_turn}, diff fingerprint ${fp}). Inspect 'git diff --stat' and restore the verified state or fix the regression cleanly."
+                    }
+                }
+                w.state = .EditedUnverified
+                return .Ok
+            }
+            if regression_flagged && verify_passed {
+                let next_fp = if current_fingerprint.is_empty() { fp } else { current_fingerprint.clone() }
+                w.state = .Verified {
+                    fingerprint: next_fp
+                    verified_turn: turn
+                    churn_turns: 0
+                    nudge_sent: false
+                    regression_flagged: false
+                    edited_since_green: false
+                }
+                return .Ok
+            }
+            let next_edited = edited_since_green || turn_edited
+            let next_churn = churn_turns + 1
+            let should_nudge = next_churn >= w.churn_threshold && !nudge_sent && !regression_flagged
+            w.state = .Verified {
+                fingerprint: fp.clone()
+                verified_turn
+                churn_turns: next_churn
+                nudge_sent: nudge_sent || should_nudge
+                regression_flagged
+                edited_since_green: next_edited
+            }
+            if should_nudge {
+                return .NudgeFinish {
+                    verified_turn
+                    fingerprint: fp.clone()
+                    churn_turns: next_churn
+                    guidance: "Verification already passed at turn ${verified_turn} (diff fingerprint ${fp}), followed by ${next_churn} consecutive turns without a new failing test or user requirement. Review 'git diff --stat' and finish concisely."
+                }
+            }
+            .Ok
+        }
+    }
+}
+
+pub struct AttemptSummary {
+    pub attempt: u64
+    pub edited_files: Vec<str>
+    pub actions_summary: str
+    pub failure_reason: str
+}
+
+priv fn truncate_clean(raw: str, max_bytes: u64) -> str {
+    let trimmed = raw.trim()
+    let nl = trimmed.find("\n") catch { NotFound => trimmed.len() }
+    let first_v: view str = trimmed[0..nl]
+    let first = first_v.to_owned().trim()
+    if first.len() <= max_bytes { return first }
+    let cap = if max_bytes > 3 { first.floor_char_boundary(max_bytes - 3) } else { first.floor_char_boundary(max_bytes) }
+    let cut_v: view str = first[0..cap]
+    "${cut_v.to_owned()}..."
+}
+
+pub fn build_retry_post_mortem(summary: AttemptSummary, max_chars: u64 = 520) -> str {
+    let tried = if !summary.actions_summary.trim().is_empty() {
+        truncate_clean(summary.actions_summary, 200)
+    } else if !summary.edited_files.is_empty() {
+        let joined = std.text.join(summary.edited_files, ", ")
+        truncate_clean("editing ${joined}", 200)
+    } else {
+        "exploring the workspace"
+    }
+    let failed = if !summary.failure_reason.trim().is_empty() {
+        truncate_clean(summary.failure_reason, 220)
+    } else {
+        "unverified failure"
+    }
+    let full = "Attempt ${summary.attempt} tried ${tried} and failed with ${failed}; try a different hypothesis."
+    if full.len() <= max_chars {
+        return full
+    }
+    let suffix = "; try a different hypothesis."
+    let budget = if max_chars > suffix.len() + 3 { max_chars - suffix.len() - 3 } else { max_chars }
+    let cut = full.floor_char_boundary(budget)
+    let cut_v: view str = full[0..cut]
+    "${cut_v.to_owned()}...${suffix}"
+}
+
 pub enum GateVerdict {
     Allow
     Intercept { guidance: str }
@@ -210,6 +453,68 @@ pub struct CompactionResult {
     pub saved_chars: u64
 }
 
+@derive(Copy, Eq)
+pub enum ContextTokenCount {
+    Exact { tokens: u64 }
+    Estimated { tokens: u64 }
+}
+
+pub fn ContextTokenCount.tokens(c: ContextTokenCount) -> u64 {
+    match c {
+        .Exact { tokens } => tokens
+        .Estimated { tokens } => tokens
+    }
+}
+
+pub fn ContextTokenCount.is_exact(c: ContextTokenCount) -> bool {
+    c is .Exact { .. }
+}
+
+pub fn render_context_for_tokenize(messages: Vec<ChatMessage>, tools_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(tools_json.len() + messages.len() * 128)
+    out.push_str(tools_json)
+    out.push_byte('\n')
+    for i in 0..messages.len() {
+        match messages[i] {
+            .System { content } => {
+                out.push_str("system:\n")
+                out.push_str(content)
+                out.push_byte('\n')
+            }
+            .User { content } => {
+                out.push_str("user:\n")
+                out.push_str(content)
+                out.push_byte('\n')
+            }
+            .Assistant { reasoning_content, content, tool_calls } => {
+                out.push_str("assistant:\n")
+                if !reasoning_content.is_empty() {
+                    out.push_str(reasoning_content)
+                    out.push_byte('\n')
+                }
+                if !content.is_empty() {
+                    out.push_str(content)
+                    out.push_byte('\n')
+                }
+                for j in 0..tool_calls.len() {
+                    out.push_str(tool_calls[j].name)
+                    out.push_byte('(')
+                    out.push_str(tool_calls[j].arguments)
+                    out.push_str(")\n")
+                }
+            }
+            .Tool { name, content, .. } => {
+                out.push_str("tool ")
+                out.push_str(name)
+                out.push_str(":\n")
+                out.push_str(content)
+                out.push_byte('\n')
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
 pub fn estimate_context_tokens(messages: Vec<ChatMessage>, tools_chars: u64) -> u64 {
     let chars = tools_chars
     for i in 0..messages.len() {
@@ -230,9 +535,9 @@ pub fn estimate_context_tokens(messages: Vec<ChatMessage>, tools_chars: u64) -> 
     (chars + 3) / 4
 }
 
-pub fn should_compact_epoch(estimated_tokens: u64, max_ctx: u64) -> bool {
+pub fn should_compact_epoch(tokens: u64, max_ctx: u64) -> bool {
     if max_ctx == 0 { return false }
-    estimated_tokens * 100 >= max_ctx * 68
+    tokens * 100 >= max_ctx * 65
 }
 
 pub fn mask_epoch_observations(mut messages: Vec<ChatMessage>, keep_recent: u64 = 6) -> CompactionResult {

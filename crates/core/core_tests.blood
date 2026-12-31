@@ -293,3 +293,115 @@ test "request json echoes reasoning_content verbatim and sets is_error on failed
     let schema_sr = std.json.Value.parse(tools_schema_json(.StrReplace))?
     assert schema_sr.len() == 6
 }
+
+test "epoch compaction triggers at 65 percent and renders tokenize text" {
+    assert !should_compact_epoch(649, 1000)
+    assert should_compact_epoch(650, 1000)
+    assert !should_compact_epoch(100, 0)
+    let exact = ContextTokenCount.Exact { tokens: 1234 }
+    let est = ContextTokenCount.Estimated { tokens: 999 }
+    assert exact.tokens() == 1234 && exact.is_exact()
+    assert est.tokens() == 999 && !est.is_exact()
+    let msgs: Vec<ChatMessage> = [
+        .System { content: "sys" }
+        .User { content: "fix bug" }
+        .Assistant { reasoning_content: "thought", content: "ok", tool_calls: [ToolCallData { id: "c1", name: "read", arguments: "{\"path\":\"a.py\"}" }] }
+        .Tool { tool_call_id: "c1", name: "read", content: "1:aa|x", is_error: false, spill_path: "", masked: false }
+    ]
+    let rendered = render_context_for_tokenize(msgs, "[tools]")
+    assert rendered.contains("[tools]")
+    assert rendered.contains("fix bug")
+    assert rendered.contains("thought")
+    assert rendered.contains("read({\"path\":\"a.py\"})")
+}
+
+test "termination watermark tracks green state, churn nudge, regression, and recovery" {
+    let wm = TerminationWatermark.new(2)
+    assert !wm.is_verified()
+    assert wm.record_turn(TurnWatermarkSignal { turn: 1, verify: .Passed, fingerprint: "fp0" }) is .Ok
+    assert !wm.is_verified()
+    assert wm.record_turn(TurnWatermarkSignal { turn: 2, edited: true, fingerprint: "fp1" }) is .Ok
+    assert !wm.is_verified()
+    assert wm.record_turn(TurnWatermarkSignal { turn: 3, verify: .Passed, fingerprint: "fp_green_1" }) is .Ok
+    assert wm.is_verified()
+    assert wm.verified_fingerprint() is .Some("fp_green_1")
+    assert wm.churn_turns() == 0
+    assert wm.record_turn(TurnWatermarkSignal { turn: 4, edited: true, fingerprint: "fp_churn_1" }) is .Ok
+    assert wm.churn_turns() == 1
+    let v5 = wm.record_turn(TurnWatermarkSignal { turn: 5, edited: true, fingerprint: "fp_churn_2" })
+    match v5 {
+        .NudgeFinish { verified_turn, fingerprint, churn_turns, guidance } => {
+            assert verified_turn == 3
+            assert fingerprint == "fp_green_1"
+            assert churn_turns == 2
+            assert guidance.contains("git diff --stat")
+        }
+        _ => assert false
+    }
+    assert wm.record_turn(TurnWatermarkSignal { turn: 6, edited: true, fingerprint: "fp_churn_3" }) is .Ok
+    let v7 = wm.record_turn(TurnWatermarkSignal { turn: 7, verify: .Failed, fingerprint: "fp_broken" })
+    match v7 {
+        .Regression { verified_turn, fingerprint, guidance } => {
+            assert verified_turn == 3
+            assert fingerprint == "fp_green_1"
+            assert guidance.contains("broke previously passing verification")
+        }
+        _ => assert false
+    }
+    assert wm.record_turn(TurnWatermarkSignal { turn: 8, edited: true, verify: .Passed, fingerprint: "fp_green_2" }) is .Ok
+    assert wm.verified_fingerprint() is .Some("fp_green_2")
+    assert wm.churn_turns() == 0
+    wm.on_new_user_prompt()
+    assert !wm.is_verified()
+}
+
+test "retry post-mortem builder produces concise <=150 token summaries" {
+    let pm = build_retry_post_mortem(AttemptSummary {
+        attempt: 1
+        edited_files: ["src/parser.py", "tests/test_parser.py"]
+        actions_summary: ""
+        failure_reason: "pytest failed: AssertionError on empty input\nfull traceback line 2"
+    })
+    assert pm.starts_with("Attempt 1 tried editing src/parser.py, tests/test_parser.py and failed with pytest failed: AssertionError on empty input")
+    assert pm.ends_with("try a different hypothesis.")
+    assert pm.len() <= 520
+
+    let long_buf = std.bytes.Bytes.with_capacity(1200)
+    for _ in 0..100 { long_buf.push_str("very_long_token ") }
+    let long_str = long_buf.to_str() ?? ""
+    let capped = build_retry_post_mortem(AttemptSummary {
+        attempt: 2
+        edited_files: []
+        actions_summary: long_str.clone()
+        failure_reason: long_str
+    })
+    assert capped.len() <= 520
+    assert capped.starts_with("Attempt 2 tried ")
+    assert capped.ends_with("try a different hypothesis.")
+    assert (capped.len() + 3) / 4 <= 150
+}
+
+test "attempt and turn events encode cleanly to json" {
+    let s1 = encode_event_json(.AttemptStart { attempt: 2, max_attempts: 3, seed: .Some(43) })
+    let v1 = std.json.Value.parse(s1)?
+    assert (v1.get("type")?.as_str() ?? "") == "attempt_start"
+    assert (v1.get("attempt")?.as_u64() ?? 0) == 2
+    assert (v1.get("seed")?.as_i64() ?? 0) == 43
+
+    let s2 = encode_event_json(.AttemptFailed {
+        attempt: 1
+        max_attempts: 3
+        reason: "verification failed"
+        rolled_back: true
+        post_mortem: "Attempt 1 tried editing a.py and failed with pytest exit 1; try a different hypothesis."
+    })
+    let v2 = std.json.Value.parse(s2)?
+    assert (v2.get("type")?.as_str() ?? "") == "attempt_failed"
+    assert v2.get("rolled_back")?.as_bool() ?? false
+
+    let s3 = encode_event_json(.TurnStart { attempt: 2, turn: 4, epoch: 1, context_tokens: 1500, context_exact: true })
+    let v3 = std.json.Value.parse(s3)?
+    assert (v3.get("attempt")?.as_u64() ?? 0) == 2
+    assert (v3.get("context_tokens")?.as_u64() ?? 0) == 1500
+    assert v3.get("context_exact")?.as_bool() ?? false
+}
