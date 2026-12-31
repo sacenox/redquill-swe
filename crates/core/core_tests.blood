@@ -288,10 +288,19 @@ test "request json echoes reasoning_content verbatim and sets is_error on failed
     assert prompt.len() < 3000
     assert !prompt.contains("think carefully")
     assert !prompt.contains("verify twice")
-    assert prompt.contains("Reserve `bash` strictly")
+    assert !prompt.contains("never use")
+    assert !prompt.contains("heredoc")
+    assert !prompt.contains("<<'EOF'")
+    assert !prompt.contains("Reserve `bash` strictly")
+    assert prompt.contains("Forward-only")
+    assert prompt.contains("1-3 sentences")
     let prompt_sr = system_prompt(.StrReplace)
     assert prompt_sr.len() < 3000
-    assert prompt_sr.contains("Reserve `bash` strictly")
+    assert !prompt_sr.contains("never use")
+    assert !prompt_sr.contains("<<'EOF'")
+    assert !prompt_sr.contains("Reserve `bash` strictly")
+    assert prompt_sr.contains("Forward-only")
+    assert prompt_sr.contains("1-3 sentences")
     assert !prompt_sr.contains("line:hash|")
     let req = ChatRequest {
         model: "Inkling-2-Mini"
@@ -613,4 +622,56 @@ test "kv drop json codecs, KvDropResult parsing, and threshold helpers" {
     assert !below_kv_drop_target(451, 1000)
     assert !above_hard_compaction_watermark(699, 1000)
     assert above_hard_compaction_watermark(700, 1000)
+}
+
+test "is_degenerate_noop_bash detects noop commands and ignores real shell commands" {
+    assert is_degenerate_noop_bash("")
+    assert is_degenerate_noop_bash("   \t ")
+    assert is_degenerate_noop_bash("true")
+    assert is_degenerate_noop_bash("  true  ")
+    assert is_degenerate_noop_bash(":")
+    assert is_degenerate_noop_bash("echo")
+    assert is_degenerate_noop_bash("echo \"using edit tool next\"")
+    assert is_degenerate_noop_bash("echo stop")
+    assert is_degenerate_noop_bash("printf \"ok\\n\"")
+    assert !is_degenerate_noop_bash("echo hi > out.txt")
+    assert !is_degenerate_noop_bash("echo hi | wc -l")
+    assert !is_degenerate_noop_bash("echo a && ls")
+    assert !is_degenerate_noop_bash("echo a || ls")
+    assert !is_degenerate_noop_bash("echo a; pytest")
+    assert !is_degenerate_noop_bash("echo $(pytest)")
+    assert !is_degenerate_noop_bash("echo `pytest`")
+    assert !is_degenerate_noop_bash("pytest -q")
+    assert !is_degenerate_noop_bash("true_test")
+    assert !is_verification_command("true")
+    assert !is_verification_command("echo stop")
+    assert is_verification_command("pytest -q")
+}
+
+test "LoopGuard tracks consecutive noop bash calls and resets on real tool calls" {
+    let lg = LoopGuard.new(2)
+    assert lg.consecutive_noop_bash() == 0
+    assert lg.record_tool("bash", "pytest -q") is .None
+    assert lg.consecutive_noop_bash() == 0
+
+    let v1 = lg.record_tool("bash", "true")
+    assert v1 is .Some(.Hint { consecutive: 1 })
+    assert lg.consecutive_noop_bash() == 1
+
+    let v2 = lg.record_tool("bash", "echo \"using edit tool next\"")
+    match v2 {
+        .Some(.Redirect { consecutive, guidance }) => {
+            assert consecutive == 2
+            assert guidance.contains("2 consecutive no-op bash calls")
+        }
+        _ => assert false
+    }
+    assert lg.consecutive_noop_bash() == 2
+
+    assert lg.record_tool("edit", "") is .None
+    assert lg.consecutive_noop_bash() == 0
+
+    assert lg.record_tool("bash", ":") is .Some(.Hint { consecutive: 1 })
+    assert lg.record_tool("bash", "echo hi > out.txt") is .None
+    assert lg.consecutive_noop_bash() == 0
 }

@@ -494,7 +494,69 @@ pub fn CompletionGate.record_edit(mut g: CompletionGate) {
     g.edit_gen += 1
 }
 
+pub const NOOP_BASH_HINT: str = "[no-op bash call detected; call edit/read/write or a real test/build command, or finish if done]"
+
+priv fn has_shell_operator(cmd: str) -> bool {
+    if cmd.contains(">") || cmd.contains("|") || cmd.contains("&&") || cmd.contains(";") || cmd.contains("$(") || cmd.contains("`") {
+        return true
+    }
+    false
+}
+
+pub fn is_degenerate_noop_bash(cmd: str) -> bool {
+    let trimmed = cmd.trim()
+    if trimmed.is_empty() { return true }
+    if has_shell_operator(trimmed) { return false }
+    if trimmed == "true" || trimmed == ":" || trimmed == "echo" || trimmed == "printf" {
+        return true
+    }
+    if trimmed.starts_with("echo ") || trimmed.starts_with("echo\t") || trimmed.starts_with("printf ") || trimmed.starts_with("printf\t") {
+        return true
+    }
+    false
+}
+
+pub enum NoopBashVerdict {
+    Hint { consecutive: u64 }
+    Redirect { consecutive: u64, guidance: str }
+}
+
+@derive(Copy)
+pub struct LoopGuard {
+    noop_bash_threshold: u64
+    consecutive_noop_bash: u64
+}
+
+pub fn LoopGuard.new(noop_bash_threshold: u64 = 2) -> LoopGuard {
+    let cap = if noop_bash_threshold == 0 { 2 } else { noop_bash_threshold }
+    LoopGuard { noop_bash_threshold: cap, consecutive_noop_bash: 0 }
+}
+
+pub fn LoopGuard.reset(mut g: LoopGuard) {
+    g.consecutive_noop_bash = 0
+}
+
+pub fn LoopGuard.consecutive_noop_bash(g: LoopGuard) -> u64 {
+    g.consecutive_noop_bash
+}
+
+pub fn LoopGuard.record_tool(mut g: LoopGuard, tool_name: str, bash_command: str) -> Option<NoopBashVerdict> {
+    if tool_name == "bash" && is_degenerate_noop_bash(bash_command) {
+        g.consecutive_noop_bash += 1
+        if g.consecutive_noop_bash >= g.noop_bash_threshold {
+            return .Some(.Redirect {
+                consecutive: g.consecutive_noop_bash
+                guidance: "Emitted ${g.consecutive_noop_bash} consecutive no-op bash calls. Stop calling bash with no-op commands; emit a real edit/read/write or test/build tool call now, or respond concisely in 1-3 sentences if done."
+            })
+        }
+        return .Some(.Hint { consecutive: g.consecutive_noop_bash })
+    }
+    g.consecutive_noop_bash = 0
+    .None
+}
+
 pub fn is_verification_command(cmd: str) -> bool {
+    if is_degenerate_noop_bash(cmd) { return false }
     let lower = std.text.ascii_lower_str(cmd.trim())
     if lower.is_empty() { return false }
     if lower.starts_with("ls") || lower.starts_with("pwd") || lower.starts_with("cat ") || lower.starts_with("head ") || lower.starts_with("tail ") || lower.starts_with("git status") || lower.starts_with("git diff") {
