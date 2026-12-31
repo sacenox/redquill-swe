@@ -22,6 +22,7 @@ pub struct AgentSession {
     pub tool_ctx: redquill_swe_tools.ToolContext
     pub messages: Vec<redquill_swe_core.ChatMessage>
     pub doom: redquill_swe_core.DoomLoopDetector
+    pub loop_guard: redquill_swe_core.LoopGuard
     pub gate: redquill_swe_core.CompletionGate
     pub watermark: redquill_swe_core.TerminationWatermark
     pub attempt: u64
@@ -67,6 +68,7 @@ pub fn AgentSession.new(id: str, cfg: redquill_swe_core.RunConfig) -> AgentSessi
         tool_ctx
         messages: [.System { content: sys_prompt }]
         doom: redquill_swe_core.DoomLoopDetector.new(3)
+        loop_guard: redquill_swe_core.LoopGuard.new(2)
         gate: redquill_swe_core.CompletionGate.new()
         watermark: redquill_swe_core.TerminationWatermark.new(2)
         attempt: 1
@@ -661,6 +663,7 @@ priv fn run_session_prompt(
     let run_t0 = std.sys.Clock.now()
     let tools_json = redquill_swe_core.tools_schema_json(s.edit_mode)
     s.watermark.on_new_user_prompt()
+    s.loop_guard.reset()
     s.messages.push(.User { content: prompt.clone() })
     let metrics = redquill_swe_core.RunMetrics {
         run_id: s.id.clone()
@@ -965,18 +968,45 @@ priv fn run_session_prompt(
             } else {
                 s.doom.record_success(tc.name, res.target)
             }
+            let tool_content = res.content.clone()
+            if !(tc.name == "bash" && res.is_error && res.bash_command.is_empty()) {
+                match s.loop_guard.record_tool(tc.name, res.bash_command) {
+                    .Some(.Hint { .. }) => {
+                        tool_content = if tool_content.is_empty() {
+                            redquill_swe_core.NOOP_BASH_HINT
+                        } else {
+                            "${tool_content}\n${redquill_swe_core.NOOP_BASH_HINT}"
+                        }
+                    }
+                    .Some(.Redirect { guidance, .. }) => {
+                        tool_content = if tool_content.is_empty() {
+                            redquill_swe_core.NOOP_BASH_HINT
+                        } else {
+                            "${tool_content}\n${redquill_swe_core.NOOP_BASH_HINT}"
+                        }
+                        s.guard_triggers.push("noop_bash_loop")
+                        emit_session_event(mut s, .GuardTriggered {
+                            turn
+                            kind: "noop_bash_loop"
+                            detail: guidance.clone()
+                        }, on_event)
+                        pivot_notes.push(guidance)
+                    }
+                    .None => {}
+                }
+            }
             emit_session_event(mut s, .ToolResult {
                 turn
                 id: tc.id.clone()
                 name: tc.name.clone()
                 is_error: res.is_error
-                output: res.content.clone()
+                output: tool_content.clone()
                 spill_path: res.spill_path.clone()
             }, on_event)
             s.messages.push(.Tool {
                 tool_call_id: tc.id.clone()
                 name: tc.name.clone()
-                content: res.content.clone()
+                content: tool_content
                 is_error: res.is_error
                 spill_path: res.spill_path.clone()
                 masked: false

@@ -752,6 +752,99 @@ test "kv drop e2e: 400 rolls back candidate mutation and 404 disables kv drop an
     }
 }
 
+priv fn make_bash_call_completion_json(call_id: str, command: str) -> str {
+    let args_buf = std.bytes.Bytes.with_capacity(command.len() + 24)
+    args_buf.push_str("{\"command\":")
+    std.json.push_str(mut args_buf, command)
+    args_buf.push_byte('}')
+    let args_str = args_buf.to_str() ?? "{\"command\":\"\"}"
+    let out = std.bytes.Bytes.with_capacity(args_str.len() + 256)
+    out.push_str("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":")
+    std.json.push_str(mut out, call_id)
+    out.push_str(",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":")
+    std.json.push_str(mut out, args_str)
+    out.push_str("}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":80}},\"timings\":{\"prompt_ms\":1.0,\"predicted_ms\":2.0}}")
+    out.to_str() ?? "{}"
+}
+
+test "agent loop appends noop bash hint and triggers noop_bash_loop redirect after 2 consecutive noops" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_noop_bash")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let captured: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move captured)
+
+        scope {
+            let srv = fork {
+                let cap_bg = captured.share()
+                defer std.sync.Shared.release_mutex(move cap_bg)
+                let step: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    } else if head.path == "/v1/chat/completions" {
+                        step += 1
+                        if step == 1 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_bash_call_completion_json("b1", "true"))
+                        } else if step == 2 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_bash_call_completion_json("b2", "echo \"using edit tool next\""))
+                        } else {
+                            cap_bg.with_mutex { mut st =>
+                                st = body.clone()
+                            }
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("Fixed cleanly.", 120))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "not found")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg = redquill_swe_core.RunConfig {
+                task: "test noop bash breaker"
+                base_url
+                model: "Inkling-2-Mini"
+                max_turns: 5
+                cwd: root
+            }
+            let tool_outputs: Vec<str> = []
+            let guard_kinds: Vec<str> = []
+            let m = run_agent(cfg, "run_noop_bash") { ev =>
+                match ev {
+                    .ToolResult { output, .. } => tool_outputs.push(output.clone())
+                    .GuardTriggered { kind, .. } => guard_kinds.push(kind.clone())
+                    _ => {}
+                }
+            }
+            std.tasks.Task.join_ok(move srv)
+
+            assert m.outcome is .Completed
+            assert tool_outputs.len() == 2
+            assert tool_outputs[0].contains(redquill_swe_core.NOOP_BASH_HINT)
+            assert tool_outputs[1].contains(redquill_swe_core.NOOP_BASH_HINT)
+            assert guard_kinds.len() == 1
+            assert guard_kinds[0] == "noop_bash_loop"
+            let turn3_req = captured.with_mutex { mut st => st.clone() }
+            assert turn3_req.contains("2 consecutive no-op bash calls")
+        }
+    }
+}
+
 test "retry workspace enforces clean git worktree and rolls back tracked and untracked changes" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("rqswe_retry_ws")?
