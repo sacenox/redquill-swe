@@ -1,0 +1,7 @@
+Package {
+    name: "redquill_swe_core"
+    caps: []
+    deps: [
+        Dep { name: "ansi", source: .Blood }
+    ]
+}

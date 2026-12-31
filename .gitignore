@@ -1,0 +1,8 @@
+redquill-swe
+*.o
+*.a
+*.so
+*.dylib
+.blood/
+.redquill-swe/
+target/

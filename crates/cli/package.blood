@@ -1,0 +1,10 @@
+Package {
+    name: "redquill_swe"
+    entry: "redquill_swe.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "redquill_swe_core", caps: [] }
+        Dep { name: "redquill_swe_tools", caps: [.Clock, .Env, .Fs, .Process, .Scheduler], allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

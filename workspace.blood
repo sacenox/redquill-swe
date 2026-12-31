@@ -1,0 +1,7 @@
+Workspace {
+    members: [
+        "crates/core"
+        "crates/tools"
+        "crates/cli"
+    ]
+}

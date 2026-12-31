@@ -1,0 +1,10 @@
+Package {
+    name: "redquill_swe_tools"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler]
+    deps: [
+        Dep { name: "redquill_swe_core", caps: [] }
+        Dep { name: "ansi", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}
