@@ -139,15 +139,47 @@ test "spillover enforces hard byte cap on long single line" {
     assert v.inline_text.contains(".redquill-swe/spill/2_bash.log")
 }
 
-test "thinking governor catches repeated n-grams and max char budget" {
-    let gov = ThinkingGovernor.new(50000, 4)
-    let phrase = "let me check the file again because maybe "
-    assert gov.feed(phrase) is .Continue
-    assert gov.feed(phrase) is .Continue
-    assert gov.feed(phrase) is .Continue
-    let v = gov.feed(phrase)
-    assert v is .Abort { .. }
-    let capped = ThinkingGovernor.new(20, 4)
+test "thinking governor avoids code-quote false positives and catches long spinning loops" {
+    let gov = ThinkingGovernor.new(50000)
+    let lucid_849 = """
+    Let me trace why the Python CSV/JSON quote-escape test fails on escaped quotes inside quoted strings.
+    The test passes `assert parse_line('a,"b\\"c",d') == ['a', 'b"c', 'd']` and expects the parser to unescape `\"` inside double quotes.
+    Right now, when we scan `assert parse_line('a,"b\\"c",d') == ['a', 'b"c', 'd']`, the loop checks `ch == '"'` before handling `\\`.
+    So in `assert parse_line('a,"b\\"c",d') == ['a', 'b"c', 'd']`, the backslash is appended literally and the following quote prematurely closes the field!
+    Compare that with `assert parse_line('a,"b\\"c",d') == ['a', 'b"c', 'd']` when we advance `i += 2` on an escape inside quotes:
+    1) `a` -> field 0; 2) `"b\"c"` -> `b"c`; 3) `d` -> field 2.
+    Let's also check doubled quotes `""` vs backslash `\"` in parser.py before calling edit so both cases stay clean and minimal.
+    """
+    assert lucid_849.len() >= 800 && lucid_849.len() <= 920
+    assert gov.feed(lucid_849) is .Continue
+
+    let quoted_gov = ThinkingGovernor.new(50000)
+    for k in 0..40 {
+        let step = "Inspecting test case ${k} with literal `assert parse_line('a,\"b\\\\\"c\",d') == ['a', 'b\"c', 'd']` and checking field \"value_one two three four five six seven eight nine ten\" carefully in module_${k}.py. "
+        assert quoted_gov.feed(step) is .Continue
+    }
+    assert quoted_gov.total_chars() > 4000
+
+    let spin_gov = ThinkingGovernor.new(50000)
+    let pad = std.bytes.Bytes.with_capacity(4200)
+    for k in 0..160 {
+        pad.push_str("step_")
+        pad.push_u64(k)
+        pad.push_str(" inspecting unique_symbol_")
+        pad.push_u64(k)
+        pad.push_str(" now. ")
+    }
+    assert spin_gov.feed(pad.to_str() ?? "") is .Continue
+    assert spin_gov.total_chars() >= 4000
+    let spin_phrase = "wait maybe i should check the parser file one more time before editing anything here "
+    assert spin_gov.feed(spin_phrase) is .Continue
+    assert spin_gov.feed(spin_phrase) is .Continue
+    assert spin_gov.feed(spin_phrase) is .Continue
+    assert spin_gov.feed(spin_phrase) is .Continue
+    let aborted = spin_gov.feed(spin_phrase)
+    assert aborted is .Abort { .. }
+
+    let capped = ThinkingGovernor.new(20)
     assert capped.feed("short") is .Continue
     assert capped.feed("this exceeds twenty characters easily") is .Abort { .. }
 }
@@ -256,6 +288,11 @@ test "request json echoes reasoning_content verbatim and sets is_error on failed
     assert prompt.len() < 3000
     assert !prompt.contains("think carefully")
     assert !prompt.contains("verify twice")
+    assert prompt.contains("Reserve `bash` strictly")
+    let prompt_sr = system_prompt(.StrReplace)
+    assert prompt_sr.len() < 3000
+    assert prompt_sr.contains("Reserve `bash` strictly")
+    assert !prompt_sr.contains("line:hash|")
     let req = ChatRequest {
         model: "Inkling-2-Mini"
         messages: [
@@ -288,10 +325,31 @@ test "request json echoes reasoning_content verbatim and sets is_error on failed
     assert body.contains("\"is_error\":true")
     assert body.contains("\"reasoning_effort\":0.70")
     assert body.contains("\"seed\":42")
-    let schema_val = std.json.Value.parse(tools_schema_json(.Hashline))?
+    let schema_hl_str = tools_schema_json(.Hashline)
+    let schema_val = std.json.Value.parse(schema_hl_str)?
     assert schema_val.len() == 6
-    let schema_sr = std.json.Value.parse(tools_schema_json(.StrReplace))?
+    let expected_order: Vec<str> = ["read", "edit", "search", "outline", "write", "bash"]
+    for i in 0..expected_order.len() {
+        let name = if schema_val.at_view(i) is .Some(item) {
+            if item.get_view("function") is .Some(fn_obj) {
+                if fn_obj.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+            } else { "" }
+        } else { "" }
+        assert name == expected_order[i]
+    }
+    assert schema_hl_str.contains("line:hash|")
+    let schema_sr_str = tools_schema_json(.StrReplace)
+    let schema_sr = std.json.Value.parse(schema_sr_str)?
     assert schema_sr.len() == 6
+    for i in 0..expected_order.len() {
+        let name = if schema_sr.at_view(i) is .Some(item) {
+            if item.get_view("function") is .Some(fn_obj) {
+                if fn_obj.get_view("name") is .Some(nv) { nv.as_str() ?? "" } else { "" }
+            } else { "" }
+        } else { "" }
+        assert name == expected_order[i]
+    }
+    assert !schema_sr_str.contains("line:hash")
 }
 
 test "epoch compaction triggers at 65 percent and renders tokenize text" {

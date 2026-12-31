@@ -8,13 +8,14 @@ pub fn system_prompt(edit_mode: EditMode) -> str {
         Tools:
         - read(path, start_line?, end_line?): returns lines anchored as `line:hash|content` (max 250 lines).
         - edit(path, edits[]): atomic batched edits. Each edit item has `op` (`replace`, `insert_after`, `delete`), `anchor` (`line:hash`), optional `end_anchor` (`line:hash` for multi-line replace/delete), and `content` (new text for replace/insert_after). On hash mismatch, refreshed `+-5` anchors are returned inline.
-        - write(path, content): create or overwrite a file.
         - search(pattern, path?, glob?): regex search returning matches with `line:hash|` anchors.
         - outline(path?): `.gitignore`-aware directory tree or symbol outline for a file.
+        - write(path, content): create or overwrite a file.
         - bash(command, timeout_sec?): run shell commands with persistent cwd; oversized output spills to `.redquill-swe/spill/`.
 
         Rules:
-        - Batch independent read/search/outline calls in parallel.
+        - Use `read`, `search`, `outline`, and `edit` (or `write` for new files) to inspect and modify files. Reserve `bash` strictly for builds, tests, linters, and git commands—never use `cat`, `sed`, or `python - <<'EOF'` to read or edit files.
+        - You may emit multiple `read`/`search` calls in parallel, or multiple `edit` calls on different files in one turn.
         - Keep edits minimal and local to the task.
         - Run the relevant build or test command after editing, then stop and report the result concisely.
         """
@@ -24,51 +25,56 @@ pub fn system_prompt(edit_mode: EditMode) -> str {
         Tools:
         - read(path, start_line?, end_line?): returns numbered lines (max 250 lines).
         - edit(path, old_str, new_str, replace_all?): exact string replacement in a file.
-        - write(path, content): create or overwrite a file.
         - search(pattern, path?, glob?): regex search returning matches with line numbers.
         - outline(path?): `.gitignore`-aware directory tree or symbol outline for a file.
+        - write(path, content): create or overwrite a file.
         - bash(command, timeout_sec?): run shell commands with persistent cwd; oversized output spills to `.redquill-swe/spill/`.
 
         Rules:
-        - Batch independent read/search/outline calls in parallel.
+        - Use `read`, `search`, `outline`, and `edit` (or `write` for new files) to inspect and modify files. Reserve `bash` strictly for builds, tests, linters, and git commands—never use `cat`, `sed`, or `python - <<'EOF'` to read or edit files.
+        - You may emit multiple `read`/`search` calls in parallel, or multiple `edit` calls on different files in one turn.
         - Keep edits minimal and local to the task.
         - Run the relevant build or test command after editing, then stop and report the result concisely.
         """
     }
 }
 
-const TOOL_BASH_JSON: str = r#"{"function":{"description":"Run a bash command in the workspace with persistent cwd and timeout.","name":"bash","parameters":{"additionalProperties":false,"properties":{"command":{"description":"Shell command to execute.","type":"string"},"timeout_sec":{"description":"Timeout in seconds (default 60, max 600).","type":"integer"}},"required":["command"],"type":"object"}},"type":"function"}"#
+const TOOL_READ_HASHLINE_JSON: str = r#"{"function":{"description":"Read a file with line:hash| anchors (capped at 250 lines).","name":"read","parameters":{"additionalProperties":false,"properties":{"end_line":{"description":"Optional 1-indexed inclusive end line.","type":"integer"},"path":{"description":"Workspace-relative or absolute file path.","type":"string"},"start_line":{"description":"Optional 1-indexed start line (default 1).","type":"integer"}},"required":["path"],"type":"object"}},"type":"function"}"#
+
+const TOOL_READ_STR_REPLACE_JSON: str = r#"{"function":{"description":"Read a file with numbered lines (capped at 250 lines).","name":"read","parameters":{"additionalProperties":false,"properties":{"end_line":{"description":"Optional 1-indexed inclusive end line.","type":"integer"},"path":{"description":"Workspace-relative or absolute file path.","type":"string"},"start_line":{"description":"Optional 1-indexed start line (default 1).","type":"integer"}},"required":["path"],"type":"object"}},"type":"function"}"#
 
 const TOOL_EDIT_HASHLINE_JSON: str = r#"{"function":{"description":"Apply atomic batched hashline edits to a file.","name":"edit","parameters":{"additionalProperties":false,"properties":{"edits":{"description":"List of hashline edit operations applied atomically.","items":{"additionalProperties":false,"properties":{"anchor":{"description":"Start line anchor in line:hash format.","type":"string"},"content":{"description":"Replacement or inserted text.","type":"string"},"end_anchor":{"description":"Optional inclusive end line anchor in line:hash format.","type":"string"},"op":{"description":"Edit operation.","enum":["replace","insert_after","delete"],"type":"string"}},"required":["op","anchor"],"type":"object"},"type":"array"},"path":{"description":"Workspace-relative or absolute file path.","type":"string"}},"required":["path","edits"],"type":"object"}},"type":"function"}"#
 
 const TOOL_EDIT_STR_REPLACE_JSON: str = r#"{"function":{"description":"Replace an exact string occurrence in a file.","name":"edit","parameters":{"additionalProperties":false,"properties":{"new_str":{"description":"Replacement string.","type":"string"},"old_str":{"description":"Exact target string to replace.","type":"string"},"path":{"description":"Workspace-relative or absolute file path.","type":"string"},"replace_all":{"description":"Replace all occurrences when true.","type":"boolean"}},"required":["path","old_str","new_str"],"type":"object"}},"type":"function"}"#
 
+const TOOL_SEARCH_HASHLINE_JSON: str = r#"{"function":{"description":"Search files with a regex pattern, returning matches with line:hash| anchors.","name":"search","parameters":{"additionalProperties":false,"properties":{"glob":{"description":"Optional filename glob filter.","type":"string"},"path":{"description":"Optional subdirectory or file path.","type":"string"},"pattern":{"description":"Regex search pattern.","type":"string"}},"required":["pattern"],"type":"object"}},"type":"function"}"#
+
+const TOOL_SEARCH_STR_REPLACE_JSON: str = r#"{"function":{"description":"Search files with a regex pattern, returning matches with line numbers.","name":"search","parameters":{"additionalProperties":false,"properties":{"glob":{"description":"Optional filename glob filter.","type":"string"},"path":{"description":"Optional subdirectory or file path.","type":"string"},"pattern":{"description":"Regex search pattern.","type":"string"}},"required":["pattern"],"type":"object"}},"type":"function"}"#
+
 const TOOL_OUTLINE_JSON: str = r#"{"function":{"description":"Show a .gitignore-aware directory tree or symbol outline for a file.","name":"outline","parameters":{"additionalProperties":false,"properties":{"path":{"description":"Optional directory or file path (defaults to workspace root).","type":"string"}},"type":"object"}},"type":"function"}"#
-
-const TOOL_READ_JSON: str = r#"{"function":{"description":"Read a file with line:hash| anchors (capped at 250 lines).","name":"read","parameters":{"additionalProperties":false,"properties":{"end_line":{"description":"Optional 1-indexed inclusive end line.","type":"integer"},"path":{"description":"Workspace-relative or absolute file path.","type":"string"},"start_line":{"description":"Optional 1-indexed start line (default 1).","type":"integer"}},"required":["path"],"type":"object"}},"type":"function"}"#
-
-const TOOL_SEARCH_JSON: str = r#"{"function":{"description":"Search files with a regex pattern, returning matches with line:hash| anchors.","name":"search","parameters":{"additionalProperties":false,"properties":{"glob":{"description":"Optional filename glob filter.","type":"string"},"path":{"description":"Optional subdirectory or file path.","type":"string"},"pattern":{"description":"Regex search pattern.","type":"string"}},"required":["pattern"],"type":"object"}},"type":"function"}"#
 
 const TOOL_WRITE_JSON: str = r#"{"function":{"description":"Create or overwrite a file and run a syntax check.","name":"write","parameters":{"additionalProperties":false,"properties":{"content":{"description":"Full file contents to write.","type":"string"},"path":{"description":"Workspace-relative or absolute file path.","type":"string"}},"required":["path","content"],"type":"object"}},"type":"function"}"#
 
+const TOOL_BASH_JSON: str = r#"{"function":{"description":"Run a bash command in the workspace for builds, tests, linters, and git.","name":"bash","parameters":{"additionalProperties":false,"properties":{"command":{"description":"Shell command to execute.","type":"string"},"timeout_sec":{"description":"Timeout in seconds (default 60, max 600).","type":"integer"}},"required":["command"],"type":"object"}},"type":"function"}"#
+
 pub fn tools_schema_json(edit_mode: EditMode) -> str {
-    let edit_tool = match edit_mode {
-        .Hashline => TOOL_EDIT_HASHLINE_JSON
-        .StrReplace => TOOL_EDIT_STR_REPLACE_JSON
+    let (read_tool, edit_tool, search_tool) = match edit_mode {
+        .Hashline => (TOOL_READ_HASHLINE_JSON, TOOL_EDIT_HASHLINE_JSON, TOOL_SEARCH_HASHLINE_JSON)
+        .StrReplace => (TOOL_READ_STR_REPLACE_JSON, TOOL_EDIT_STR_REPLACE_JSON, TOOL_SEARCH_STR_REPLACE_JSON)
     }
     let out = std.bytes.Bytes.with_capacity(2048)
     out.push_byte('[')
-    out.push_str(TOOL_BASH_JSON)
+    out.push_str(read_tool)
     out.push_byte(',')
     out.push_str(edit_tool)
     out.push_byte(',')
+    out.push_str(search_tool)
+    out.push_byte(',')
     out.push_str(TOOL_OUTLINE_JSON)
     out.push_byte(',')
-    out.push_str(TOOL_READ_JSON)
-    out.push_byte(',')
-    out.push_str(TOOL_SEARCH_JSON)
-    out.push_byte(',')
     out.push_str(TOOL_WRITE_JSON)
+    out.push_byte(',')
+    out.push_str(TOOL_BASH_JSON)
     out.push_byte(']')
     out.to_str() ?? "[]"
 }
