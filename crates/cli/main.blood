@@ -27,7 +27,7 @@ priv fn usage_text() -> str {
       --effort NUM                Fixed session reasoning_effort (default: 0.7)
       --temp F                    Sampling temperature (default: 1.0)
       --seed N                    Optional deterministic RNG seed
-      --max-turns N               Maximum agent turns per prompt (default: 40)
+      --max-turns N               Maximum agent turns per prompt (default: 100)
       --max-ctx N                 Context window budget in tokens (default: 65536)
       --max-thinking-tokens N     Server-side soft thinking close cap in tokens (default: 3000, 0 = unlimited)
       --max-thinking-chars N      Per-turn thinking char safety net (default: 24000, 0 = unlimited)

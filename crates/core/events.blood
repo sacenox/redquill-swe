@@ -1,6 +1,7 @@
 namespace redquill_swe_core
 
 pub const VERSION: str = "0.1.0"
+pub const DEFAULT_MAX_TURNS: u64 = 100
 pub const DEFAULT_KV_DROP_THRESHOLD: f64 = 0.65
 pub const DEFAULT_MAX_THINKING_TOKENS: u64 = 3000
 pub const DEFAULT_MAX_THINKING_CHARS: u64 = 24000
@@ -51,7 +52,7 @@ pub struct RunConfig {
     pub temperature: f64 = 1.0
     pub top_p: f64 = 1.0
     pub seed: Option<i64> = .None
-    pub max_turns: u64 = 40
+    pub max_turns: u64 = DEFAULT_MAX_TURNS
     pub max_ctx: u64 = 65536
     pub max_thinking_tokens: u64 = DEFAULT_MAX_THINKING_TOKENS
     pub max_thinking_chars: u64 = DEFAULT_MAX_THINKING_CHARS

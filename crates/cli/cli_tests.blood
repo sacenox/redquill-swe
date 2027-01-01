@@ -2131,3 +2131,88 @@ test "agent loop retries truncated tool-call SSE and HTTP 503, blocks length/con
         }
     }
 }
+
+test "default max-turns is 100 across run/acp/web and exploration nudge fires once after 15 read-only turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        match parse_cli(["run", "do work"])? {
+            .Run { config } => assert config.max_turns == 100
+            _ => assert false
+        }
+        match parse_cli(["acp"])? {
+            .Acp { config } => assert config.max_turns == 100
+            _ => assert false
+        }
+        match parse_cli(["web"])? {
+            .Web { config } => assert config.max_turns == 100
+            _ => assert false
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_explore_nudge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "readme.txt"), "hello\n")?
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let turn16_req: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move turn16_req)
+
+        scope {
+            let srv = fork {
+                let req_bg = turn16_req.share()
+                defer std.sync.Shared.release_mutex(move req_bg)
+                let step: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    } else if head.path == "/v1/chat/completions" {
+                        step += 1
+                        if step <= 16 {
+                            if step == 16 {
+                                req_bg.with_mutex { mut s => s = body.clone() }
+                            }
+                            send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("r_${step}", "readme.txt", "", 100))
+                        } else {
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("done exploring", 120))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg = redquill_swe_core.RunConfig {
+                task: "explore then implement"
+                base_url
+                model: "Inkling-2-Mini"
+                max_turns: 20
+                cwd: root
+            }
+            let nudge_turns: Vec<u64> = []
+            let m = run_agent(cfg, "run_explore_nudge") { ev =>
+                if ev is .GuardTriggered { turn, kind, .. } && kind == "exploration_nudge" {
+                    nudge_turns.push(turn)
+                }
+            }
+            std.tasks.Task.join_ok(move srv)
+
+            assert m.outcome is .Completed
+            assert nudge_turns.len() == 1
+            assert nudge_turns[0] == 15
+            let seen_body = turn16_req.with_mutex { mut s => s.clone() }
+            assert seen_body.contains("You have spent 15 turns exploring without editing files yet; implement and test your solution against the target deliverables now.")
+        }
+    }
+}

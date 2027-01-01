@@ -9,7 +9,7 @@ pub struct WebConfig {
     pub temperature: f64 = 1.0
     pub top_p: f64 = 1.0
     pub seed: Option<i64> = .None
-    pub max_turns: u64 = 40
+    pub max_turns: u64 = redquill_swe_core.DEFAULT_MAX_TURNS
     pub max_ctx: u64 = 65536
     pub max_thinking_tokens: u64 = redquill_swe_core.DEFAULT_MAX_THINKING_TOKENS
     pub max_thinking_chars: u64 = redquill_swe_core.DEFAULT_MAX_THINKING_CHARS

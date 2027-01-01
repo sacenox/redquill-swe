@@ -813,6 +813,9 @@ priv fn stream_chat_completion_with_retries(
     }
 }
 
+const EXPLORATION_NUDGE_TURNS: u64 = 15
+const EXPLORATION_NUDGE_TEXT: str = "You have spent 15 turns exploring without editing files yet; implement and test your solution against the target deliverables now."
+
 priv fn pop_last_message(mut msgs: Vec<redquill_swe_core.ChatMessage>) {
     let _ = msgs.pop() catch { std.NotFound => return }
 }
@@ -850,6 +853,8 @@ priv fn run_session_prompt(
     }
     let decode_tps_weighted: f64 = 0.0
     let decode_tps_weight: f64 = 0.0
+    let consecutive_readonly_turns: u64 = 0
+    let exploration_nudge_sent = false
     s.metrics.images_attached += img_count
     if emit_run_bounds {
         emit_session_event(mut s, .RunStart {
@@ -1384,6 +1389,21 @@ priv fn run_session_prompt(
                 pivot_notes.push(guidance)
             }
             .Ok => {}
+        }
+        if s.edited_files.is_empty() && !turn_edited {
+            consecutive_readonly_turns += 1
+            if !exploration_nudge_sent && consecutive_readonly_turns >= EXPLORATION_NUDGE_TURNS {
+                exploration_nudge_sent = true
+                s.guard_triggers.push("exploration_nudge")
+                emit_session_event(mut s, .GuardTriggered {
+                    turn
+                    kind: "exploration_nudge"
+                    detail: EXPLORATION_NUDGE_TEXT.clone()
+                }, on_event)
+                pivot_notes.push(EXPLORATION_NUDGE_TEXT.clone())
+            }
+        } else {
+            consecutive_readonly_turns = 0
         }
         metrics.tool_errors += tm.tool_errors
         metrics.edit_ok += tm.edit_ok
