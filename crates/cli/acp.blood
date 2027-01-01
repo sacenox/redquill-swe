@@ -15,6 +15,10 @@ pub struct AcpConfig {
     pub auto_approve: bool = false
     pub kv_drop: bool = true
     pub kv_drop_threshold: f64 = redquill_swe_core.DEFAULT_KV_DROP_THRESHOLD
+    pub system_prompt_file: Option<str> = .None
+    pub system_prompt_override: Option<str> = .None
+    pub system_prompt_append: Option<str> = .None
+    pub builtin_tools: redquill_swe_core.BuiltinTools = redquill_swe_core.BuiltinTools {}
     pub cwd: str = "."
 }
 
@@ -33,6 +37,7 @@ priv enum RpcIdParse {
 pub struct AcpState {
     pub config: AcpConfig
     pub sessions: Map<str, AcpSessionEntry>
+    pub mcp_pool: McpSessionPool
     pub known_dirs: Vec<str>
     pub next_session_seq: u64
     pub initialized: bool
@@ -46,10 +51,15 @@ pub fn AcpState.new(move config: AcpConfig) -> AcpState {
     AcpState {
         config
         sessions: Map.new()
+        mcp_pool: McpSessionPool.new()
         known_dirs: dirs
         next_session_seq: 1
         initialized: false
     }
+}
+
+pub fn AcpState.close(move state: AcpState) needs { std.sys.Process } {
+    state.mcp_pool.close_all()
 }
 
 const MAX_ACP_KNOWN_DIRS: u64 = 128
@@ -333,22 +343,24 @@ priv fn parse_protocol_version(params: std.json.Value) -> Option<u64> {
     .Some(n)
 }
 
-priv fn validate_mcp_servers(params: std.json.Value, required: bool) -> Result<(), str> {
+priv fn parse_mcp_servers(params: std.json.Value, required: bool) -> Result<Option<Vec<McpServerSpec>>, str> {
     let .Some(ms) = params.get_view("mcpServers") else {
         if required {
             return .Err("missing required array parameter 'mcpServers'")
         }
-        return .Ok(())
+        return .Ok(.None)
     }
     if ms.is_null() {
         if required {
             return .Err("invalid 'mcpServers'; expected array")
         }
-        return .Ok(())
+        return .Ok(.None)
     }
     if !ms.is_array() {
         return .Err("invalid 'mcpServers'; expected array")
     }
+    let specs: Vec<McpServerSpec> = []
+    let seen_names: Map<str, bool> = Map.new()
     for i in 0..ms.len() {
         let .Some(item) = ms.at_view(i) else {
             return .Err("mcpServers[${i}]: expected object")
@@ -373,44 +385,62 @@ priv fn validate_mcp_servers(params: std.json.Value, required: bool) -> Result<(
         if name.is_empty() {
             return .Err("mcpServers[${i}]: 'name' must not be empty")
         }
+        if seen_names.contains(name) {
+            return .Err("mcpServers[${i}]: duplicate MCP server name '${name}'")
+        }
+        seen_names.insert(name.clone(), true)
         let .Some(cmd) = json_str_field(item, "command") else {
             return .Err("mcpServers[${i}]: missing required string 'command'")
         }
         if cmd.is_empty() {
             return .Err("mcpServers[${i}]: 'command' must not be empty")
         }
-        let .Some(args) = item.get_view("args") else {
+        let .Some(args_v) = item.get_view("args") else {
             return .Err("mcpServers[${i}]: missing required array 'args'")
         }
-        if !args.is_array() {
+        if !args_v.is_array() {
             return .Err("mcpServers[${i}]: 'args' must be an array")
         }
-        for j in 0..args.len() {
-            if args.at_view(j) is .Some(av) {
-                if av.as_str().is_none() {
-                    return .Err("mcpServers[${i}].args[${j}]: expected string")
-                }
+        let parsed_args: Vec<str> = []
+        for j in 0..args_v.len() {
+            let .Some(av) = args_v.at_view(j) else {
+                return .Err("mcpServers[${i}].args[${j}]: expected string")
             }
+            let .Some(arg_s) = av.as_str() else {
+                return .Err("mcpServers[${i}].args[${j}]: expected string")
+            }
+            parsed_args.push(arg_s)
         }
-        let .Some(env) = item.get_view("env") else {
+        let .Some(env_v) = item.get_view("env") else {
             return .Err("mcpServers[${i}]: missing required array 'env'")
         }
-        if !env.is_array() {
+        if !env_v.is_array() {
             return .Err("mcpServers[${i}]: 'env' must be an array")
         }
-        for j in 0..env.len() {
-            let .Some(ev) = env.at_view(j) else {
+        let parsed_env: Vec<McpEnvVar> = []
+        for j in 0..env_v.len() {
+            let .Some(ev) = env_v.at_view(j) else {
                 return .Err("mcpServers[${i}].env[${j}]: expected object")
             }
             if !ev.is_object() {
                 return .Err("mcpServers[${i}].env[${j}]: expected object")
             }
-            if json_str_field(ev, "name").is_none() || json_str_field(ev, "value").is_none() {
+            let .Some(ek) = json_str_field(ev, "name") else {
                 return .Err("mcpServers[${i}].env[${j}]: expected string 'name' and 'value'")
             }
+            let .Some(ev_val) = json_str_field(ev, "value") else {
+                return .Err("mcpServers[${i}].env[${j}]: expected string 'name' and 'value'")
+            }
+            parsed_env.push(McpEnvVar { name: ek, value: ev_val })
         }
+        specs.push(McpServerSpec {
+            name
+            command: cmd
+            args: parsed_args
+            env: parsed_env
+        })
     }
-    .Ok(())
+    .Ok(.Some(specs))
 }
 
 priv fn normalize_title(raw: str) -> str {
@@ -1438,9 +1468,11 @@ priv fn record_replay_from_event(
 
 priv fn run_acp_prompt(
     move entry: AcpSessionEntry,
+    mut mcp_pool: McpSessionPool,
     sid: str,
     prompt_text: str,
     images: Vec<redquill_swe_core.ImageAttachment>,
+    prompt_meta_json: Option<str>,
     auto_approve: bool,
     is_cancelled: str -> bool,
     request_permission: (str, redquill_swe_core.ToolCallData, str, Option<u64>) -> PermissionChoice,
@@ -1481,10 +1513,12 @@ priv fn run_acp_prompt(
     defer std.sync.Shared.release_mutex(move denied_ids)
     defer std.sync.Shared.release_mutex(move live_cwd)
     let max_ctx = sess.max_ctx
+    let spill_dir = sess.tool_ctx.spill_dir.clone()
+    let sess_builtins = sess.builtin_tools
     let guards_seen: Vec<str> = []
     let trace_run_id = "${sid}_p${prompt_seq}"
     let sink = TraceSink.new(sess.cwd, trace_run_id)
-    let metrics = sess.run_prompt(
+    let metrics = sess.run_prompt_with_external(
         prompt_text,
         images,
         { => is_cancelled(sid) },
@@ -1558,6 +1592,13 @@ priv fn run_acp_prompt(
                 }
             }
         },
+        { turn_n, tc, cancel_fn =>
+            let meta_opt: Option<str> = match prompt_meta_json {
+                .Some(m) => .Some(m.clone())
+                .None => .None
+            }
+            mcp_pool.call_tool(sid, spill_dir, turn_n, tc, meta_opt, cancel_fn)
+        },
     ) { ev =>
         sink.record_event(ev)
         if ev is .GuardTriggered { kind, .. } {
@@ -1579,7 +1620,9 @@ priv fn run_acp_prompt(
             live_cwd.with_mutex { mut c => c = next_cwd }
         }
         if ev is .ToolCall { id, name, arguments, .. } {
-            if !redquill_swe_tools.is_read_only_tool(name) && !tracker.active_slots.is_empty() {
+            let needs_perm = !redquill_swe_tools.is_read_only_tool(name)
+                && (!redquill_swe_tools.is_builtin_tool(name) || sess_builtins.is_enabled(name))
+            if needs_perm && !tracker.active_slots.is_empty() {
                 let slot = tracker.active_slots[tracker.active_slots.len() - 1]
                 perm_slots.with_mutex { mut slots =>
                     slots.push(PendingPermSlot {
@@ -1776,7 +1819,7 @@ pub fn handle_acp_message(
     mark_cancel: str -> (),
     request_permission: (str, redquill_swe_core.ToolCallData, str, Option<u64>) -> PermissionChoice,
     send_line: str -> (),
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let trimmed = raw_line.trim()
     if trimmed.is_empty() { return }
     let root = std.json.Value.parse(trimmed) catch {
@@ -1892,11 +1935,23 @@ pub fn handle_acp_message(
                 if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
                 return
             }
-            if validate_mcp_servers(p, true) is .Err(msg) {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
-                return
+            let mcp_specs = match parse_mcp_servers(p, true) {
+                .Ok(.Some(specs)) => specs
+                .Ok(.None) => []
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
             }
             let sid = make_acp_session_id(mut state, cwd)
+            let sp_override: Option<str> = match state.config.system_prompt_override {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
+            let sp_append: Option<str> = match state.config.system_prompt_append {
+                .Some(s) => .Some(s.clone())
+                .None => .None
+            }
             let cfg = redquill_swe_core.RunConfig {
                 task: ""
                 base_url: state.config.base_url.clone()
@@ -1912,9 +1967,21 @@ pub fn handle_acp_message(
                 edit_mode: state.config.edit_mode
                 kv_drop: state.config.kv_drop
                 kv_drop_threshold: state.config.kv_drop_threshold
+                system_prompt_override: sp_override
+                system_prompt_append: sp_append
+                builtin_tools: state.config.builtin_tools
                 cwd
             }
             let sess = AgentSession.new(sid, cfg)
+            if !mcp_specs.is_empty() {
+                match state.mcp_pool.connect_session(sid, sess.cwd, mcp_specs, sess.builtin_tools) {
+                    .Ok(ext_tools) => sess.set_external_tools(ext_tools)
+                    .Err(msg) => {
+                        if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32603, msg)) }
+                        return
+                    }
+                }
+            }
             let res_json = encode_new_session_result(sid, sess)
             let entry = AcpSessionEntry {
                 session: sess
@@ -1927,6 +1994,7 @@ pub fn handle_acp_message(
                 updated_at: acp_now_iso8601()
             }
             if save_acp_session(entry) is .Err(msg) {
+                state.mcp_pool.close_session(sid)
                 if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32603, msg)) }
                 return
             }
@@ -2004,9 +2072,12 @@ pub fn handle_acp_message(
                 return
             }
             let require_mcp = method == "session/load"
-            if validate_mcp_servers(p, require_mcp) is .Err(msg) {
-                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
-                return
+            let mcp_specs_opt = match parse_mcp_servers(p, require_mcp) {
+                .Ok(v) => v
+                .Err(msg) => {
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
+                    return
+                }
             }
             remember_dir(mut state, cwd)
             let was_in_mem = state.sessions.contains(sid)
@@ -2035,6 +2106,20 @@ pub fn handle_acp_message(
                     return
                 }
                 delete_acp_session_file(old_cwd, sid)
+            }
+            if mcp_specs_opt is .Some(specs) {
+                match state.mcp_pool.connect_session(sid, entry.session.cwd, specs, entry.session.builtin_tools) {
+                    .Ok(ext_tools) => entry.session.set_external_tools(ext_tools)
+                    .Err(msg) => {
+                        if was_in_mem {
+                            state.sessions.insert(sid, move entry)
+                        }
+                        if id_opt is .Some(id) {
+                            send_line(encode_rpc_error(id, -32603, msg))
+                        }
+                        return
+                    }
+                }
             }
             remember_dir(mut state, entry.session.cwd)
             if method == "session/load" {
@@ -2310,6 +2395,7 @@ pub fn handle_acp_message(
                     return
                 }
             }
+            state.mcp_pool.close_session(sid)
             clear_cancel(sid)
             if id_opt is .Some(id) { send_line(encode_rpc_result(id, "{}")) }
         }
@@ -2336,6 +2422,11 @@ pub fn handle_acp_message(
                     return
                 }
             }
+            let prompt_meta_json: Option<str> = if p.get_view("_meta") is .Some(mv) && mv.is_object() {
+                .Some(mv.encode())
+            } else {
+                .None
+            }
             let .Some(entry) = state.sessions.remove(sid) else {
                 if id_opt is .Some(id) { send_line(encode_unknown_session_error(id, sid)) }
                 return
@@ -2343,9 +2434,11 @@ pub fn handle_acp_message(
             clear_cancel(sid)
             let (next_entry, res) = run_acp_prompt(
                 move entry,
+                mut state.mcp_pool,
                 sid,
                 prompt_input.text,
                 prompt_input.images,
+                prompt_meta_json,
                 state.config.auto_approve,
                 is_cancelled,
                 request_permission,
@@ -2410,7 +2503,7 @@ priv fn write_acp_stdout_line(out_lock: std.sync.Shared<std.sync.Mutex<u64>>, li
     }
 }
 
-pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let cancel_state: std.sync.Shared<std.sync.Mutex<CancelTracker>> = std.sync.Shared.new_mutex(CancelTracker {
         cancel_seq: Map.new()
         active_prompt_sid: ""
@@ -2534,6 +2627,7 @@ pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.
             }
         }
         let state = AcpState.new(move cfg)
+        defer AcpState.close(move state)
         let next_req_id: i64 = 1
         loop {
             let queued = req_ch.recv() catch {

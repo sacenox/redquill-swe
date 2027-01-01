@@ -496,6 +496,14 @@ pub fn load_acp_session_from_dir(dir: str, sid: str, cfg: AcpConfig) -> Option<A
         .None => cfg.edit_mode
     }
     let max_ctx = store_json_u64(root, "maxCtx") ?? cfg.max_ctx
+    let sp_override: Option<str> = match cfg.system_prompt_override {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let sp_append: Option<str> = match cfg.system_prompt_append {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
     let run_cfg = redquill_swe_core.RunConfig {
         task: ""
         base_url: cfg.base_url.clone()
@@ -511,6 +519,9 @@ pub fn load_acp_session_from_dir(dir: str, sid: str, cfg: AcpConfig) -> Option<A
         edit_mode
         kv_drop: cfg.kv_drop
         kv_drop_threshold: cfg.kv_drop_threshold
+        system_prompt_override: sp_override
+        system_prompt_append: sp_append
+        builtin_tools: cfg.builtin_tools
         cwd: stored_cwd
     }
     let sess = AgentSession.new(stored_sid, run_cfg)

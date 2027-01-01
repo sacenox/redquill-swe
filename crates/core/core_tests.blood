@@ -1176,3 +1176,153 @@ test "sse parser accepts live redquill 01a3b3a timings alias keys" {
     assert turn.usage.thinking_tokens == 42
     assert !turn.usage.thinking_capped
 }
+
+test "build_system_prompt supports override, append, and filtered builtins" {
+    let default_hl = build_system_prompt(.Hashline, BuiltinTools.all(), SystemPromptConfig {})
+    assert default_hl == system_prompt(.Hashline)
+
+    let ov_only = build_system_prompt(
+        .Hashline,
+        BuiltinTools.none(),
+        SystemPromptConfig { override_text: .Some("You are Intern."), append_text: .None },
+    )
+    assert ov_only == "You are Intern."
+
+    let ov_append = build_system_prompt(
+        .StrReplace,
+        BuiltinTools.all(),
+        SystemPromptConfig { override_text: .Some("Base persona"), append_text: .Some("Extra rule") },
+    )
+    assert ov_append == "Base persona\n\nExtra rule"
+
+    let default_append = build_system_prompt(
+        .Hashline,
+        BuiltinTools.all(),
+        SystemPromptConfig { override_text: .None, append_text: .Some("Stay concise.") },
+    )
+    assert default_append.starts_with(system_prompt(.Hashline))
+    assert default_append.ends_with("\n\nStay concise.")
+
+    let .Ok(read_search) = BuiltinTools.parse_csv("read, search") else { assert false; return }
+    assert read_search.read && read_search.search
+    assert !read_search.edit && !read_search.write && !read_search.bash && !read_search.outline
+    assert !read_search.has_edit_tools()
+    let filtered = build_system_prompt(.Hashline, read_search, SystemPromptConfig {})
+    assert filtered.contains("- read(")
+    assert filtered.contains("- search(")
+    assert !filtered.contains("- bash(")
+    assert !filtered.contains("- edit(")
+
+    let none_prompt = build_system_prompt(.Hashline, BuiltinTools.none(), SystemPromptConfig {})
+    assert !none_prompt.contains("- bash(")
+    assert !none_prompt.contains("- read(")
+}
+
+test "BuiltinTools.parse_csv validates subsets, all, none, and rejects invalid names" {
+    assert BuiltinTools.parse_csv("all") is .Ok(v) && v == BuiltinTools.all()
+    assert BuiltinTools.parse_csv("none") is .Ok(v) && v == BuiltinTools.none()
+    assert BuiltinTools.parse_csv("") is .Ok(v) && v == BuiltinTools.none()
+    let .Ok(subset) = BuiltinTools.parse_csv("bash, write") else { assert false; return }
+    assert subset.bash && subset.write && !subset.read && !subset.edit
+    assert subset.has_edit_tools()
+    assert BuiltinTools.parse_csv("unknown_tool").is_err()
+    assert BuiltinTools.parse_csv("read,").is_err()
+}
+
+test "tools_schema_json_for filters builtins, canonicalizes MCP schemas, sorts deterministically, and omits empty tools" {
+    assert format_mcp_tool_name("intern", "intern_reply") == "mcp__intern__intern_reply"
+    assert format_mcp_tool_name("my.srv/1", "do thing!") == "mcp__my_srv_1__do_thing_"
+
+    let unsorted_val = std.json.Value.parse("{\"type\":\"object\",\"required\":[\"b\",\"a\"],\"properties\":{\"z\":{\"type\":\"integer\"},\"a\":{\"type\":\"string\"}}}")?
+    let canon = canonicalize_json_schema(.Some(unsorted_val))
+    assert canon == "{\"properties\":{\"a\":{\"type\":\"string\"},\"z\":{\"type\":\"integer\"}},\"required\":[\"b\",\"a\"],\"type\":\"object\"}"
+    assert canonicalize_json_schema(.None) == "{\"properties\":{},\"type\":\"object\"}"
+
+    let extra_a: Vec<ExternalToolSpec> = [
+        ExternalToolSpec {
+            name: "mcp__zeta__ping"
+            description: "Ping zeta"
+            parameters_json: "{\"type\":\"object\",\"properties\":{}}"
+            server_name: "zeta"
+            remote_name: "ping"
+        }
+        ExternalToolSpec {
+            name: "mcp__alpha__send"
+            description: "Send alpha"
+            parameters_json: "{\"type\":\"object\",\"required\":[\"text\"],\"properties\":{\"text\":{\"type\":\"string\"}}}"
+            server_name: "alpha"
+            remote_name: "send"
+        }
+        ExternalToolSpec {
+            name: "mcp__alpha__fetch"
+            description: "Fetch alpha"
+            parameters_json: ""
+            server_name: "alpha"
+            remote_name: "fetch"
+        }
+    ]
+    let extra_b: Vec<ExternalToolSpec> = [
+        clone_external_tool_spec(extra_a[1])
+        clone_external_tool_spec(extra_a[2])
+        clone_external_tool_spec(extra_a[0])
+    ]
+    let .Ok(subset) = BuiltinTools.parse_csv("read,bash") else { assert false; return }
+    let json_a = tools_schema_json_for(.Hashline, subset, extra_a)
+    let json_b = tools_schema_json_for(.Hashline, subset, extra_b)
+    assert json_a == json_b
+
+    let parsed = std.json.Value.parse(json_a)?
+    assert parsed.len() == 5
+    let want_names: Vec<str> = ["read", "bash", "mcp__alpha__fetch", "mcp__alpha__send", "mcp__zeta__ping"]
+    for i in 0..want_names.len() {
+        let got = parsed.at(i)?.get("function")?.get("name")?.as_str() ?? ""
+        assert got == want_names[i]
+    }
+    let send_params = parsed.at(3)?.get("function")?.get("parameters")?.encode()
+    assert send_params == "{\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"],\"type\":\"object\"}"
+
+    let empty_tools = tools_schema_json_for(.Hashline, BuiltinTools.none(), [])
+    assert empty_tools == "[]"
+    let msgs: Vec<ChatMessage> = [
+        .System { content: "persona" }
+        .User { content: "hello", images: [] }
+    ]
+    let req_empty = encode_chat_request_json(ChatRequest {
+        model: "Inkling-2-Mini"
+        messages: [
+            .System { content: "persona" }
+            .User { content: "hello", images: [] }
+        ]
+        edit_mode: .Hashline
+        tools_json: .Some(empty_tools.clone())
+        reasoning_effort: 0.7
+        temperature: 1.0
+        top_p: 1.0
+    })
+    let tok_empty = encode_tokenize_messages_json_with_tools(msgs, empty_tools, 0.7)
+    let req_empty_v = std.json.Value.parse(req_empty)?
+    let tok_empty_v = std.json.Value.parse(tok_empty)?
+    assert req_empty_v.get_view("tools").is_none()
+    assert tok_empty_v.get_view("tools").is_none()
+
+    let req_custom = encode_chat_request_json(ChatRequest {
+        model: "Inkling-2-Mini"
+        messages: [
+            .System { content: "persona" }
+            .User { content: "hello", images: [] }
+        ]
+        edit_mode: .Hashline
+        tools_json: .Some(json_a.clone())
+        reasoning_effort: 0.7
+        temperature: 1.0
+        top_p: 1.0
+    })
+    let tok_custom = encode_tokenize_messages_json_with_tools(
+        [.System { content: "persona" }, .User { content: "hello", images: [] }],
+        json_a,
+        0.7,
+    )
+    let req_tools_str = std.json.Value.parse(req_custom)?.get("tools")?.encode()
+    let tok_tools_str = std.json.Value.parse(tok_custom)?.get("tools")?.encode()
+    assert req_tools_str == tok_tools_str
+}

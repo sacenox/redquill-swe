@@ -1,0 +1,684 @@
+namespace redquill_swe
+
+const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+const MCP_HANDSHAKE_TIMEOUT_MS: u64 = 30_000
+const MCP_CALL_TIMEOUT_MS: u64 = 120_000
+const MCP_READ_SLICE_NS: u64 = 50_000_000
+const MCP_SHUTDOWN_WAIT_NS: u64 = 300_000_000
+const MCP_MAX_LINE_BYTES: u64 = 16 * 1024 * 1024
+const MCP_MAX_TOOL_PAGES: u64 = 64
+
+pub struct McpEnvVar {
+    pub name: str
+    pub value: str
+}
+
+pub struct McpServerSpec {
+    pub name: str
+    pub command: str
+    pub args: Vec<str>
+    pub env: Vec<McpEnvVar>
+}
+
+pub struct McpRegisteredTool {
+    pub exposed_name: str
+    pub server_name: str
+    pub remote_name: str
+    pub description: str
+    pub parameters_json: str
+}
+
+priv struct McpServerConn {
+    spec: McpServerSpec
+    child: std.sys.IoChild
+    read_buf: std.bytes.Bytes
+    next_rpc_id: i64
+    tools: Vec<McpRegisteredTool>
+}
+
+priv struct McpSessionGroup {
+    session_id: str
+    servers: Vec<McpServerConn>
+}
+
+pub struct McpSessionPool {
+    groups: Vec<McpSessionGroup>
+}
+
+pub fn McpSessionPool.new() -> McpSessionPool {
+    McpSessionPool {
+        groups: std.Vec.new_linear<McpSessionGroup>()
+    }
+}
+
+priv fn shutdown_mcp_conn(move conn: McpServerConn) needs { std.sys.Process } {
+    conn.child.close_stdin()
+    let _ = conn.child.wait_within(MCP_SHUTDOWN_WAIT_NS) catch {
+        std.sys.IoError { .. } => Option<std.sys.Exit>.None
+    }
+    conn.child.abort()
+}
+
+priv fn close_mcp_server_vec(move servers: Vec<McpServerConn>) needs { std.sys.Process } {
+    std.Vec.drain_with(move servers) { move conn =>
+        shutdown_mcp_conn(move conn)
+    }
+}
+
+priv fn close_mcp_session_group(move group: McpSessionGroup) needs { std.sys.Process } {
+    close_mcp_server_vec(move group.servers)
+}
+
+pub fn McpSessionPool.close_all(move pool: McpSessionPool) needs { std.sys.Process } {
+    std.Vec.drain_with(move pool.groups) { move group =>
+        close_mcp_session_group(move group)
+    }
+}
+
+pub fn McpSessionPool.close_session(mut pool: McpSessionPool, session_id: str) needs { std.sys.Process } {
+    let n = std.Vec.len_linear(pool.groups)
+    let found_idx: Option<u64> = .None
+    for i in 0..n {
+        if pool.groups[i].session_id == session_id {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    if found_idx is .Some(idx) {
+        if (try std.Vec.swap_remove(mut pool.groups, idx)) is .Ok(group) {
+            close_mcp_session_group(move group)
+        }
+    }
+}
+
+priv fn mcp_session_pids(pool: McpSessionPool, session_id: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = std.Vec.len_linear(pool.groups)
+    for i in 0..n {
+        if pool.groups[i].session_id == session_id {
+            let m = std.Vec.len_linear(pool.groups[i].servers)
+            for j in 0..m {
+                out.push(pool.groups[i].servers[j].child.pid())
+            }
+            break
+        }
+    }
+    out
+}
+
+priv fn mcp_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn mcp_env_key_valid(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 0u8 || b == '=' { return false }
+    }
+    true
+}
+
+priv fn build_merged_env(overrides: Vec<McpEnvVar>) -> Result<Option<Vec<str>>, str> needs { std.sys.Env } {
+    if overrides.is_empty() {
+        return .Ok(.None)
+    }
+    let merged: Map<str, str> = Map.new()
+    let base = std.sys.Env.vars()
+    for i in 0..base.len() {
+        let (k, v) = base[i]
+        if mcp_env_key_valid(k) && !mcp_has_nul(v) {
+            merged.insert(k.clone(), v.clone())
+        }
+    }
+    for i in 0..overrides.len() {
+        let ev = overrides[i]
+        if !mcp_env_key_valid(ev.name) {
+            return .Err("invalid MCP env variable name '${ev.name}'")
+        }
+        if mcp_has_nul(ev.value) {
+            return .Err("invalid NUL byte in MCP env variable '${ev.name}'")
+        }
+        merged.insert(ev.name.clone(), ev.value.clone())
+    }
+    let entries = merged.entries()
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        let (k, v) = entries[i]
+        out.push("${k}=${v}")
+    }
+    .Ok(.Some(out))
+}
+
+priv fn mcp_send_line(mut conn: McpServerConn, line: str) -> Result<(), str> {
+    let framed = "${line}\n"
+    conn.child.write_all(std.bytes.of_str(framed)) catch {
+        std.sys.IoError { .. } => return .Err("failed writing to MCP server '${conn.spec.name}' stdin")
+    }
+    .Ok(())
+}
+
+priv fn extract_buffered_line(mut buf: std.bytes.Bytes) -> Result<Option<str>, str> {
+    let raw = buf.view_of()
+    let nl_idx: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw[i] == '\n' {
+            nl_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = nl_idx else { return .Ok(.None) }
+    let line_end = if idx > 0 && raw[idx - 1] == '\r' { idx - 1 } else { idx }
+    let line = std.text.from_utf8_slice(raw[0..line_end]) catch {
+        std.Malformed { at } => return .Err("invalid UTF-8 from MCP server at byte ${at}")
+    }
+    let rest_len = raw.len() - (idx + 1)
+    if rest_len == 0 {
+        buf.clear()
+    } else {
+        let next = std.bytes.Bytes.with_capacity(rest_len)
+        next.push_bytes(raw[idx + 1..])
+        buf = next
+    }
+    .Ok(.Some(line))
+}
+
+priv fn mcp_read_line(
+    mut conn: McpServerConn,
+    deadline_ns: u64,
+    is_cancelled: () -> bool,
+) -> Result<str, str> needs { std.sys.Clock } {
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        match extract_buffered_line(mut conn.read_buf) {
+            .Ok(.Some(line)) => return .Ok(line)
+            .Ok(.None) => {}
+            .Err(err) => return .Err(err)
+        }
+        if is_cancelled() {
+            return .Err("cancelled while waiting for MCP server '${conn.spec.name}'")
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .Err("timed out waiting for MCP server '${conn.spec.name}'")
+        }
+        let rem = deadline_ns - now
+        let slice = if rem < MCP_READ_SLICE_NS { rem } else { MCP_READ_SLICE_NS }
+        chunk.clear()
+        let read_res = try conn.child.read_stdout_within(mut chunk, slice)
+        match read_res {
+            .Ok(0) => return .Err("MCP server '${conn.spec.name}' closed stdout unexpectedly")
+            .Ok(_) => {
+                if conn.read_buf.len() + chunk.len() > MCP_MAX_LINE_BYTES {
+                    return .Err("MCP server '${conn.spec.name}' response exceeded ${MCP_MAX_LINE_BYTES} bytes")
+                }
+                conn.read_buf.push_bytes(chunk)
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut {
+                    continue
+                }
+                if is_cancelled() {
+                    return .Err("cancelled while waiting for MCP server '${conn.spec.name}'")
+                }
+                return .Err("failed reading from MCP server '${conn.spec.name}' stdout")
+            }
+        }
+    }
+}
+
+priv fn mcp_json_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(f) { f.as_str() } else { .None }
+}
+
+priv fn mcp_rpc_call(
+    mut conn: McpServerConn,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+    is_cancelled: () -> bool,
+) -> Result<std.json.Value, str> needs { std.sys.Clock } {
+    let req_id = conn.next_rpc_id
+    conn.next_rpc_id += 1
+    let wire = encode_rpc_request(req_id, method, params_json)
+    if mcp_send_line(mut conn, wire) is .Err(err) {
+        return .Err(err)
+    }
+    let deadline_ns = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let line = match mcp_read_line(mut conn, deadline_ns, is_cancelled) {
+            .Ok(l) => l
+            .Err(err) => return .Err(err)
+        }
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let root = std.json.Value.parse(trimmed) catch {
+            std.json.Bad { .. } => continue
+        }
+        if !root.is_object() { continue }
+        if root.get_view("method") is .Some(mv) {
+            let srv_method = mv.as_str() ?? ""
+            if parse_rpc_id(root) is .Some(srv_id) {
+                let reply = if srv_method == "ping" {
+                    encode_rpc_result(srv_id, "{}")
+                } else {
+                    encode_rpc_error(srv_id, -32601, "method not supported by client: ${srv_method}")
+                }
+                let _ = mcp_send_line(mut conn, reply)
+            }
+            continue
+        }
+        let .Some(idv) = root.get_view("id") else { continue }
+        let .Some(resp_id) = idv.as_i64() else { continue }
+        if resp_id != req_id { continue }
+        if root.get_view("error") is .Some(err_obj) && !err_obj.is_null() {
+            let code = if err_obj.get_view("code") is .Some(cv) { cv.as_i64() ?? -32603 } else { -32603 }
+            let msg = mcp_json_str(err_obj, "message") ?? "unknown MCP error"
+            return .Err("MCP server '${conn.spec.name}' ${method} failed (${code}): ${msg}")
+        }
+        if (try root.get("result")) is .Ok(res) {
+            return .Ok(res)
+        }
+        return .Err("MCP server '${conn.spec.name}' ${method} returned neither result nor error")
+    }
+}
+
+priv fn mcp_send_notification(mut conn: McpServerConn, method: str) -> Result<(), str> {
+    let out = std.bytes.Bytes.with_capacity(method.len() + 48)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_byte('}')
+    mcp_send_line(mut conn, out.to_str() ?? "{}")
+}
+
+priv fn mcp_discover_tools(mut conn: McpServerConn) -> Result<Vec<McpRegisteredTool>, str> needs { std.sys.Clock } {
+    let discovered: Vec<McpRegisteredTool> = []
+    let seen_remote: Map<str, bool> = Map.new()
+    let cursor: Option<str> = .None
+    let page: u64 = 0
+    loop {
+        if page >= MCP_MAX_TOOL_PAGES {
+            return .Err("MCP server '${conn.spec.name}' exceeded ${MCP_MAX_TOOL_PAGES} tools/list pages")
+        }
+        page += 1
+        let params_json = match cursor {
+            .Some(c) => {
+                let p = std.bytes.Bytes.with_capacity(c.len() + 24)
+                p.push_str("{\"cursor\":")
+                std.json.push_str(mut p, c)
+                p.push_byte('}')
+                p.to_str() ?? "{}"
+            }
+            .None => "{}"
+        }
+        let res = match mcp_rpc_call(mut conn, "tools/list", params_json, MCP_HANDSHAKE_TIMEOUT_MS, { => false }) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        if !res.is_object() {
+            return .Err("MCP server '${conn.spec.name}' tools/list returned non-object result")
+        }
+        let .Some(tools_v) = res.get_view("tools") else {
+            return .Err("MCP server '${conn.spec.name}' tools/list missing 'tools' array")
+        }
+        if !tools_v.is_array() {
+            return .Err("MCP server '${conn.spec.name}' tools/list 'tools' must be an array")
+        }
+        for i in 0..tools_v.len() {
+            let .Some(item) = tools_v.at_view(i) else { continue }
+            if !item.is_object() {
+                return .Err("MCP server '${conn.spec.name}' tools/list[${i}] must be an object")
+            }
+            let .Some(remote_name) = mcp_json_str(item, "name") else {
+                return .Err("MCP server '${conn.spec.name}' tools/list[${i}] missing string 'name'")
+            }
+            if remote_name.is_empty() {
+                return .Err("MCP server '${conn.spec.name}' tools/list[${i}] has empty 'name'")
+            }
+            if seen_remote.contains(remote_name) {
+                continue
+            }
+            seen_remote.insert(remote_name.clone(), true)
+            let description = mcp_json_str(item, "description") ?? ""
+            let schema_opt: Option<std.json.Value> = match try item.get("inputSchema") {
+                .Ok(sv) => .Some(sv)
+                .Err(_) => .None
+            }
+            let parameters_json = redquill_swe_core.canonicalize_json_schema(schema_opt)
+            let exposed_name = redquill_swe_core.format_mcp_tool_name(conn.spec.name, remote_name)
+            discovered.push(McpRegisteredTool {
+                exposed_name
+                server_name: conn.spec.name.clone()
+                remote_name
+                description
+                parameters_json
+            })
+        }
+        let next_cursor = mcp_json_str(res, "nextCursor") ?? ""
+        if next_cursor.is_empty() {
+            break
+        }
+        cursor = .Some(next_cursor)
+    }
+    .Ok(discovered)
+}
+
+priv fn clone_mcp_server_spec(spec: McpServerSpec) -> McpServerSpec {
+    let args: Vec<str> = []
+    for i in 0..spec.args.len() {
+        args.push(spec.args[i].clone())
+    }
+    let env: Vec<McpEnvVar> = []
+    for i in 0..spec.env.len() {
+        env.push(McpEnvVar {
+            name: spec.env[i].name.clone()
+            value: spec.env[i].value.clone()
+        })
+    }
+    McpServerSpec {
+        name: spec.name.clone()
+        command: spec.command.clone()
+        args
+        env
+    }
+}
+
+priv fn connect_mcp_server(move spec: McpServerSpec, cwd: str) -> Result<McpServerConn, str> needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let env_opt = match build_merged_env(spec.env) {
+        .Ok(e) => e
+        .Err(err) => return .Err("MCP server '${spec.name}': ${err}")
+    }
+    let cmd = std.sys.command(spec.command)
+    for i in 0..spec.args.len() {
+        std.sys.arg(mut cmd, spec.args[i])
+    }
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.env = env_opt
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe
+        stdout: .Capture
+        stderr: .Inherit
+        own_group: true
+        reset_sigpipe: false
+        detached: false
+    }) catch {
+        std.sys.IoError { path, .. } => return .Err("failed to spawn MCP server '${spec.name}' ('${path}')")
+    }
+    let conn = McpServerConn {
+        spec
+        child
+        read_buf: std.bytes.Bytes.with_capacity(4096)
+        next_rpc_id: 1
+        tools: []
+    }
+    let init_params = "{\"protocolVersion\":\"${MCP_PROTOCOL_VERSION}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"redquill-swe\",\"version\":\"${redquill_swe_core.VERSION}\"}}"
+    match mcp_rpc_call(mut conn, "initialize", init_params, MCP_HANDSHAKE_TIMEOUT_MS, { => false }) {
+        .Ok(res) => {
+            if !res.is_object() {
+                let srv_name = conn.spec.name.clone()
+                shutdown_mcp_conn(move conn)
+                return .Err("MCP server '${srv_name}' initialize returned non-object result")
+            }
+        }
+        .Err(err) => {
+            shutdown_mcp_conn(move conn)
+            return .Err(err)
+        }
+    }
+    if mcp_send_notification(mut conn, "notifications/initialized") is .Err(err) {
+        shutdown_mcp_conn(move conn)
+        return .Err(err)
+    }
+    match mcp_discover_tools(mut conn) {
+        .Ok(tools) => {
+            conn.tools = tools
+            .Ok(conn)
+        }
+        .Err(err) => {
+            shutdown_mcp_conn(move conn)
+            .Err(err)
+        }
+    }
+}
+
+pub fn McpSessionPool.connect_session(
+    mut pool: McpSessionPool,
+    session_id: str,
+    cwd: str,
+    specs: Vec<McpServerSpec>,
+    builtins: redquill_swe_core.BuiltinTools,
+) -> Result<Vec<redquill_swe_core.ExternalToolSpec>, str> needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if specs.is_empty() {
+        pool.close_session(session_id)
+        return .Ok([])
+    }
+    let servers = std.Vec.new_linear<McpServerConn>()
+    let exposed_specs: Vec<redquill_swe_core.ExternalToolSpec> = []
+    let seen_names: Map<str, bool> = Map.new()
+    for i in 0..specs.len() {
+        let conn_res = connect_mcp_server(move clone_mcp_server_spec(specs[i]), cwd)
+        match move conn_res {
+            .Ok(conn) => {
+                let dup_err: Option<str> = .None
+                for t_idx in 0..conn.tools.len() {
+                    let tool = conn.tools[t_idx]
+                    if builtins.is_enabled(tool.exposed_name) || seen_names.contains(tool.exposed_name) {
+                        dup_err = .Some("duplicate exposed MCP tool name '${tool.exposed_name}'")
+                        break
+                    }
+                    seen_names.insert(tool.exposed_name.clone(), true)
+                    exposed_specs.push(redquill_swe_core.ExternalToolSpec {
+                        name: tool.exposed_name.clone()
+                        description: tool.description.clone()
+                        parameters_json: tool.parameters_json.clone()
+                        server_name: tool.server_name.clone()
+                        remote_name: tool.remote_name.clone()
+                    })
+                }
+                if dup_err is .Some(msg) {
+                    shutdown_mcp_conn(move conn)
+                    close_mcp_server_vec(move servers)
+                    return .Err(msg)
+                }
+                std.Vec.push_linear(mut servers, move conn)
+            }
+            .Err(err) => {
+                close_mcp_server_vec(move servers)
+                return .Err(err)
+            }
+        }
+    }
+    pool.close_session(session_id)
+    std.Vec.push_linear(mut pool.groups, McpSessionGroup {
+        session_id: session_id.clone()
+        servers
+    })
+    .Ok(exposed_specs)
+}
+
+priv fn format_mcp_call_result_text(res: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if res.get_view("content") is .Some(cv) && cv.is_array() {
+        for i in 0..cv.len() {
+            let .Some(item) = cv.at_view(i) else { continue }
+            if !item.is_object() {
+                parts.push(item.encode())
+                continue
+            }
+            let kind = mcp_json_str(item, "type") ?? ""
+            if kind == "text" {
+                let text = mcp_json_str(item, "text") ?? ""
+                parts.push(text)
+            } else if kind == "image" {
+                let mime = mcp_json_str(item, "mimeType") ?? "image/unknown"
+                let data = mcp_json_str(item, "data") ?? ""
+                parts.push("[image ${mime} (${data.len()} base64 chars)]")
+            } else if kind == "audio" {
+                let mime = mcp_json_str(item, "mimeType") ?? "audio/unknown"
+                let data = mcp_json_str(item, "data") ?? ""
+                parts.push("[audio ${mime} (${data.len()} base64 chars)]")
+            } else if kind == "resource" {
+                if item.get_view("resource") is .Some(r) && r.is_object() {
+                    let uri = mcp_json_str(r, "uri") ?? ""
+                    if mcp_json_str(r, "text") is .Some(t) {
+                        parts.push("[resource ${uri}]\n${t}")
+                    } else {
+                        let mime = mcp_json_str(r, "mimeType") ?? "application/octet-stream"
+                        parts.push("[resource ${uri} (binary ${mime})]")
+                    }
+                } else {
+                    parts.push(item.encode())
+                }
+            } else if kind == "resource_link" {
+                let name = mcp_json_str(item, "name") ?? ""
+                let uri = mcp_json_str(item, "uri") ?? ""
+                parts.push("[resource_link ${name}: ${uri}]")
+            } else {
+                parts.push(item.encode())
+            }
+        }
+    }
+    if parts.is_empty() {
+        if res.get_view("structuredContent") is .Some(sc) && !sc.is_null() {
+            return sc.encode()
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn sanitize_mcp_spill_id(raw: str) -> str {
+    let base = redquill_swe_core.sanitize_mcp_ident(raw, "call")
+    let prefix = if base.len() > 48 {
+        let v: view str = base[0..48]
+        v.to_owned()
+    } else {
+        base
+    }
+    let hex = redquill_swe_core.fnv1a_hex(raw)
+    let hv: view str = hex[0..8]
+    "${prefix}_${hv.to_owned()}"
+}
+
+priv fn execute_mcp_conn_tool(
+    mut conn: McpServerConn,
+    remote_name: str,
+    spill_dir: str,
+    turn: u64,
+    tc: redquill_swe_core.ToolCallData,
+    meta_json: Option<str>,
+    is_cancelled: () -> bool,
+) -> redquill_swe_tools.ToolOutput needs { std.sys.Clock, std.sys.Fs } {
+    let args_trimmed = tc.arguments.trim()
+    let args_encoded = if args_trimmed.is_empty() {
+        "{}"
+    } else {
+        let parsed = std.json.Value.parse(args_trimmed) catch {
+            std.json.Bad { at, .. } => return redquill_swe_tools.ToolOutput {
+                content: "${tc.name} failed: malformed JSON arguments at byte ${at}"
+                is_error: true
+                target: tc.name.clone()
+            }
+        }
+        if !parsed.is_object() {
+            return redquill_swe_tools.ToolOutput {
+                content: "${tc.name} failed: arguments must be a JSON object"
+                is_error: true
+                target: tc.name.clone()
+            }
+        }
+        parsed.encode()
+    }
+    let params = std.bytes.Bytes.with_capacity(remote_name.len() + args_encoded.len() + 64)
+    params.push_str("{\"name\":")
+    std.json.push_str(mut params, remote_name)
+    params.push_str(",\"arguments\":")
+    params.push_str(args_encoded)
+    if meta_json is .Some(m) && !m.is_empty() {
+        params.push_str(",\"_meta\":")
+        params.push_str(m)
+    }
+    params.push_byte('}')
+    let res = match mcp_rpc_call(mut conn, "tools/call", params.to_str() ?? "{}", MCP_CALL_TIMEOUT_MS, is_cancelled) {
+        .Ok(v) => v
+        .Err(err) => return redquill_swe_tools.ToolOutput {
+            content: err
+            is_error: true
+            target: tc.name.clone()
+        }
+    }
+    if !res.is_object() {
+        return redquill_swe_tools.ToolOutput {
+            content: "MCP tool '${tc.name}' returned non-object result"
+            is_error: true
+            target: tc.name.clone()
+        }
+    }
+    let is_error = if res.get_view("isError") is .Some(ev) { ev.as_bool() ?? false } else { false }
+    let raw_text = format_mcp_call_result_text(res)
+    let probe = redquill_swe_core.virtualize_output(raw_text, "")
+    let saved_spill = ""
+    let virt = if probe.spilled && !spill_dir.is_empty() {
+        let safe_id = sanitize_mcp_spill_id(tc.id)
+        let (_, tmp_nonce) = std.sys.Fs.temp_seed(safe_id)
+        let spill_name = "${turn}_${safe_id}_${tmp_nonce}.log"
+        let spill_rel = ".redquill-swe/spill/${spill_name}"
+        let spill_abs = std.path.join(spill_dir, spill_name)
+        let mk_ok = (try std.sys.Fs.make_dir_all(spill_dir)).is_ok()
+        let write_ok = if mk_ok { (try std.sys.write_text(spill_abs, raw_text)).is_ok() } else { false }
+        if write_ok {
+            saved_spill = spill_rel.clone()
+            redquill_swe_core.virtualize_output(raw_text, spill_rel)
+        } else {
+            probe
+        }
+    } else {
+        probe
+    }
+    redquill_swe_tools.ToolOutput {
+        content: virt.inline_text
+        is_error
+        spill_path: saved_spill
+        target: tc.name.clone()
+    }
+}
+
+pub fn McpSessionPool.call_tool(
+    mut pool: McpSessionPool,
+    session_id: str,
+    spill_dir: str,
+    turn: u64,
+    tc: redquill_swe_core.ToolCallData,
+    meta_json: Option<str>,
+    is_cancelled: () -> bool,
+) -> Option<redquill_swe_tools.ToolOutput> needs { std.sys.Clock, std.sys.Fs } {
+    let n = std.Vec.len_linear(pool.groups)
+    for g_idx in 0..n {
+        if pool.groups[g_idx].session_id != session_id { continue }
+        let m = std.Vec.len_linear(pool.groups[g_idx].servers)
+        for s_idx in 0..m {
+            let remote_opt: Option<str> = .None
+            for t_idx in 0..pool.groups[g_idx].servers[s_idx].tools.len() {
+                if pool.groups[g_idx].servers[s_idx].tools[t_idx].exposed_name == tc.name {
+                    remote_opt = .Some(pool.groups[g_idx].servers[s_idx].tools[t_idx].remote_name.clone())
+                    break
+                }
+            }
+            if remote_opt is .Some(remote_name) {
+                return .Some(execute_mcp_conn_tool(
+                    mut pool.groups[g_idx].servers[s_idx],
+                    remote_name,
+                    spill_dir,
+                    turn,
+                    tc,
+                    meta_json,
+                    is_cancelled,
+                ))
+            }
+        }
+        return .None
+    }
+    .None
+}

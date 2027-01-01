@@ -44,6 +44,125 @@ pub fn RunOutcome.as_str(o: RunOutcome) -> str {
     }
 }
 
+@derive(Copy, Eq)
+pub struct BuiltinTools {
+    pub read: bool = true
+    pub edit: bool = true
+    pub search: bool = true
+    pub outline: bool = true
+    pub write: bool = true
+    pub bash: bool = true
+}
+
+pub fn BuiltinTools.all() -> BuiltinTools {
+    BuiltinTools {}
+}
+
+pub fn BuiltinTools.none() -> BuiltinTools {
+    BuiltinTools {
+        read: false
+        edit: false
+        search: false
+        outline: false
+        write: false
+        bash: false
+    }
+}
+
+pub fn BuiltinTools.is_enabled(b: BuiltinTools, name: str) -> bool {
+    match name {
+        "read" => b.read
+        "edit" => b.edit
+        "search" => b.search
+        "outline" => b.outline
+        "write" => b.write
+        "bash" => b.bash
+        _ => false
+    }
+}
+
+pub fn BuiltinTools.has_edit_tools(b: BuiltinTools) -> bool {
+    b.edit || b.write
+}
+
+pub fn BuiltinTools.is_empty(b: BuiltinTools) -> bool {
+    !b.read && !b.edit && !b.search && !b.outline && !b.write && !b.bash
+}
+
+pub fn BuiltinTools.parse_csv(raw: str) -> Result<BuiltinTools, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "none" {
+        return .Ok(BuiltinTools.none())
+    }
+    if trimmed == "all" {
+        return .Ok(BuiltinTools.all())
+    }
+    let out = BuiltinTools.none()
+    let parts = trimmed.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.is_empty() {
+            return .Err("empty tool name in --tools '${raw}'")
+        }
+        match item {
+            "read" => out.read = true
+            "edit" => out.edit = true
+            "search" => out.search = true
+            "outline" => out.outline = true
+            "write" => out.write = true
+            "bash" => out.bash = true
+            _ => return .Err("unknown builtin tool '${item}' in --tools; expected read, edit, search, outline, write, bash, all, or none")
+        }
+    }
+    .Ok(out)
+}
+
+pub struct SystemPromptConfig {
+    pub override_text: Option<str> = .None
+    pub append_text: Option<str> = .None
+}
+
+pub fn clone_system_prompt_config(cfg: SystemPromptConfig) -> SystemPromptConfig {
+    let ov: Option<str> = match cfg.override_text {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let ap: Option<str> = match cfg.append_text {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    SystemPromptConfig {
+        override_text: ov
+        append_text: ap
+    }
+}
+
+pub struct ExternalToolSpec {
+    pub name: str
+    pub description: str
+    pub parameters_json: str
+    pub server_name: str = ""
+    pub remote_name: str = ""
+}
+
+pub fn clone_external_tool_spec(spec: ExternalToolSpec) -> ExternalToolSpec {
+    ExternalToolSpec {
+        name: spec.name.clone()
+        description: spec.description.clone()
+        parameters_json: spec.parameters_json.clone()
+        server_name: spec.server_name.clone()
+        remote_name: spec.remote_name.clone()
+    }
+}
+
+pub fn clone_external_tool_specs(specs: Vec<ExternalToolSpec>) -> Vec<ExternalToolSpec> {
+    let out: Vec<ExternalToolSpec> = []
+    for i in 0..specs.len() {
+        out.push(clone_external_tool_spec(specs[i]))
+    }
+    out
+}
+
 pub struct RunConfig {
     pub task: str
     pub base_url: str = "http://127.0.0.1:8080/v1"
@@ -64,6 +183,10 @@ pub struct RunConfig {
     pub kv_drop_threshold: f64 = DEFAULT_KV_DROP_THRESHOLD
     pub min_kv_drop_tokens: u32 = MIN_KV_DROP_TOKENS
     pub image_paths: Vec<str> = []
+    pub system_prompt_file: Option<str> = .None
+    pub system_prompt_override: Option<str> = .None
+    pub system_prompt_append: Option<str> = .None
+    pub builtin_tools: BuiltinTools = BuiltinTools {}
     pub cwd: str = "."
 }
 

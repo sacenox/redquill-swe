@@ -32,6 +32,10 @@ priv fn usage_text() -> str {
       --max-thinking-tokens N     Server-side soft thinking close cap in tokens (default: 3000, 0 = unlimited)
       --max-thinking-chars N      Per-turn thinking char safety net (default: 24000, 0 = unlimited)
       --edit-mode MODE            Edit mode: hashline | str_replace (default: hashline)
+      --system-prompt-file PATH   Replace default system prompt with UTF-8 file contents (run/acp)
+      --append-system-prompt TEXT Append text to the system prompt (run/acp)
+      --disable-builtin-tools     Disable all 6 builtin SWE tools (run/acp)
+      --tools LIST                Comma-separated builtin tools to enable (read,edit,search,outline,write,bash|all|none) (run/acp)
       --kv-drop-threshold RATIO   Trigger POST /kv/drop above context ratio (default: 0.65)
       --no-kv-drop                Disable POST /kv/drop zero-re-prefill compaction
       --cwd DIR                   Workspace directory (default: .)
@@ -115,9 +119,18 @@ priv fn parse_kv_drop_threshold_flag(v: str) -> f64 fails { CliError } {
     ratio
 }
 
+priv fn parse_tools_flag(v: str) -> redquill_swe_core.BuiltinTools fails { CliError } {
+    match redquill_swe_core.BuiltinTools.parse_csv(v) {
+        .Ok(b) => b
+        .Err(message) => fail CliError { message }
+    }
+}
+
 priv fn parse_run_cli(args: Vec<str>) -> CliAction fails { CliError } {
     let cfg = redquill_swe_core.RunConfig { task: "" }
     let task_parts: Vec<str> = []
+    let saw_disable_builtins = false
+    let saw_tools_flag = false
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -156,6 +169,30 @@ priv fn parse_run_cli(args: Vec<str>) -> CliAction fails { CliError } {
             i += 2
         } else if a == "--edit-mode" {
             cfg.edit_mode = parse_edit_mode_flag(next_arg(args, i, a)?)?
+            i += 2
+        } else if a == "--system-prompt-file" {
+            let p = next_arg(args, i, a)?
+            if p.trim().is_empty() {
+                fail CliError { message: "--system-prompt-file path must not be empty" }
+            }
+            cfg.system_prompt_file = .Some(p)
+            i += 2
+        } else if a == "--append-system-prompt" {
+            cfg.system_prompt_append = .Some(next_arg(args, i, a)?)
+            i += 2
+        } else if a == "--disable-builtin-tools" {
+            if saw_tools_flag {
+                fail CliError { message: "--disable-builtin-tools cannot be combined with --tools" }
+            }
+            saw_disable_builtins = true
+            cfg.builtin_tools = redquill_swe_core.BuiltinTools.none()
+            i += 1
+        } else if a == "--tools" {
+            if saw_disable_builtins {
+                fail CliError { message: "--tools cannot be combined with --disable-builtin-tools" }
+            }
+            saw_tools_flag = true
+            cfg.builtin_tools = parse_tools_flag(next_arg(args, i, a)?)?
             i += 2
         } else if a == "--image" {
             let p = next_arg(args, i, a)?
@@ -200,6 +237,8 @@ priv fn parse_run_cli(args: Vec<str>) -> CliAction fails { CliError } {
 
 priv fn parse_acp_cli(args: Vec<str>) -> CliAction fails { CliError } {
     let cfg = AcpConfig {}
+    let saw_disable_builtins = false
+    let saw_tools_flag = false
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -238,6 +277,30 @@ priv fn parse_acp_cli(args: Vec<str>) -> CliAction fails { CliError } {
             i += 2
         } else if a == "--edit-mode" {
             cfg.edit_mode = parse_edit_mode_flag(next_arg(args, i, a)?)?
+            i += 2
+        } else if a == "--system-prompt-file" {
+            let p = next_arg(args, i, a)?
+            if p.trim().is_empty() {
+                fail CliError { message: "--system-prompt-file path must not be empty" }
+            }
+            cfg.system_prompt_file = .Some(p)
+            i += 2
+        } else if a == "--append-system-prompt" {
+            cfg.system_prompt_append = .Some(next_arg(args, i, a)?)
+            i += 2
+        } else if a == "--disable-builtin-tools" {
+            if saw_tools_flag {
+                fail CliError { message: "--disable-builtin-tools cannot be combined with --tools" }
+            }
+            saw_disable_builtins = true
+            cfg.builtin_tools = redquill_swe_core.BuiltinTools.none()
+            i += 1
+        } else if a == "--tools" {
+            if saw_disable_builtins {
+                fail CliError { message: "--tools cannot be combined with --disable-builtin-tools" }
+            }
+            saw_tools_flag = true
+            cfg.builtin_tools = parse_tools_flag(next_arg(args, i, a)?)?
             i += 2
         } else if a == "--auto-approve" {
             cfg.auto_approve = true
@@ -363,6 +426,14 @@ priv fn print_human_summary(m: redquill_swe_core.RunMetrics, trace_path: str) ne
     )
 }
 
+priv fn load_system_prompt_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, .. } => return .Err("failed to read --system-prompt-file '${p}'")
+        std.Malformed { at } => return .Err("--system-prompt-file '${path}' is not valid UTF-8 (byte ${at})")
+    }
+    .Ok(text)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
@@ -383,6 +454,15 @@ pub fn main() -> u8 {
                 return 0
             }
             .Run { config } => {
+                if config.system_prompt_file is .Some(sp_path) {
+                    match load_system_prompt_file(sp_path) {
+                        .Ok(text) => config.system_prompt_override = .Some(text)
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("error: ${msg}")
+                            return 2
+                        }
+                    }
+                }
                 let run_id = make_run_id()
                 let root = std.path.resolve(config.cwd) catch {
                     std.sys.IoError { .. } => std.path.normalize(config.cwd)
@@ -406,7 +486,18 @@ pub fn main() -> u8 {
                 }
                 if metrics.outcome is .Completed { 0 } else { 1 }
             }
-            .Acp { config } => run_acp_server(move config)
+            .Acp { config } => {
+                if config.system_prompt_file is .Some(sp_path) {
+                    match load_system_prompt_file(sp_path) {
+                        .Ok(text) => config.system_prompt_override = .Some(text)
+                        .Err(msg) => {
+                            std.sys.Stdio.eprintln("error: ${msg}")
+                            return 2
+                        }
+                    }
+                }
+                run_acp_server(move config)
+            }
             .Web { config } => run_web_server(move config)
         }
     }
