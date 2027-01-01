@@ -74,30 +74,60 @@ pub fn parse_endpoint(base_url: str) -> Endpoint fails { HttpError } {
     parse_api_endpoint(base_url, "/chat/completions")?
 }
 
+const HTTP_CONNECT_TIMEOUT_SEC: i64 = 10
+const POST_JSON_READ_TIMEOUT_NS: u64 = 15_000_000_000u64
+
+priv fn strip_ipv6_brackets(host: str) -> str {
+    if host.len() >= 2 && host.byte(0) == '[' && host.byte(host.len() - 1) == ']' {
+        let v: view str = host[1..host.len() - 1]
+        return v.to_owned()
+    }
+    host.clone()
+}
+
+pub fn format_http_host_header(host: str, port: u16) -> str {
+    let bare = strip_ipv6_brackets(host)
+    if bare.contains(":") {
+        "[${bare}]:${port}"
+    } else {
+        "${bare}:${port}"
+    }
+}
+
+priv fn is_retryable_http_status(status: u16) -> bool {
+    status == 408u16 || status == 429u16 || status >= 500u16
+}
+
 priv fn connect_endpoint(ep: Endpoint) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { HttpError } {
-    let addr_res = try std.sys.SocketAddr.parse_ip(ep.host, ep.port)
-    let addr = match addr_res {
-        .Ok(a) => a
-        .Err(_) => {
-            let addrs = std.sys.Dns.resolve(ep.host) catch {
-                std.sys.DnsError.InvalidHost { host } => fail HttpError { message: "invalid host '${host}'" }
-                std.sys.DnsError.NotFound { host } => fail HttpError { message: "host not found: '${host}'" }
-                std.sys.DnsError.TemporaryFailure { host } => fail HttpError { message: "DNS temporary failure for '${host}'", retryable: true }
-                std.sys.DnsError.ServerFailure { host } => fail HttpError { message: "DNS server failure for '${host}'", retryable: true }
-                std.sys.DnsError.OutOfMemory { host } => fail HttpError { message: "DNS out of memory for '${host}'" }
-                std.sys.DnsError.Platform { host, code } => fail HttpError { message: "DNS error ${code} for '${host}'" }
-            }
-            if addrs.is_empty() {
-                fail HttpError { message: "DNS returned no addresses for '${ep.host}'" }
-            }
-            std.sys.SocketAddr.parse_ip(addrs[0], ep.port) catch {
-                std.Malformed { .. } => fail HttpError { message: "invalid resolved IP '${addrs[0]}' for '${ep.host}'" }
+    let bare_host = strip_ipv6_brackets(ep.host)
+    let connect_timeout = std.os.Timespec { sec: HTTP_CONNECT_TIMEOUT_SEC, nsec: 0 }
+    let addr_res = try std.sys.SocketAddr.parse_ip(bare_host, ep.port)
+    if addr_res is .Ok(addr) {
+        return std.sys.Net.connect(addr, .Some(connect_timeout)) catch {
+            std.sys.IoError { .. } => fail HttpError { message: "failed to connect to ${ep.host}:${ep.port}", retryable: true }
+        }
+    }
+    let addrs = std.sys.Dns.resolve(bare_host) catch {
+        std.sys.DnsError.InvalidHost { host } => fail HttpError { message: "invalid host '${host}'" }
+        std.sys.DnsError.NotFound { host } => fail HttpError { message: "host not found: '${host}'" }
+        std.sys.DnsError.TemporaryFailure { host } => fail HttpError { message: "DNS temporary failure for '${host}'", retryable: true }
+        std.sys.DnsError.ServerFailure { host } => fail HttpError { message: "DNS server failure for '${host}'", retryable: true }
+        std.sys.DnsError.OutOfMemory { host } => fail HttpError { message: "DNS out of memory for '${host}'" }
+        std.sys.DnsError.Platform { host, code } => fail HttpError { message: "DNS error ${code} for '${host}'" }
+    }
+    if addrs.is_empty() {
+        fail HttpError { message: "DNS returned no addresses for '${ep.host}'" }
+    }
+    for i in 0..addrs.len() {
+        let parsed_res = try std.sys.SocketAddr.parse_ip(addrs[i], ep.port)
+        if parsed_res is .Ok(addr) {
+            match try std.sys.Net.connect(addr, .Some(connect_timeout)) {
+                .Ok(fd) => return fd
+                .Err(_) => {}
             }
         }
     }
-    std.sys.Net.connect(addr, .None) catch {
-        std.sys.IoError { .. } => fail HttpError { message: "failed to connect to ${ep.host}:${ep.port}", retryable: true }
-    }
+    fail HttpError { message: "failed to connect to ${ep.host}:${ep.port}", retryable: true }
 }
 
 priv fn find_header_end(buf: [u8]) -> Option<u64> {
@@ -265,24 +295,21 @@ priv fn chunk_decoder_push(mut dec: ChunkDecoder, input: [u8], mut out: std.byte
     }
 }
 
-priv fn feed_stream_bytes(
-    mut parser: redquill_swe_core.SseStreamParser,
-    data: [u8],
+priv fn emit_sse_delta_events(
+    evs: Vec<redquill_swe_core.SseDeltaEvent>,
     turn: u64,
     mut gov: redquill_swe_core.ThinkingGovernor,
     mut first_token_ns: Option<u64>,
+    mut emitted_delta: bool,
     on_event: redquill_swe_core.AgentEvent -> (),
-) -> Option<str> needs { std.sys.Clock } fails { HttpError } {
-    if data.is_empty() { return .None }
-    let evs = parser.feed_bytes(data) catch {
-        std.json.Bad { at, .. } => fail HttpError { message: "malformed JSON in SSE event at byte ${at}", retryable: true }
-    }
+) -> Option<str> needs { std.sys.Clock } {
     for i in 0..evs.len() {
         let ev = evs[i]
         if ev.has_token && first_token_ns.is_none() {
             first_token_ns = .Some(std.sys.Clock.now())
         }
         if !ev.reasoning_delta.is_empty() {
+            emitted_delta = true
             on_event(.ThinkingDelta { turn, text: ev.reasoning_delta.clone() })
             let verdict = gov.feed(ev.reasoning_delta)
             if verdict is .Abort { reason } {
@@ -290,20 +317,41 @@ priv fn feed_stream_bytes(
             }
         }
         if !ev.content_delta.is_empty() {
+            emitted_delta = true
             on_event(.ContentDelta { turn, text: ev.content_delta.clone() })
         }
     }
     .None
 }
 
-priv fn recv_cancellable(
+priv fn feed_stream_bytes(
+    mut parser: redquill_swe_core.SseStreamParser,
+    data: [u8],
+    turn: u64,
+    mut gov: redquill_swe_core.ThinkingGovernor,
+    mut first_token_ns: Option<u64>,
+    mut emitted_delta: bool,
+    on_event: redquill_swe_core.AgentEvent -> (),
+) -> Option<str> needs { std.sys.Clock } fails { HttpError } {
+    if data.is_empty() { return .None }
+    let evs = parser.feed_bytes(data) catch {
+        std.json.Bad { at, .. } => fail HttpError { message: "malformed JSON in SSE event at byte ${at}", retryable: true }
+    }
+    emit_sse_delta_events(evs, turn, mut gov, mut first_token_ns, mut emitted_delta, on_event)
+}
+
+priv fn recv_cancellable_deadline(
     fd: std.os.Fd,
     mut buf: std.bytes.Bytes,
     is_cancelled: () -> bool,
+    deadline_ns: Option<u64>,
     err_msg: str,
 ) -> Option<u64> needs { std.sys.Clock, std.sys.Net } fails { HttpError } {
     loop {
         if is_cancelled() { return .None }
+        if deadline_ns is .Some(dl) && std.sys.Clock.now() >= dl {
+            fail HttpError { message: "${err_msg} (timed out)", retryable: true }
+        }
         let res = try std.sys.Net.recv(fd, mut buf)
         match res {
             .Ok(n) => return .Some(n)
@@ -318,11 +366,21 @@ priv fn recv_cancellable(
     }
 }
 
+priv fn recv_cancellable(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    is_cancelled: () -> bool,
+    err_msg: str,
+) -> Option<u64> needs { std.sys.Clock, std.sys.Net } fails { HttpError } {
+    recv_cancellable_deadline(fd, mut buf, is_cancelled, .None, err_msg)?
+}
+
 pub fn stream_chat_completion(
     base_url: str,
     req_json: str,
     turn: u64,
     mut gov: redquill_swe_core.ThinkingGovernor,
+    mut emitted_delta: bool,
     is_cancelled: () -> bool,
     on_event: redquill_swe_core.AgentEvent -> (),
 ) -> StreamOutcome needs { std.sys.Clock, std.sys.Dns, std.sys.Net } fails { HttpError } {
@@ -348,9 +406,7 @@ pub fn stream_chat_completion(
     wire.push_str("POST ")
     wire.push_str(ep.path)
     wire.push_str(" HTTP/1.1\r\nHost: ")
-    wire.push_str(ep.host)
-    wire.push_byte(':')
-    wire.push_u64(ep.port.to_u64())
+    wire.push_str(format_http_host_header(ep.host, ep.port))
     wire.push_str("\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nConnection: close\r\nContent-Length: ")
     wire.push_u64(req_json.len())
     wire.push_str("\r\n\r\n")
@@ -408,7 +464,10 @@ pub fn stream_chat_completion(
             err_buf.push_bytes(chunk)
         }
         let snippet = err_buf.to_str() ?? ""
-        fail HttpError { message: "HTTP ${meta.status} from ${base_url}: ${snippet.trim()}" }
+        fail HttpError {
+            message: "HTTP ${meta.status} from ${base_url}: ${snippet.trim()}"
+            retryable: is_retryable_http_status(meta.status)
+        }
     }
     let parser = redquill_swe_core.SseStreamParser.new()
     let dec = chunk_decoder_new()
@@ -427,7 +486,7 @@ pub fn stream_chat_completion(
         cancelled = true
         abort_reason = "cancelled"
     } else if meta.is_sse {
-        if feed_stream_bytes(mut parser, decoded, turn, mut gov, mut first_token_ns, on_event)? is .Some(reason) {
+        if feed_stream_bytes(mut parser, decoded, turn, mut gov, mut first_token_ns, mut emitted_delta, on_event)? is .Some(reason) {
             aborted = true
             abort_reason = reason
         }
@@ -436,6 +495,9 @@ pub fn stream_chat_completion(
     }
     let recv_buf = std.bytes.Bytes.with_capacity(4096)
     while !aborted && !cancelled && !((meta.is_sse && parser.is_done()) && (!meta.chunked || dec.done)) && !(meta.chunked && dec.done) {
+        if !meta.is_sse && !meta.chunked {
+            if meta.content_length is .Some(cl) && non_sse_body.len() >= cl { break }
+        }
         if is_cancelled() {
             cancelled = true
             abort_reason = "cancelled"
@@ -461,7 +523,7 @@ pub fn stream_chat_completion(
         }
         if meta.is_sse {
             if !parser.is_done() {
-                if feed_stream_bytes(mut parser, decoded, turn, mut gov, mut first_token_ns, on_event)? is .Some(reason) {
+                if feed_stream_bytes(mut parser, decoded, turn, mut gov, mut first_token_ns, mut emitted_delta, on_event)? is .Some(reason) {
                     aborted = true
                     abort_reason = reason
                 }
@@ -471,16 +533,24 @@ pub fn stream_chat_completion(
         }
     }
     let assistant_turn = if meta.is_sse {
-        let parsed_turn = parser.finish() catch {
-            std.json.Bad { at, .. } => fail HttpError { message: "malformed trailing SSE JSON at byte ${at}", retryable: true }
-        }
-        if !cancelled && !aborted && !parser.is_done() && parsed_turn.finish_reason.is_empty() {
-            fail HttpError {
-                message: "truncated SSE stream: unexpected EOF before finish_reason/[DONE]"
-                retryable: true
+        if cancelled || aborted {
+            parser.finish_aborted()
+        } else {
+            let (parsed_turn, trailing_evs) = parser.finish_with_events() catch {
+                std.json.Bad { at, .. } => fail HttpError { message: "malformed trailing SSE JSON at byte ${at}", retryable: true }
             }
+            if emit_sse_delta_events(trailing_evs, turn, mut gov, mut first_token_ns, mut emitted_delta, on_event) is .Some(reason) {
+                aborted = true
+                abort_reason = reason
+            }
+            if !aborted && !parser.saw_wire_finish() {
+                fail HttpError {
+                    message: "truncated SSE stream: unexpected EOF before finish_reason/[DONE]"
+                    retryable: true
+                }
+            }
+            parsed_turn
         }
-        parsed_turn
     } else if cancelled {
         redquill_swe_core.AssistantTurn {
             reasoning_content: ""
@@ -490,11 +560,35 @@ pub fn stream_chat_completion(
             usage: redquill_swe_core.StreamUsage {}
         }
     } else {
-        let body_str = non_sse_body.to_str() catch {
+        if meta.chunked && !dec.done {
+            fail HttpError { message: "truncated chunked HTTP completion body", retryable: true }
+        }
+        let body_raw = non_sse_body.view_of()
+        let take_len = if !meta.chunked {
+            match meta.content_length {
+                .Some(cl) => {
+                    if body_raw.len() < cl {
+                        fail HttpError {
+                            message: "truncated HTTP completion body: got ${body_raw.len()} of ${cl} bytes"
+                            retryable: true
+                        }
+                    }
+                    cl
+                }
+                .None => body_raw.len()
+            }
+        } else {
+            body_raw.len()
+        }
+        let body_str = std.text.from_utf8_slice(body_raw[0..take_len]) catch {
             std.Malformed { .. } => fail HttpError { message: "non-streaming JSON body is not valid UTF-8" }
         }
+        let eof_framed = !meta.chunked && meta.content_length.is_none()
         let parsed = redquill_swe_core.parse_non_streaming_response(body_str) catch {
-            std.json.Bad { at, .. } => fail HttpError { message: "malformed JSON completion body at byte ${at}" }
+            std.json.Bad { at, .. } => fail HttpError {
+                message: "malformed JSON completion body at byte ${at}"
+                retryable: eof_framed || body_str.trim().is_empty()
+            }
         }
         if !parsed.reasoning_content.is_empty() {
             on_event(.ThinkingDelta { turn, text: parsed.reasoning_content.clone() })
@@ -540,23 +634,32 @@ priv struct HttpJsonResponse {
     body: str
 }
 
-priv fn post_json(ep: Endpoint, req_json: str) -> HttpJsonResponse needs { std.sys.Dns, std.sys.Net } fails { HttpError } {
+priv fn post_json(
+    ep: Endpoint,
+    req_json: str,
+    is_cancelled: () -> bool,
+) -> HttpJsonResponse needs { std.sys.Clock, std.sys.Dns, std.sys.Net } fails { HttpError } {
+    if is_cancelled() {
+        fail HttpError { message: "request cancelled for ${ep.path}" }
+    }
     let fd = connect_endpoint(ep)?
     defer std.sys.Net.close_quiet(move fd)
     let wire = std.bytes.Bytes.with_capacity(req_json.len() + 256)
     wire.push_str("POST ")
     wire.push_str(ep.path)
     wire.push_str(" HTTP/1.1\r\nHost: ")
-    wire.push_str(ep.host)
-    wire.push_byte(':')
-    wire.push_u64(ep.port.to_u64())
+    wire.push_str(format_http_host_header(ep.host, ep.port))
     wire.push_str("\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: ")
     wire.push_u64(req_json.len())
     wire.push_str("\r\n\r\n")
     wire.push_str(req_json)
     std.sys.Net.send(fd, wire) catch {
-        std.sys.IoError { .. } => fail HttpError { message: "failed to send HTTP request to ${ep.host}:${ep.port}${ep.path}" }
+        std.sys.IoError { .. } => fail HttpError { message: "failed to send HTTP request to ${ep.host}:${ep.port}${ep.path}", retryable: true }
     }
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        std.sys.IoError { .. } => fail HttpError { message: "failed to enable non-blocking mode on HTTP socket for ${ep.path}" }
+    }
+    let deadline = std.sys.Clock.now() + POST_JSON_READ_TIMEOUT_NS
     let rx = std.bytes.Bytes.with_capacity(2048)
     let hdr_end: u64 = 0
     loop {
@@ -565,11 +668,11 @@ priv fn post_json(ep: Endpoint, req_json: str) -> HttpJsonResponse needs { std.s
             hdr_end = end_idx
             break
         }
-        let n = std.sys.Net.recv(fd, mut rx) catch {
-            std.sys.IoError { .. } => fail HttpError { message: "failed reading HTTP response headers from ${ep.path}" }
+        let .Some(n) = recv_cancellable_deadline(fd, mut rx, is_cancelled, .Some(deadline), "failed reading HTTP response headers from ${ep.path}")? else {
+            fail HttpError { message: "request cancelled for ${ep.path}" }
         }
         if n == 0 {
-            fail HttpError { message: "connection closed before HTTP headers completed for ${ep.path}" }
+            fail HttpError { message: "connection closed before HTTP headers completed for ${ep.path}", retryable: true }
         }
     }
     let hdr_text = std.text.from_utf8_slice(rx.view_of()[0..hdr_end]) catch {
@@ -592,8 +695,8 @@ priv fn post_json(ep: Endpoint, req_json: str) -> HttpJsonResponse needs { std.s
             if meta.content_length is .Some(cl) && body.len() >= cl { break }
         }
         recv_buf.clear()
-        let n = std.sys.Net.recv(fd, mut recv_buf) catch {
-            std.sys.IoError { .. } => fail HttpError { message: "socket read failed for ${ep.path}" }
+        let .Some(n) = recv_cancellable_deadline(fd, mut recv_buf, is_cancelled, .Some(deadline), "socket read failed for ${ep.path}")? else {
+            fail HttpError { message: "request cancelled for ${ep.path}" }
         }
         if n == 0 { break }
         if meta.chunked {
@@ -602,9 +705,20 @@ priv fn post_json(ep: Endpoint, req_json: str) -> HttpJsonResponse needs { std.s
             body.push_bytes(recv_buf)
         }
     }
+    if meta.chunked && !dec.done {
+        fail HttpError { message: "truncated chunked HTTP response body for ${ep.path}", retryable: true }
+    }
     let body_raw = body.view_of()
     let capped_len = if !meta.chunked {
-        if meta.content_length is .Some(cl) && cl < body_raw.len() { cl } else { body_raw.len() }
+        match meta.content_length {
+            .Some(cl) => {
+                if body_raw.len() < cl {
+                    fail HttpError { message: "truncated HTTP response body for ${ep.path}: got ${body_raw.len()} of ${cl} bytes", retryable: true }
+                }
+                cl
+            }
+            .None => body_raw.len()
+        }
     } else {
         body_raw.len()
     }
@@ -649,14 +763,21 @@ pub fn parse_tokenize_response_json(body: str) -> Option<TokenizedPrompt> {
     .None
 }
 
-priv fn post_tokenize(base_url: str, req_json: str) -> TokenizeResult needs { std.sys.Dns, std.sys.Net } fails { HttpError } {
+priv fn post_tokenize(
+    base_url: str,
+    req_json: str,
+    is_cancelled: () -> bool,
+) -> TokenizeResult needs { std.sys.Clock, std.sys.Dns, std.sys.Net } fails { HttpError } {
     let ep = parse_api_endpoint(base_url, "/tokenize")?
-    let resp = post_json(ep, req_json)?
+    let resp = post_json(ep, req_json, is_cancelled)?
     if resp.status == 404u16 || resp.status == 405u16 {
         return .Unsupported
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
-        fail HttpError { message: "HTTP ${resp.status} from ${base_url}/tokenize: ${resp.body.trim()}" }
+        fail HttpError {
+            message: "HTTP ${resp.status} from ${base_url}/tokenize: ${resp.body.trim()}"
+            retryable: is_retryable_http_status(resp.status)
+        }
     }
     let .Some(parsed) = parse_tokenize_response_json(resp.body) else {
         fail HttpError { message: "malformed /tokenize response from ${base_url}: ${resp.body.trim()}" }
@@ -664,8 +785,12 @@ priv fn post_tokenize(base_url: str, req_json: str) -> TokenizeResult needs { st
     .Exact { count: parsed.count, tokens: parsed.tokens }
 }
 
-pub fn tokenize_text(base_url: str, text: str) -> TokenizeResult needs { std.sys.Dns, std.sys.Net } fails { HttpError } {
-    post_tokenize(base_url, encode_tokenize_request_json(text))?
+pub fn tokenize_text(
+    base_url: str,
+    text: str,
+    is_cancelled: () -> bool,
+) -> TokenizeResult needs { std.sys.Clock, std.sys.Dns, std.sys.Net } fails { HttpError } {
+    post_tokenize(base_url, encode_tokenize_request_json(text), is_cancelled)?
 }
 
 pub fn tokenize_messages(
@@ -673,33 +798,43 @@ pub fn tokenize_messages(
     messages: Vec<redquill_swe_core.ChatMessage>,
     edit_mode: redquill_swe_core.EditMode,
     reasoning_effort: f64,
-) -> TokenizeResult needs { std.sys.Dns, std.sys.Net } fails { HttpError } {
+    is_cancelled: () -> bool,
+) -> TokenizeResult needs { std.sys.Clock, std.sys.Dns, std.sys.Net } fails { HttpError } {
     let req = redquill_swe_core.encode_tokenize_messages_json(messages, edit_mode, reasoning_effort)
-    post_tokenize(base_url, req)?
+    post_tokenize(base_url, req, is_cancelled)?
 }
 
 pub fn drop_kv_span(
     base_url: str,
     start_pos: u32,
     end_pos: u32,
-) -> redquill_swe_core.KvDropResult needs { std.sys.Dns, std.sys.Net } fails { HttpError } {
+    is_cancelled: () -> bool,
+) -> redquill_swe_core.KvDropResult needs { std.sys.Clock, std.sys.Dns, std.sys.Net } fails { HttpError } {
     let ep = parse_api_endpoint(base_url, "/kv/drop")?
     let req = redquill_swe_core.encode_kv_drop_request_json(start_pos, end_pos)
-    let resp = post_json(ep, req)?
+    let resp = post_json(ep, req, is_cancelled)?
     if redquill_swe_core.parse_kv_drop_response_json(resp.status, resp.body) is .Some(parsed) {
         return parsed
     }
-    fail HttpError { message: "HTTP ${resp.status} from ${base_url}/kv/drop: ${resp.body.trim()}" }
+    fail HttpError {
+        message: "HTTP ${resp.status} from ${base_url}/kv/drop: ${resp.body.trim()}"
+        retryable: is_retryable_http_status(resp.status)
+    }
 }
 
-pub fn reset_kv_cache(base_url: str) -> KvResetResult needs { std.sys.Dns, std.sys.Net } fails { HttpError } {
+pub fn reset_kv_cache(
+    base_url: str,
+) -> KvResetResult needs { std.sys.Clock, std.sys.Dns, std.sys.Net } fails { HttpError } {
     let ep = parse_api_endpoint(base_url, "/kv/reset")?
-    let resp = post_json(ep, "{}")?
+    let resp = post_json(ep, "{}", { => false })?
     if resp.status == 404u16 || resp.status == 405u16 {
         return .Unsupported
     }
     if resp.status < 200u16 || resp.status >= 300u16 {
-        fail HttpError { message: "HTTP ${resp.status} from ${base_url}/kv/reset: ${resp.body.trim()}" }
+        fail HttpError {
+            message: "HTTP ${resp.status} from ${base_url}/kv/reset: ${resp.body.trim()}"
+            retryable: is_retryable_http_status(resp.status)
+        }
     }
     .Reset
 }

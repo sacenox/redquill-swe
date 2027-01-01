@@ -389,10 +389,14 @@ priv fn push_unique_str(mut items: Vec<str>, val: str) {
 priv fn measure_context_tokens(
     mut s: AgentSession,
     tools_json: str,
-) -> (redquill_swe_core.ContextTokenCount, Option<Vec<u32>>) needs { std.sys.Dns, std.sys.Net } {
+    is_cancelled: () -> bool,
+) -> (redquill_swe_core.ContextTokenCount, Option<Vec<u32>>) needs { std.sys.Clock, std.sys.Dns, std.sys.Net } {
+    if is_cancelled() {
+        return (.Estimated { tokens: redquill_swe_core.estimate_context_tokens(s.messages, tools_json.len()) }, .None)
+    }
     if s.tokenize_supported {
         if s.chat_tokenize_supported {
-            let res = try tokenize_messages(s.base_url, s.messages, s.edit_mode, s.effort)
+            let res = try tokenize_messages(s.base_url, s.messages, s.edit_mode, s.effort, is_cancelled)
             match res {
                 .Ok(.Exact { count, tokens }) => {
                     let tok_opt: Option<Vec<u32>> = if !tokens.is_empty() && tokens.len() == count {
@@ -406,14 +410,12 @@ priv fn measure_context_tokens(
                     s.tokenize_supported = false
                     s.chat_tokenize_supported = false
                 }
-                .Err(_) => {
-                    s.chat_tokenize_supported = false
-                }
+                .Err(_) => {}
             }
         }
-        if s.tokenize_supported {
+        if s.tokenize_supported && !is_cancelled() {
             let rendered = redquill_swe_core.render_context_for_tokenize(s.messages, tools_json)
-            let res = try tokenize_text(s.base_url, rendered)
+            let res = try tokenize_text(s.base_url, rendered, is_cancelled)
             match res {
                 .Ok(.Exact { count, .. }) => return (.Exact { tokens: count }, .None)
                 .Ok(.Unsupported) => {
@@ -430,8 +432,9 @@ priv fn run_kv_drop_pass(
     mut s: AgentSession,
     turn: u64,
     move initial_tokens: Vec<u32>,
+    is_cancelled: () -> bool,
     on_event: redquill_swe_core.AgentEvent -> (),
-) -> (u64, u64, f64, u64) needs { std.sys.Dns, std.sys.Net } {
+) -> (u64, u64, f64, u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Net } {
     let tokens_before = initial_tokens
     let drops_count: u64 = 0
     let tokens_dropped: u64 = 0
@@ -474,12 +477,12 @@ priv fn run_kv_drop_pass(
             content: orig_content.clone()
             tool_calls: clone_tool_calls(orig_calls)
         }
-        let tok_res = try tokenize_messages(s.base_url, s.messages, s.edit_mode, s.effort)
+        let tok_res = try tokenize_messages(s.base_url, s.messages, s.edit_mode, s.effort, is_cancelled)
         match tok_res {
             .Ok(.Exact { tokens: tokens_after, .. }) => {
                 let span_opt = redquill_swe_core.find_exact_single_span_drop(tokens_before, tokens_after)
                 if span_opt is .Some((start_pos, end_pos)) && (end_pos - start_pos) >= s.min_kv_drop_tokens {
-                    let drop_res = try drop_kv_span(s.base_url, start_pos, end_pos)
+                    let drop_res = try drop_kv_span(s.base_url, start_pos, end_pos, is_cancelled)
                     match drop_res {
                         .Ok(.Dropped { dropped, full_kv_len, logical_pos, drop_ms }) => {
                             tokens_before = tokens_after
@@ -520,7 +523,6 @@ priv fn run_kv_drop_pass(
                                 content: orig_content
                                 tool_calls: orig_calls
                             }
-                            s.kv_drop_supported = false
                             break
                         }
                     }
@@ -588,12 +590,12 @@ priv fn run_kv_drop_pass(
                     spill_path: orig_spill.clone()
                     masked: true
                 }
-                let tok_res = try tokenize_messages(s.base_url, s.messages, s.edit_mode, s.effort)
+                let tok_res = try tokenize_messages(s.base_url, s.messages, s.edit_mode, s.effort, is_cancelled)
                 match tok_res {
                     .Ok(.Exact { tokens: tokens_after, .. }) => {
                         let span_opt = redquill_swe_core.find_exact_single_span_drop(tokens_before, tokens_after)
                         if span_opt is .Some((start_pos, end_pos)) && (end_pos - start_pos) >= s.min_kv_drop_tokens {
-                            let drop_res = try drop_kv_span(s.base_url, start_pos, end_pos)
+                            let drop_res = try drop_kv_span(s.base_url, start_pos, end_pos, is_cancelled)
                             match drop_res {
                                 .Ok(.Dropped { dropped, full_kv_len, logical_pos, drop_ms }) => {
                                     tokens_before = tokens_after
@@ -645,7 +647,6 @@ priv fn run_kv_drop_pass(
                                         spill_path: orig_spill.clone()
                                         masked: false
                                     }
-                                    s.kv_drop_supported = false
                                     stop_pass = true
                                     break
                                 }
@@ -776,12 +777,20 @@ priv fn stream_chat_completion_with_retries(
             })
         }
         let gov = redquill_swe_core.ThinkingGovernor.new(max_thinking_chars)
-        let res = try stream_chat_completion(base_url, req_json, turn, mut gov, is_cancelled, on_event)
+        let emitted_delta = false
+        let res = try stream_chat_completion(base_url, req_json, turn, mut gov, mut emitted_delta, is_cancelled, on_event)
         match res {
             .Ok(outcome) => return .Ok(outcome)
             .Err(err) => {
                 if !err.retryable || retry_idx >= 3u64 || is_cancelled() {
                     return .Err(err)
+                }
+                if emitted_delta {
+                    on_event(.GuardTriggered {
+                        turn
+                        kind: "stream_retry"
+                        detail: "retrying stream after transient error: ${err.message}"
+                    })
                 }
                 let delay_ms = backoffs[retry_idx]
                 retry_idx += 1
@@ -868,13 +877,13 @@ priv fn run_session_prompt(
         }
         s.total_turns += 1
         let turn = s.total_turns
-        let (ctx_count, tokens_opt) = measure_context_tokens(mut s, tools_json)
+        let (ctx_count, tokens_opt) = measure_context_tokens(mut s, tools_json, is_cancelled)
         let turn_kv_drops_count: u64 = 0
         let turn_kv_tokens_dropped: u64 = 0
         let turn_kv_drop_ms_total: f64 = 0.0
         if s.kv_drop_enabled && s.kv_drop_supported && s.tokenize_supported && s.chat_tokenize_supported && redquill_swe_core.should_kv_drop(ctx_count.tokens(), s.max_ctx, s.kv_drop_threshold) {
             if tokens_opt is .Some(tokens_before) {
-                let (d_cnt, d_tok, d_ms, tokens_after_len) = run_kv_drop_pass(mut s, turn, move tokens_before, on_event)
+                let (d_cnt, d_tok, d_ms, tokens_after_len) = run_kv_drop_pass(mut s, turn, move tokens_before, is_cancelled, on_event)
                 if d_cnt > 0 {
                     turn_kv_drops_count = d_cnt
                     turn_kv_tokens_dropped = d_tok
@@ -900,7 +909,7 @@ priv fn run_session_prompt(
                 s.epoch += 1
                 metrics.epochs = s.epoch
                 s.metrics.epochs = s.epoch
-                let (next_ctx, _) = measure_context_tokens(mut s, tools_json)
+                let (next_ctx, _) = measure_context_tokens(mut s, tools_json, is_cancelled)
                 ctx_count = next_ctx
                 emit_session_event(mut s, .EpochCompacted {
                     turn
@@ -937,6 +946,7 @@ priv fn run_session_prompt(
         } else {
             s.max_thinking_chars
         }
+        s.thinking_budget_bypass_next = false
         let stream_res = stream_chat_completion_with_retries(base_url, req_json, turn, effective_max_thinking_chars, is_cancelled) { ev =>
             emit_session_event(mut s, ev, on_event)
         }
@@ -1126,30 +1136,29 @@ priv fn run_session_prompt(
             emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
             continue
         }
-        s.thinking_budget_bypass_next = false
+        if outcome.turn.finish_reason == "content_filter" {
+            while s.messages.len() > prompt_start_msg_len {
+                pop_last_message(mut s.messages)
+            }
+            metrics.outcome = .Completed
+            metrics.final_text = outcome.turn.content.clone()
+            s.metrics.final_text = outcome.turn.content.clone()
+            emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
+            break
+        }
+        if outcome.turn.finish_reason == "length" {
+            metrics.outcome = .Completed
+            metrics.final_text = outcome.turn.content.clone()
+            s.metrics.final_text = outcome.turn.content.clone()
+            s.messages.push(.Assistant {
+                reasoning_content: outcome.turn.reasoning_content
+                content: outcome.turn.content
+                tool_calls: []
+            })
+            emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
+            break
+        }
         if outcome.turn.tool_calls.is_empty() {
-            if outcome.turn.finish_reason == "content_filter" {
-                while s.messages.len() > prompt_start_msg_len {
-                    pop_last_message(mut s.messages)
-                }
-                metrics.outcome = .Completed
-                metrics.final_text = outcome.turn.content.clone()
-                s.metrics.final_text = outcome.turn.content.clone()
-                emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
-                break
-            }
-            if outcome.turn.finish_reason == "length" {
-                metrics.outcome = .Completed
-                metrics.final_text = outcome.turn.content.clone()
-                s.metrics.final_text = outcome.turn.content.clone()
-                s.messages.push(.Assistant {
-                    reasoning_content: outcome.turn.reasoning_content
-                    content: outcome.turn.content
-                    tool_calls: []
-                })
-                emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
-                break
-            }
             let verdict = s.gate.check_finish()
             match verdict {
                 .Intercept { guidance } => {
@@ -1213,31 +1222,115 @@ priv fn run_session_prompt(
         for i in 0..start_logs.len() {
             s.event_log.push(start_logs[i].clone())
         }
-        if was_cancelled {
-            for i in 0..results.len() {
-                let res = results[i]
-                let tc = exec_calls[i]
-                if res.is_error { tm.tool_errors += 1 }
-                if res.edit_ok { tm.edit_ok += 1 }
-                if res.edit_fail { tm.edit_fail += 1 }
-                emit_session_event(mut s, .ToolResult {
-                    turn
-                    id: tc.id.clone()
-                    name: tc.name.clone()
-                    is_error: res.is_error
-                    output: res.content.clone()
-                    spill_path: res.spill_path.clone()
-                    file_diff: redquill_swe_core.clone_file_diff_opt(res.file_diff)
-                }, on_event)
-                s.messages.push(.Tool {
-                    tool_call_id: tc.id.clone()
-                    name: tc.name.clone()
-                    content: res.content.clone()
-                    is_error: res.is_error
-                    spill_path: res.spill_path.clone()
-                    masked: false
-                })
+        let pivot_notes: Vec<str> = []
+        let turn_edited = false
+        let turn_verify: redquill_swe_core.VerifyOutcome = .None
+        let failed_verify_since_edit = false
+        for i in 0..results.len() {
+            let res = results[i]
+            let tc = exec_calls[i]
+            if res.is_error { tm.tool_errors += 1 }
+            if res.edit_ok { tm.edit_ok += 1 }
+            if res.edit_fail { tm.edit_fail += 1 }
+            if res.mutated_file {
+                turn_edited = true
+                failed_verify_since_edit = false
+                s.gate.record_edit()
+                push_unique_str(mut s.edited_files, res.target.clone())
+                if s.actions_taken.len() < 6 {
+                    push_unique_str(mut s.actions_taken, "${tc.name}(${res.target})")
+                }
             }
+            if tc.name == "bash" {
+                s.gate.record_bash(res.bash_command, res.is_error)
+                if redquill_swe_core.is_verification_command(res.bash_command) {
+                    if s.actions_taken.len() < 6 {
+                        push_unique_str(mut s.actions_taken, "bash(${res.bash_command.trim()})")
+                    }
+                    if res.is_error {
+                        turn_verify = .Failed
+                        failed_verify_since_edit = true
+                        s.last_verify_failed = true
+                        let fp = redquill_swe_core.error_fingerprint(res.content)
+                        s.last_verify_summary = "${res.bash_command.trim()}: ${fp}"
+                    } else if !failed_verify_since_edit {
+                        turn_verify = .Passed
+                        s.last_verify_failed = false
+                        s.last_verify_summary = ""
+                    }
+                }
+            }
+            if res.is_error {
+                let dv = s.doom.record_failure(tc.name, res.target, res.content)
+                if dv is .PivotRequired { guidance, .. } {
+                    s.last_doom_summary = guidance.clone()
+                    if !was_cancelled {
+                        s.guard_triggers.push("doom_loop")
+                        emit_session_event(mut s, .GuardTriggered { turn, kind: "doom_loop", detail: guidance.clone() }, on_event)
+                        pivot_notes.push(guidance)
+                    }
+                }
+            } else {
+                s.doom.record_success(tc.name, res.target)
+            }
+            let tool_content = res.content.clone()
+            if !(tc.name == "bash" && res.is_error && res.bash_command.is_empty()) {
+                match s.loop_guard.record_tool(tc.name, res.bash_command) {
+                    .Some(.Hint { .. }) => {
+                        if !was_cancelled {
+                            tool_content = if tool_content.is_empty() {
+                                redquill_swe_core.NOOP_BASH_HINT
+                            } else {
+                                "${tool_content}\n${redquill_swe_core.NOOP_BASH_HINT}"
+                            }
+                        }
+                    }
+                    .Some(.Redirect { guidance, .. }) => {
+                        if !was_cancelled {
+                            tool_content = if tool_content.is_empty() {
+                                redquill_swe_core.NOOP_BASH_HINT
+                            } else {
+                                "${tool_content}\n${redquill_swe_core.NOOP_BASH_HINT}"
+                            }
+                            s.guard_triggers.push("noop_bash_loop")
+                            emit_session_event(mut s, .GuardTriggered {
+                                turn
+                                kind: "noop_bash_loop"
+                                detail: guidance.clone()
+                            }, on_event)
+                            pivot_notes.push(guidance)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            emit_session_event(mut s, .ToolResult {
+                turn
+                id: tc.id.clone()
+                name: tc.name.clone()
+                is_error: res.is_error
+                output: tool_content.clone()
+                spill_path: res.spill_path.clone()
+                file_diff: redquill_swe_core.clone_file_diff_opt(res.file_diff)
+            }, on_event)
+            s.messages.push(.Tool {
+                tool_call_id: tc.id.clone()
+                name: tc.name.clone()
+                content: tool_content
+                is_error: res.is_error
+                spill_path: res.spill_path.clone()
+                masked: false
+            })
+        }
+        let need_fp = (turn_verify is .Passed) || s.watermark.is_verified()
+        let ws_fp = if need_fp { workspace_fingerprint(s.cwd, s.edited_files) } else { "" }
+        let wm_verdict = s.watermark.record_turn(redquill_swe_core.TurnWatermarkSignal {
+            turn
+            edited: turn_edited
+            verify: turn_verify
+            fingerprint: ws_fp
+        })
+        if was_cancelled {
             for i in results.len()..exec_calls.len() {
                 let tc = exec_calls[i]
                 tm.tool_errors += 1
@@ -1271,105 +1364,6 @@ priv fn run_session_prompt(
             emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
             break
         }
-        let pivot_notes: Vec<str> = []
-        let turn_edited = false
-        let turn_verify: redquill_swe_core.VerifyOutcome = .None
-        for i in 0..results.len() {
-            let res = results[i]
-            let tc = exec_calls[i]
-            if res.is_error { tm.tool_errors += 1 }
-            if res.edit_ok { tm.edit_ok += 1 }
-            if res.edit_fail { tm.edit_fail += 1 }
-            if res.mutated_file {
-                turn_edited = true
-                s.gate.record_edit()
-                push_unique_str(mut s.edited_files, res.target.clone())
-                if s.actions_taken.len() < 6 {
-                    push_unique_str(mut s.actions_taken, "${tc.name}(${res.target})")
-                }
-            }
-            if tc.name == "bash" {
-                s.gate.record_bash(res.bash_command, res.is_error)
-                if redquill_swe_core.is_verification_command(res.bash_command) {
-                    if s.actions_taken.len() < 6 {
-                        push_unique_str(mut s.actions_taken, "bash(${res.bash_command.trim()})")
-                    }
-                    if res.is_error {
-                        turn_verify = .Failed
-                        s.last_verify_failed = true
-                        let fp = redquill_swe_core.error_fingerprint(res.content)
-                        s.last_verify_summary = "${res.bash_command.trim()}: ${fp}"
-                    } else {
-                        turn_verify = .Passed
-                        s.last_verify_failed = false
-                        s.last_verify_summary = ""
-                    }
-                }
-            }
-            if res.is_error {
-                let dv = s.doom.record_failure(tc.name, res.target, res.content)
-                if dv is .PivotRequired { guidance, .. } {
-                    s.last_doom_summary = guidance.clone()
-                    s.guard_triggers.push("doom_loop")
-                    emit_session_event(mut s, .GuardTriggered { turn, kind: "doom_loop", detail: guidance.clone() }, on_event)
-                    pivot_notes.push(guidance)
-                }
-            } else {
-                s.doom.record_success(tc.name, res.target)
-            }
-            let tool_content = res.content.clone()
-            if !(tc.name == "bash" && res.is_error && res.bash_command.is_empty()) {
-                match s.loop_guard.record_tool(tc.name, res.bash_command) {
-                    .Some(.Hint { .. }) => {
-                        tool_content = if tool_content.is_empty() {
-                            redquill_swe_core.NOOP_BASH_HINT
-                        } else {
-                            "${tool_content}\n${redquill_swe_core.NOOP_BASH_HINT}"
-                        }
-                    }
-                    .Some(.Redirect { guidance, .. }) => {
-                        tool_content = if tool_content.is_empty() {
-                            redquill_swe_core.NOOP_BASH_HINT
-                        } else {
-                            "${tool_content}\n${redquill_swe_core.NOOP_BASH_HINT}"
-                        }
-                        s.guard_triggers.push("noop_bash_loop")
-                        emit_session_event(mut s, .GuardTriggered {
-                            turn
-                            kind: "noop_bash_loop"
-                            detail: guidance.clone()
-                        }, on_event)
-                        pivot_notes.push(guidance)
-                    }
-                    .None => {}
-                }
-            }
-            emit_session_event(mut s, .ToolResult {
-                turn
-                id: tc.id.clone()
-                name: tc.name.clone()
-                is_error: res.is_error
-                output: tool_content.clone()
-                spill_path: res.spill_path.clone()
-                file_diff: redquill_swe_core.clone_file_diff_opt(res.file_diff)
-            }, on_event)
-            s.messages.push(.Tool {
-                tool_call_id: tc.id.clone()
-                name: tc.name.clone()
-                content: tool_content
-                is_error: res.is_error
-                spill_path: res.spill_path.clone()
-                masked: false
-            })
-        }
-        let need_fp = (turn_verify is .Passed) || s.watermark.is_verified()
-        let ws_fp = if need_fp { workspace_fingerprint(s.cwd, s.edited_files) } else { "" }
-        let wm_verdict = s.watermark.record_turn(redquill_swe_core.TurnWatermarkSignal {
-            turn
-            edited: turn_edited
-            verify: turn_verify
-            fingerprint: ws_fp
-        })
         match wm_verdict {
             .NudgeFinish { guidance, .. } => {
                 s.guard_triggers.push("termination_watermark")
@@ -1652,8 +1646,10 @@ pub fn run_agent(
                     })
                     if total_metrics.outcome is .Completed {
                         total_metrics.outcome = .Error
-                        if total_metrics.final_text.is_empty() {
-                            total_metrics.final_text = reason
+                        total_metrics.final_text = if total_metrics.final_text.is_empty() {
+                            reason
+                        } else {
+                            "${total_metrics.final_text}\n[failed: ${reason}]"
                         }
                     }
                     break

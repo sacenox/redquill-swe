@@ -317,6 +317,7 @@ pub struct SseStreamParser {
     content: std.bytes.Bytes
     tools: Vec<PartialToolCall>
     finish_reason: str
+    saw_finish_reason: bool
     usage: StreamUsage
     done: bool
 }
@@ -330,12 +331,15 @@ pub fn SseStreamParser.new() -> SseStreamParser {
         content: std.bytes.Bytes.with_capacity(1024)
         tools: []
         finish_reason: ""
+        saw_finish_reason: false
         usage: StreamUsage {}
         done: false
     }
 }
 
 pub fn SseStreamParser.is_done(p: SseStreamParser) -> bool { p.done }
+
+pub fn SseStreamParser.saw_wire_finish(p: SseStreamParser) -> bool { p.saw_finish_reason || p.done }
 
 priv fn get_u64_field(v: std.json.Value, key: str) -> Option<u64> {
     if v.get_view(key) is .Some(fv) {
@@ -380,14 +384,35 @@ priv fn ensure_tool_slot(mut tools: Vec<PartialToolCall>, idx: u64) {
 }
 
 priv fn apply_tool_call_delta(mut p: SseStreamParser, tc_val: std.json.Value) {
-    let idx = get_u64_field(tc_val, "index") ?? p.tools.len()
+    let explicit_id = get_str_field(tc_val, "id")
+    let has_new_id = match explicit_id {
+        .Some(id_s) => !id_s.is_empty()
+        .None => false
+    }
+    let idx = match get_u64_field(tc_val, "index") {
+        .Some(i) => {
+            if i > 128 { return }
+            i
+        }
+        .None => {
+            if !has_new_id && !p.tools.is_empty() {
+                p.tools.len() - 1
+            } else {
+                p.tools.len()
+            }
+        }
+    }
     ensure_tool_slot(mut p.tools, idx)
-    if get_str_field(tc_val, "id") is .Some(id) && !id.is_empty() {
+    if explicit_id is .Some(id) && !id.is_empty() {
         p.tools[idx].id = id
     }
     if tc_val.get_view("function") is .Some(fn_val) {
         if get_str_field(fn_val, "name") is .Some(name) && !name.is_empty() {
-            p.tools[idx].name.push(name)
+            if p.tools[idx].name.is_empty() {
+                p.tools[idx].name = name
+            } else if p.tools[idx].name != name {
+                p.tools[idx].name.push(name)
+            }
         }
         if get_str_field(fn_val, "arguments") is .Some(args) && !args.is_empty() {
             p.tools[idx].args.push_str(args)
@@ -466,6 +491,7 @@ priv fn process_sse_payload(mut p: SseStreamParser, payload: str) -> SseDeltaEve
         if choices.at_view(0) is .Some(c0) {
             if get_str_field(c0, "finish_reason") is .Some(fr) && !fr.is_empty() {
                 p.finish_reason = fr
+                p.saw_finish_reason = true
             }
             if c0.get_view("delta") is .Some(delta) {
                 if get_str_field(delta, "reasoning_content") is .Some(rc) && !rc.is_empty() {
@@ -542,16 +568,27 @@ pub fn SseStreamParser.feed_bytes(mut p: SseStreamParser, chunk: [u8]) -> Vec<Ss
     for i in 0..chunk.len() {
         let b = chunk[i]
         if b == '\n' {
-            let raw = p.line_buf.to_str() ?? ""
-            p.line_buf.clear()
-            let clean = if !raw.is_empty() && raw.byte(raw.len() - 1) == '\r' {
-                let v: view str = raw[0..raw.len() - 1]
-                v.to_owned()
+            if p.line_buf.is_empty() {
+                if feed_sse_line(mut p, "")? is .Some(ev) {
+                    events.push(ev)
+                }
             } else {
-                raw
-            }
-            if feed_sse_line(mut p, clean)? is .Some(ev) {
-                events.push(ev)
+                let raw = p.line_buf.to_str() catch {
+                    std.Malformed { at } => {
+                        p.line_buf.clear()
+                        fail std.json.Bad { at, expected: "valid UTF-8", found: .Other }
+                    }
+                }
+                p.line_buf.clear()
+                let clean = if !raw.is_empty() && raw.byte(raw.len() - 1) == '\r' {
+                    let v: view str = raw[0..raw.len() - 1]
+                    v.to_owned()
+                } else {
+                    raw
+                }
+                if feed_sse_line(mut p, clean)? is .Some(ev) {
+                    events.push(ev)
+                }
             }
         } else {
             p.line_buf.push_byte(b)
@@ -560,22 +597,19 @@ pub fn SseStreamParser.feed_bytes(mut p: SseStreamParser, chunk: [u8]) -> Vec<Ss
     events
 }
 
-pub fn SseStreamParser.finish(mut p: SseStreamParser) -> AssistantTurn fails { std.json.Bad } {
-    if !p.line_buf.is_empty() {
-        let raw = p.line_buf.to_str() ?? ""
-        p.line_buf.clear()
-        let _ = feed_sse_line(mut p, raw)?
-    }
-    let _ = flush_sse_event(mut p)?
+priv fn build_assistant_turn(p: SseStreamParser, synthesize_tool_finish: bool) -> AssistantTurn {
     let out_tools: Vec<ToolCallData> = []
     for i in 0..p.tools.len() {
-        out_tools.push(ToolCallData {
-            id: p.tools[i].id.clone()
-            name: p.tools[i].name.clone()
-            arguments: p.tools[i].args.to_str() ?? ""
-        })
+        let args_str = p.tools[i].args.to_str() ?? ""
+        if !p.tools[i].name.is_empty() || !args_str.is_empty() {
+            out_tools.push(ToolCallData {
+                id: p.tools[i].id.clone()
+                name: p.tools[i].name.clone()
+                arguments: args_str
+            })
+        }
     }
-    let fr = if p.finish_reason.is_empty() && !out_tools.is_empty() {
+    let fr = if p.finish_reason.is_empty() && !out_tools.is_empty() && synthesize_tool_finish {
         "tool_calls"
     } else {
         p.finish_reason.clone()
@@ -604,8 +638,45 @@ pub fn SseStreamParser.finish(mut p: SseStreamParser) -> AssistantTurn fails { s
     }
 }
 
+pub fn SseStreamParser.finish_aborted(p: SseStreamParser) -> AssistantTurn {
+    build_assistant_turn(p, false)
+}
+
+pub fn SseStreamParser.finish_with_events(mut p: SseStreamParser) -> (AssistantTurn, Vec<SseDeltaEvent>) fails { std.json.Bad } {
+    let trailing: Vec<SseDeltaEvent> = []
+    if !p.line_buf.is_empty() {
+        let raw = p.line_buf.to_str() catch {
+            std.Malformed { at } => {
+                p.line_buf.clear()
+                fail std.json.Bad { at, expected: "valid UTF-8", found: .Other }
+            }
+        }
+        p.line_buf.clear()
+        let clean = if !raw.is_empty() && raw.byte(raw.len() - 1) == '\r' {
+            let v: view str = raw[0..raw.len() - 1]
+            v.to_owned()
+        } else {
+            raw
+        }
+        if feed_sse_line(mut p, clean)? is .Some(ev) {
+            trailing.push(ev)
+        }
+    }
+    if flush_sse_event(mut p)? is .Some(ev) {
+        trailing.push(ev)
+    }
+    let turn = build_assistant_turn(p, p.done)
+    (turn, trailing)
+}
+
+pub fn SseStreamParser.finish(mut p: SseStreamParser) -> AssistantTurn fails { std.json.Bad } {
+    let (turn, _) = p.finish_with_events()?
+    turn
+}
+
 pub fn parse_non_streaming_response(body: str) -> AssistantTurn fails { std.json.Bad } {
     let p = SseStreamParser.new()
     let _ = process_sse_payload(mut p, body)?
+    p.done = true
     p.finish()?
 }

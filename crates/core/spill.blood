@@ -72,9 +72,14 @@ pub fn virtualize_output(
         buf.push_u64(total_lines)
         buf.push_str(" lines, ")
         buf.push_u64(total_bytes)
-        buf.push_str(" bytes); full output spilled to ")
-        buf.push_str(spill_path)
-        buf.push_str(" ...]\n\n")
+        buf.push_str(" bytes); ")
+        if spill_path.is_empty() {
+            buf.push_str("spill unavailable ...]\n\n")
+        } else {
+            buf.push_str("full output spilled to ")
+            buf.push_str(spill_path)
+            buf.push_str(" ...]\n\n")
+        }
         let tail_start = total_lines - tail_lines
         for i in tail_start..total_lines {
             if i > tail_start { buf.push_byte('\n') }
@@ -92,14 +97,38 @@ pub fn virtualize_output(
             total_bytes
         }
     }
-    let banner = "\n\n[... output capped at ${max_bytes} bytes (total ${total_lines} lines, ${total_bytes} bytes); full output spilled to ${spill_path} ...]\n\n"
-    let avail = if max_bytes > banner.len() { max_bytes - banner.len() } else { 256 }
+    if max_bytes == 0 {
+        return VirtualizedOutput {
+            inline_text: ""
+            spilled: true
+            total_lines
+            total_bytes
+        }
+    }
+    let banner = if spill_path.is_empty() {
+        "\n\n[... output capped at ${max_bytes} bytes (total ${total_lines} lines, ${total_bytes} bytes); spill unavailable ...]\n\n"
+    } else {
+        "\n\n[... output capped at ${max_bytes} bytes (total ${total_lines} lines, ${total_bytes} bytes); full output spilled to ${spill_path} ...]\n\n"
+    }
+    if banner.len() >= max_bytes {
+        let b_cut = banner.floor_char_boundary(max_bytes)
+        let bv: view str = banner[0..b_cut]
+        return VirtualizedOutput {
+            inline_text: bv.to_owned()
+            spilled: true
+            total_lines
+            total_bytes
+        }
+    }
+    let avail = max_bytes - banner.len()
     let head_budget = (avail * 35) / 100
     let tail_budget = avail - head_budget
     let h_end = stage3.floor_char_boundary(if head_budget < stage3.len() { head_budget } else { stage3.len() })
-    let raw_t_start = if stage3.len() > tail_budget { stage3.len() - tail_budget } else { 0 }
-    let t_start = stage3.floor_char_boundary(raw_t_start)
-    let capped = std.bytes.Bytes.with_capacity(max_bytes + 64)
+    let t_start = if stage3.len() > tail_budget { stage3.len() - tail_budget } else { 0 }
+    while t_start < stage3.len() && (stage3.byte(t_start) & 0xC0u8) == 0x80u8 {
+        t_start += 1
+    }
+    let capped = std.bytes.Bytes.with_capacity(max_bytes)
     let head_view: view str = stage3[0..h_end]
     capped.push_str(head_view.to_owned())
     capped.push_str(banner)

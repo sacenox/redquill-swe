@@ -2,6 +2,7 @@ namespace redquill_swe_tools
 
 const DEFAULT_BASH_TIMEOUT_SEC: u64 = 60
 const MAX_BASH_TIMEOUT_SEC: u64 = 600
+const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024
 
 pub struct ToolOutput {
     pub content: str
@@ -39,11 +40,49 @@ pub fn is_read_only_tool(name: str) -> bool {
     }
 }
 
-pub fn edit_call_resolved_path(cwd: str, arguments: str) -> Option<str> {
+priv fn resolve_write_target(abs_path: str) -> str needs { std.sys.Fs } {
+    if (try std.path.resolve(abs_path)) is .Ok(canon) {
+        return canon
+    }
+    if (try std.sys.Fs.read_link(abs_path)) is .Ok(link_target) {
+        if !link_target.is_empty() {
+            if link_target.byte(0) == '/' {
+                return std.path.normalize(link_target)
+            }
+            if (try std.path.parent(abs_path)) is .Ok(p) && !p.is_empty() {
+                return std.path.normalize(std.path.join(p, link_target))
+            }
+            return std.path.normalize(link_target)
+        }
+    }
+    if (try std.path.parent(abs_path)) is .Ok(parent) && !parent.is_empty() {
+        if (try std.path.resolve(parent)) is .Ok(canon_parent) {
+            let leaf = match try abs_path.rfind("/") {
+                .Ok(idx) => {
+                    let v: view str = abs_path[idx + 1..]
+                    v.to_owned()
+                }
+                .Err(_) => abs_path.clone()
+            }
+            if !leaf.is_empty() {
+                return std.path.join(canon_parent, leaf)
+            }
+        }
+    }
+    abs_path.clone()
+}
+
+pub fn edit_call_resolved_path(cwd: str, arguments: str) -> Option<str> needs { std.sys.Fs } {
     let args = std.json.Value.parse(arguments) catch { std.json.Bad { .. } => return .None }
     let .Some(path_raw) = arg_str(args, "path") else { return .None }
     if path_raw.is_empty() { return .None }
-    .Some(resolve_path(cwd, path_raw))
+    let abs_path = resolve_path(cwd, path_raw)
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(abs_path))) is .Ok(st) {
+        if st.file_id() is .Some(fid) {
+            return .Some("id:${fid.dev}:${fid.high}:${fid.low}")
+        }
+    }
+    .Some(resolve_write_target(abs_path))
 }
 
 pub fn resolve_path(cwd: str, raw: str) -> str {
@@ -68,14 +107,22 @@ priv fn arg_bool(obj: std.json.Value, key: str) -> Option<bool> {
 }
 
 priv fn sanitize_id(raw: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
     for i in 0..raw.len() {
         let b = raw.byte(i)
         let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
         out.push_byte(if ok { b } else { '_' })
     }
-    let s = out.to_str() ?? "call"
-    if s.is_empty() { "call" } else { s }
+    let base = out.to_str() ?? "call"
+    let prefix = if base.is_empty() { "call" } else if base.len() > 48 {
+        let v: view str = base[0..48]
+        v.to_owned()
+    } else {
+        base
+    }
+    let full_hex = redquill_swe_core.fnv1a_hex(raw)
+    let hv: view str = full_hex[0..8]
+    "${prefix}_${hv.to_owned()}"
 }
 
 priv fn exec_read(cwd: str, args: std.json.Value) -> ToolOutput needs { std.sys.Fs } {
@@ -83,6 +130,27 @@ priv fn exec_read(cwd: str, args: std.json.Value) -> ToolOutput needs { std.sys.
         return ToolOutput { content: "read failed: missing required string argument 'path'", is_error: true, target: "" }
     }
     let abs_path = resolve_path(cwd, path_raw)
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(abs_path)) catch {
+        std.sys.IoError { path, .. } => return ToolOutput {
+            content: "read failed: cannot access '${path}'"
+            is_error: true
+            target: path_raw
+        }
+    }
+    if st.kind is .Dir {
+        return ToolOutput {
+            content: "read failed: '${path_raw}' is a directory; use outline instead"
+            is_error: true
+            target: path_raw
+        }
+    }
+    if st.len > MAX_READ_FILE_BYTES {
+        return ToolOutput {
+            content: "read failed: '${path_raw}' is ${st.len} bytes (exceeds ${MAX_READ_FILE_BYTES}-byte limit); use search or bash"
+            is_error: true
+            target: path_raw
+        }
+    }
     let text = std.sys.Fs.read_text(abs_path) catch {
         std.sys.IoError { path, .. } => return ToolOutput {
             content: "read failed: cannot read '${path}'"
@@ -152,7 +220,18 @@ priv fn finalize_written_file(
     header: str,
     move file_diff: Option<redquill_swe_core.FileDiff>,
 ) -> ToolOutput needs { std.sys.Fs, std.sys.Process } {
-    std.sys.write_text(target.abs_path, updated) catch {
+    let write_path = resolve_write_target(target.abs_path)
+    if (try std.path.parent(write_path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { path, .. } => return ToolOutput {
+                content: "write failed: cannot create parent directory '${path}'"
+                is_error: true
+                target: target.display_path.clone()
+                edit_fail: true
+            }
+        }
+    }
+    std.sys.write_text(write_path, updated) catch {
         std.sys.IoError { path, .. } => return ToolOutput {
             content: "write failed for '${path}'"
             is_error: true
@@ -292,6 +371,10 @@ priv fn exec_write(cwd: str, args: std.json.Value) -> ToolOutput needs { std.sys
     finalize_written_file(WriteTarget { abs_path, display_path: path_raw }, content, header, move fdiff)
 }
 
+priv fn cleanup_temp_file(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
 priv fn exec_bash(mut ctx: ToolContext, turn: u64, call_id: str, args: std.json.Value) -> ToolOutput needs { std.sys.Fs, std.sys.Process } {
     let .Some(command) = arg_str(args, "command") else {
         return ToolOutput { content: "bash failed: missing required string argument 'command'", is_error: true }
@@ -305,41 +388,56 @@ priv fn exec_bash(mut ctx: ToolContext, turn: u64, call_id: str, args: std.json.
         req_timeout
     }
     let safe_id = sanitize_id(call_id)
-    std.sys.Fs.make_dir_all(ctx.spill_dir) catch {
-        std.sys.IoError { path, .. } => return ToolOutput {
-            content: "bash failed: cannot create spill directory '${path}'"
-            is_error: true
-            target: command.clone()
-            bash_command: command
-        }
+    let (tmp_pid, tmp_nonce) = std.sys.Fs.temp_seed(safe_id)
+    let pwd_file = "/tmp/.rqswe_cwd_${tmp_pid}_${tmp_nonce}_${turn}_${safe_id}"
+    let run_cwd = if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(ctx.cwd))) is .Ok(st) && (st.kind is .Dir) {
+        ctx.cwd.clone()
+    } else {
+        ctx.cwd = ctx.workspace_root.clone()
+        ctx.workspace_root.clone()
     }
-    let pwd_file = std.path.join(ctx.spill_dir, ".cwd_${turn}_${safe_id}")
     let wrapped = "__rq_pwd_file=\"$1\"; shift; trap 'printf \"%s\" \"$$PWD\" > \"$$__rq_pwd_file\"' EXIT; ${command}"
     let cmd = std.sys.command("bash")
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, wrapped)
     std.sys.arg(mut cmd, "redquill-swe")
     std.sys.arg(mut cmd, pwd_file)
-    std.sys.in_dir(mut cmd, ctx.cwd)
+    std.sys.in_dir(mut cmd, run_cwd)
     std.sys.timeout(mut cmd, timeout_sec * 1_000_000_000u64)
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { path, .. } => return ToolOutput {
-            content: "bash failed to spawn: '${path}'"
-            is_error: true
-            target: command.clone()
-            bash_command: command
+        std.sys.IoError { kind, path } => {
+            let _ = cleanup_temp_file(pwd_file)
+            if kind is .TimedOut {
+                let rel_cwd = std.path.relative(ctx.workspace_root, ctx.cwd)
+                let shown_cwd = if rel_cwd.is_empty() { "." } else { rel_cwd }
+                return ToolOutput {
+                    content: "[timed_out after ${timeout_sec}s cwd=${shown_cwd} elapsed_ms=${timeout_sec * 1000}]"
+                    is_error: true
+                    target: command.clone()
+                    bash_command: command
+                }
+            }
+            return ToolOutput {
+                content: "bash failed to spawn: '${path}'"
+                is_error: true
+                target: command.clone()
+                bash_command: command
+            }
         }
     }
     let pwd_read: Option<str> = try std.sys.Fs.read_text(pwd_file)
+    let _ = cleanup_temp_file(pwd_file)
     if pwd_read is .Some(new_cwd) {
         let trimmed_cwd = new_cwd.trim()
         if !trimmed_cwd.is_empty() {
-            ctx.cwd = std.path.normalize(trimmed_cwd)
+            let cand_cwd = std.path.normalize(trimmed_cwd)
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand_cwd))) is .Ok(st) && (st.kind is .Dir) {
+                ctx.cwd = cand_cwd
+            }
         }
-        let rm_res = try std.sys.Fs.remove(pwd_file)
-        if rm_res is .Err(e) {
-            ctx.cwd = std.path.normalize(if e.path.is_empty() { ctx.cwd } else { ctx.cwd })
-        }
+    }
+    if !((try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(ctx.cwd))) is .Ok(st) && (st.kind is .Dir)) {
+        ctx.cwd = ctx.workspace_root.clone()
     }
     let combined = std.bytes.Bytes.with_capacity(out.stdout.len() + out.stderr.len() + 16)
     combined.push_str(out.stdout)
@@ -350,15 +448,22 @@ priv fn exec_bash(mut ctx: ToolContext, turn: u64, call_id: str, args: std.json.
         combined.push_str(out.stderr)
     }
     let raw_text = combined.to_str() ?? ""
-    let spill_rel = ".redquill-swe/spill/${turn}_${safe_id}.log"
-    let spill_abs = std.path.join(ctx.spill_dir, "${turn}_${safe_id}.log")
-    let virt = redquill_swe_core.virtualize_output(raw_text, spill_rel)
+    let spill_name = "${turn}_${safe_id}_${tmp_nonce}.log"
+    let spill_rel = ".redquill-swe/spill/${spill_name}"
+    let spill_abs = std.path.join(ctx.spill_dir, spill_name)
+    let probe = redquill_swe_core.virtualize_output(raw_text, "")
     let saved_spill = ""
-    if virt.spilled {
-        let write_res = try std.sys.write_text(spill_abs, raw_text)
-        if write_res.is_ok() {
-            saved_spill = spill_rel
+    let virt = if probe.spilled {
+        let mk_ok = (try std.sys.Fs.make_dir_all(ctx.spill_dir)).is_ok()
+        let write_ok = if mk_ok { (try std.sys.write_text(spill_abs, raw_text)).is_ok() } else { false }
+        if write_ok {
+            saved_spill = spill_rel.clone()
+            redquill_swe_core.virtualize_output(raw_text, spill_rel)
+        } else {
+            probe
         }
+    } else {
+        probe
     }
     let exit_code: i64 = match out.status {
         .Code { code } => code.to_i64()

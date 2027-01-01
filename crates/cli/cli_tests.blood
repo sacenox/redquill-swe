@@ -256,8 +256,8 @@ test "tokenize_text and reset_kv_cache handle 200 exact and 404/405 fallback ove
                     std.sys.Net.close_quiet(move cfd)
                 }
             }
-            let r0 = try tokenize_text(base_url, "exact test")
-            let r1 = try tokenize_text(base_url, "fallback test")
+            let r0 = try tokenize_text(base_url, "exact test", { => false })
+            let r1 = try tokenize_text(base_url, "fallback test", { => false })
             let k0 = try reset_kv_cache(base_url)
             let k1 = try reset_kv_cache(base_url)
             std.tasks.Task.join_ok(move srv)
@@ -2017,6 +2017,117 @@ test "generic OpenAI SSE without timings falls back to client wall-clock timers"
             assert metrics.total_decode_ms > 0.0
             assert metrics.avg_decode_tps > 0.0
             assert metrics.thinking_capped_turns == 0
+        }
+    }
+}
+
+test "cli flag validation rejects NaN/Inf/out-of-range effort and temp, and IPv6 host formatting brackets literals" {
+    assert (try parse_cli(["run", "--effort", "NaN", "task"])).is_err()
+    assert (try parse_cli(["run", "--effort", "inf", "task"])).is_err()
+    assert (try parse_cli(["run", "--effort", "-0.1", "task"])).is_err()
+    assert (try parse_cli(["run", "--effort", "1.2", "task"])).is_err()
+    assert (try parse_cli(["run", "--temp", "NaN", "task"])).is_err()
+    assert (try parse_cli(["run", "--temp", "inf", "task"])).is_err()
+    assert (try parse_cli(["run", "--temp", "-0.5", "task"])).is_err()
+    assert (try parse_cli(["run", "--effort", "0.0", "--temp", "0.0", "task"])).is_ok()
+    assert format_http_host_header("::1", 8080u16) == "[::1]:8080"
+    assert format_http_host_header("[::1]", 8080u16) == "[::1]:8080"
+    assert format_http_host_header("127.0.0.1", 8080u16) == "127.0.0.1:8080"
+}
+
+test "agent loop retries truncated tool-call SSE and HTTP 503, blocks length/content_filter tool calls, and accounts cancelled batch edits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_audit_agent")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "f.txt"), "one\n")?
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        scope {
+            let srv = fork {
+                let chat_n: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, _)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    } else if head.path == "/v1/chat/completions" {
+                        chat_n += 1
+                        if chat_n == 1 {
+                            send_mock_sse_raw(cfd, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"bad_trunc\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"touch SHOULD_NOT_RUN\"}}]}}]}\n\n")
+                        } else if chat_n == 2 {
+                            send_mock_http_json(cfd, 503u16, "Service Unavailable", "overloaded")
+                        } else if chat_n == 3 {
+                            send_mock_sse_raw(cfd, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                        } else if chat_n == 4 {
+                            send_mock_sse_raw(cfd, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"cut\",\"tool_calls\":[{\"index\":0,\"id\":\"bad_len\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"touch SHOULD_NOT_RUN_LEN\\\"}\"}}]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
+                        } else {
+                            let two_tools = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"e1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"f.txt\\\",\\\"content\\\":\\\"two\\\\n\\\"}\"}},{\"index\":1,\"id\":\"b2\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                            send_mock_sse_raw(cfd, two_tools)
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg1 = redquill_swe_core.RunConfig {
+                task: "retry trunc and 503"
+                base_url: base_url.clone()
+                model: "Inkling-2-Mini"
+                max_turns: 4
+                cwd: root.clone()
+            }
+            let m1 = run_agent(cfg1, "run_trunc_503") { _ => () }
+
+            let cfg2 = redquill_swe_core.RunConfig {
+                task: "length with tool call"
+                base_url: base_url.clone()
+                model: "Inkling-2-Mini"
+                max_turns: 4
+                cwd: root.clone()
+            }
+            let m2 = run_agent(cfg2, "run_len_tool") { _ => () }
+
+            let cfg3 = redquill_swe_core.RunConfig {
+                task: "cancel after first edit"
+                base_url
+                model: "Inkling-2-Mini"
+                max_turns: 4
+                cwd: root.clone()
+            }
+            let sess = AgentSession.new("sess_cancel_acct", cfg3)
+            let approve_n: u64 = 0
+            let m3 = sess.run_prompt(
+                "cancel after first edit",
+                [],
+                { => false },
+                { _, _ =>
+                    approve_n += 1
+                    if approve_n == 1 { .Allow } else { .Cancelled }
+                },
+            ) { _ => () }
+            std.tasks.Task.join_ok(move srv)
+
+            assert m1.outcome is .Completed
+            assert m1.final_text == "recovered"
+            assert !(std.sys.Fs.exists(std.path.join(root, "SHOULD_NOT_RUN"))?)
+            assert m2.outcome is .Completed
+            assert !(std.sys.Fs.exists(std.path.join(root, "SHOULD_NOT_RUN_LEN"))?)
+            assert m3.outcome is .Aborted
+            assert sess.edited_files.len() == 1
+            assert sess.gate.edits_pending_verification() == 1
         }
     }
 }

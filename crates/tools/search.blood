@@ -18,31 +18,73 @@ priv fn glob_matches(glob: Option<str>, rel_path: str, leaf: str) -> bool {
     walk.glob_at_bytes_with(pat, rel_path, opts) || walk.glob_at_bytes_with(pat, leaf, opts)
 }
 
+@derive(Copy)
+priv struct SearchStats {
+    total_hits: u64 = 0
+    capped: bool = false
+    skipped_oversize: u64 = 0
+    skipped_binary: u64 = 0
+}
+
 priv fn search_single_file(
     matcher: regex.Matcher,
     abs_path: str,
     display_path: str,
     mut hits: Vec<str>,
-    mut total_hits: u64,
+    mut stats: SearchStats,
 ) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(abs_path)) catch {
+        std.sys.IoError { .. } => return
+    }
+    if st.len > MAX_SEARCH_FILE_BYTES {
+        stats.skipped_oversize += 1
+        return
+    }
     let raw = std.sys.Fs.read(abs_path) catch {
         std.sys.IoError { .. } => return
     }
-    if raw.len() > MAX_SEARCH_FILE_BYTES || looks_binary(raw) { return }
+    if raw.len() > MAX_SEARCH_FILE_BYTES {
+        stats.skipped_oversize += 1
+        return
+    }
+    if looks_binary(raw) {
+        stats.skipped_binary += 1
+        return
+    }
     let text = std.text.from_utf8(raw) catch {
-        std.Malformed { .. } => return
+        std.Malformed { .. } => {
+            stats.skipped_binary += 1
+            return
+        }
     }
     let (lines, _) = redquill_swe_core.split_lines_exact(text)
     for i in 0..lines.len() {
         let line = lines[i]
         if matcher.is_match_bytes_at(line, 0) {
-            total_hits += 1
+            stats.total_hits += 1
             if hits.len() < MAX_SEARCH_MATCHES {
                 let anchored = redquill_swe_core.format_hashed_line(i + 1, line)
                 hits.push("${display_path}:${anchored}")
+            } else {
+                stats.capped = true
+                return
             }
         }
     }
+}
+
+priv fn format_skipped_suffix(stats: SearchStats) -> str {
+    if stats.skipped_oversize == 0 && stats.skipped_binary == 0 {
+        return ""
+    }
+    let parts: Vec<str> = []
+    if stats.skipped_oversize > 0 {
+        parts.push("${stats.skipped_oversize} oversize")
+    }
+    if stats.skipped_binary > 0 {
+        parts.push("${stats.skipped_binary} binary")
+    }
+    "; skipped ${std.text.join(parts, ", ")}"
 }
 
 pub fn run_search(
@@ -68,7 +110,7 @@ pub fn run_search(
     }
     let base_raw = (path_arg ?? ".").clone()
     let target_abs = resolve_path(cwd, base_raw)
-    let st = std.sys.Fs.stat(target_abs) catch {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target_abs)) catch {
         std.sys.IoError { path, .. } => return ToolOutput {
             content: "search failed: cannot access '${path}'"
             is_error: true
@@ -76,10 +118,10 @@ pub fn run_search(
         }
     }
     let hits: Vec<str> = []
-    let total_hits: u64 = 0
+    let stats = SearchStats {}
     if st.kind is .File {
         let disp = std.path.relative(workspace_root, target_abs)
-        search_single_file(matcher, target_abs, disp, mut hits, mut total_hits)
+        search_single_file(matcher, target_abs, disp, mut hits, mut stats)
     } else {
         let roots: Vec<std.path.OsPath> = [std.path.OsPath.from_str(target_abs)]
         let opts = walk.Options {
@@ -89,6 +131,7 @@ pub fn run_search(
         }
         let w = walk.Walk.new(move opts)
         while w.next() is .Some(entry) {
+            if stats.capped { break }
             if !(entry.kind is .File) { continue }
             let abs_str = entry.path.to_str_lossy()
             let rel_str = entry.rel.to_str_lossy()
@@ -96,24 +139,24 @@ pub fn run_search(
             if rel_str.starts_with(".redquill-swe/") || rel_str == ".redquill-swe" { continue }
             if !glob_matches(glob_arg, rel_str, leaf_str) { continue }
             let disp = std.path.relative(workspace_root, abs_str)
-            search_single_file(matcher, abs_str, disp, mut hits, mut total_hits)
+            search_single_file(matcher, abs_str, disp, mut hits, mut stats)
         }
     }
+    let skip_note = format_skipped_suffix(stats)
     if hits.is_empty() {
         return ToolOutput {
-            content: "[0 matches for /${pattern}/ in ${base_raw}]"
+            content: "[0 matches for /${pattern}/ in ${base_raw}${skip_note}]"
             is_error: false
             target: base_raw
         }
     }
-    let out = std.bytes.Bytes.with_capacity(hits.len() * 64)
+    let out = std.bytes.Bytes.with_capacity(hits.len() * 64 + 64)
     out.push_str("[matches: ")
     out.push_u64(hits.len())
-    if total_hits > hits.len() {
-        out.push_str(" of ")
-        out.push_u64(total_hits)
-        out.push_str(" (capped)")
+    if stats.capped || stats.total_hits > hits.len() {
+        out.push_str("+ (capped)")
     }
+    out.push_str(skip_note)
     out.push_str("]\n")
     for i in 0..hits.len() {
         if i > 0 { out.push_byte('\n') }

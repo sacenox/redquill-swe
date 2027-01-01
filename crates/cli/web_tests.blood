@@ -106,6 +106,7 @@ test "web prompt endpoint forwards multimodal images to upstream and stores meta
             base_url: up_base_url
             cwd: tmp.path()
         })
+        let csrf_token = st.csrf_token.clone()
         let .Ok(created_json) = web_create_session(mut st, "{\"title\":\"MM\"}") else {
             assert false
             return
@@ -145,8 +146,7 @@ test "web prompt endpoint forwards multimodal images to upstream and stores meta
                 let ws_bg = web_state.share()
                 defer std.sync.Shared.release_mutex(move ws_bg)
                 if (try std.sys.Net.accept(web_listener)) is .Ok(cfd) {
-                    handle_web_connection(cfd, ws_bg)
-                    std.sys.Net.close_quiet(move cfd)
+                    handle_web_connection(move cfd, ws_bg)
                 }
             }
 
@@ -154,10 +154,12 @@ test "web prompt endpoint forwards multimodal images to upstream and stores meta
             if (try std.sys.Net.connect(client_addr, .None)) is .Ok(client_fd) {
                 defer std.sys.Net.close_quiet(move client_fd)
                 let req_body = "{\"prompt\":\"Check screenshot\",\"images\":[{\"data_url\":\"data:image/png;base64,iVBORw0KGgo=\",\"label\":\"cockpit.png\"}]}"
-                let wire = std.bytes.Bytes.with_capacity(req_body.len() + 192)
+                let wire = std.bytes.Bytes.with_capacity(req_body.len() + 256)
                 wire.push_str("POST /api/sessions/")
                 wire.push_str(sid)
-                wire.push_str("/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+                wire.push_str("/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Redquill-Token: ")
+                wire.push_str(csrf_token)
+                wire.push_str("\r\nConnection: close\r\nContent-Length: ")
                 wire.push_u64(req_body.len())
                 wire.push_str("\r\n\r\n")
                 wire.push_str(req_body)
@@ -215,6 +217,7 @@ test "web session summary surfaces live decode_tps, prefill_ms, decode_ms from r
             base_url: up_base_url
             cwd: tmp.path()
         })
+        let csrf_token = st.csrf_token.clone()
         let .Ok(created_json) = web_create_session(mut st, "{\"title\":\"Timings\"}") else {
             assert false
             return
@@ -250,8 +253,7 @@ test "web session summary surfaces live decode_tps, prefill_ms, decode_ms from r
                 let ws_bg = web_state.share()
                 defer std.sync.Shared.release_mutex(move ws_bg)
                 if (try std.sys.Net.accept(web_listener)) is .Ok(cfd) {
-                    handle_web_connection(cfd, ws_bg)
-                    std.sys.Net.close_quiet(move cfd)
+                    handle_web_connection(move cfd, ws_bg)
                 }
             }
 
@@ -259,10 +261,12 @@ test "web session summary surfaces live decode_tps, prefill_ms, decode_ms from r
             if (try std.sys.Net.connect(client_addr, .None)) is .Ok(client_fd) {
                 defer std.sys.Net.close_quiet(move client_fd)
                 let req_body = "{\"prompt\":\"Check timings\"}"
-                let wire = std.bytes.Bytes.with_capacity(req_body.len() + 192)
+                let wire = std.bytes.Bytes.with_capacity(req_body.len() + 256)
                 wire.push_str("POST /api/sessions/")
                 wire.push_str(sid)
-                wire.push_str("/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+                wire.push_str("/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Redquill-Token: ")
+                wire.push_str(csrf_token)
+                wire.push_str("\r\nConnection: close\r\nContent-Length: ")
                 wire.push_u64(req_body.len())
                 wire.push_str("\r\n\r\n")
                 wire.push_str(req_body)
@@ -295,6 +299,102 @@ test "web session summary surfaces live decode_tps, prefill_ms, decode_ms from r
             assert (sess_v.get("prompt_tps")?.as_f64() ?? 0.0) > 29311.1
             assert (sess_v.get("draft_accept_rate")?.as_f64() ?? 0.0) > 62.49
             assert (sess_v.get("thinking_capped_turns")?.as_u64() ?? 0) == 1
+        }
+    }
+}
+
+priv fn send_raw_web_request(port: u16, raw_req: str) -> str needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", port) catch { std.Malformed { .. } => return "" }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    if (try std.sys.Net.connect(addr, .None)) is .Ok(fd) {
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.send(fd, raw_req)
+        loop {
+            let n = std.sys.Net.recv(fd, mut buf) catch { std.sys.IoError { .. } => break }
+            if n == 0 { break }
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+test "web security enforces Host, Origin, Referer, Content-Type, CSRF token, cwd confinement, base_url lock, framing limits, and atomic PATCH" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_web_sec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sub = std.path.join(tmp.path(), "sub")
+        std.sys.Fs.make_dir_all(sub)?
+
+        let st = WebState.new(move WebConfig {
+            base_url: "http://127.0.0.1:8080/v1"
+            cwd: tmp.path()
+        })
+        let token = st.csrf_token.clone()
+        assert token.len() == 32
+        assert web_index_html(token).contains("name=\"redquill-token\" content=\"${token}\"")
+
+        assert web_create_session(mut st, "{\"cwd\":\"/tmp\"}").is_err()
+        assert web_create_session(mut st, "{\"cwd\":\"../../\"}").is_err()
+        assert web_create_session(mut st, "{\"base_url\":\"http://169.254.169.254/latest\"}").is_err()
+        let ok_sub = web_create_session(mut st, "{\"cwd\":\"sub\",\"title\":\"Orig\"}")
+        assert ok_sub.is_ok()
+        let .Ok(ok_json) = ok_sub else { return }
+        let sid = std.json.Value.parse(ok_json)?.get("id")?.as_str() ?? ""
+
+        let bad_patch = web_update_session(mut st, sid, "{\"title\":\"Mutated\",\"effort\":0.2,\"edit_mode\":\"bogus\"}")
+        assert bad_patch.is_err()
+        if st.slots.get_view(sid) is .Some(slot) {
+            assert slot.summary.title == "Orig"
+            assert slot.summary.effort > 0.69 && slot.summary.effort < 0.71
+        } else {
+            assert false
+        }
+
+        let web_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(web_addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let web_state: std.sync.Shared<std.sync.Mutex<WebState>> = std.sync.Shared.new_mutex(move st)
+        defer std.sync.Shared.release_mutex(move web_state)
+
+        scope {
+            let srv = fork {
+                let ws_bg = web_state.share()
+                defer std.sync.Shared.release_mutex(move ws_bg)
+                for _ in 0..9 {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    handle_web_connection(move cfd, ws_bg)
+                }
+            }
+
+            let r_host = send_raw_web_request(port, "GET /api/health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
+            assert r_host.starts_with("HTTP/1.1 403 Forbidden")
+
+            let r_origin = send_raw_web_request(port, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n")
+            assert r_origin.starts_with("HTTP/1.1 403 Forbidden")
+
+            let r_ref = send_raw_web_request(port, "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nReferer: https://evil.example/a\r\nConnection: close\r\n\r\n")
+            assert r_ref.starts_with("HTTP/1.1 403 Forbidden")
+
+            let r_ct = send_raw_web_request(port, "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nX-Redquill-Token: ${token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            assert r_ct.starts_with("HTTP/1.1 415 Unsupported Media Type")
+
+            let r_csrf = send_raw_web_request(port, "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            assert r_csrf.starts_with("HTTP/1.1 403 Forbidden")
+
+            let r_big = send_raw_web_request(port, "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Redquill-Token: ${token}\r\nContent-Length: 99999999999\r\nConnection: close\r\n\r\n")
+            assert r_big.starts_with("HTTP/1.1 413 Payload Too Large")
+
+            let r_badcl = send_raw_web_request(port, "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Redquill-Token: ${token}\r\nContent-Length: notanumber\r\nConnection: close\r\n\r\n")
+            assert r_badcl.starts_with("HTTP/1.1 400 Bad Request")
+
+            let r_chunked = send_raw_web_request(port, "POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-Redquill-Token: ${token}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+            assert r_chunked.starts_with("HTTP/1.1 501 Not Implemented")
+
+            let r_ok = send_raw_web_request(port, "POST /api/sessions HTTP/1.1\r\nHost: localhost:${port}\r\nOrigin: http://localhost:${port}\r\nContent-Type: application/json\r\nX-Redquill-Token: ${token}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            assert r_ok.starts_with("HTTP/1.1 201 Created")
+
+            std.tasks.Task.join_ok(move srv)
         }
     }
 }

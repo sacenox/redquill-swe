@@ -90,154 +90,160 @@ priv fn write_sqlite_trace(db_path: str, metrics: redquill_swe_core.RunMetrics, 
         e => fail TraceError { message: "failed to open trace sqlite '${db_path}': ${bsqlite.error_text(e)}" }
     }
     defer db.close()
-    let schema_sql = """
-    CREATE TABLE IF NOT EXISTS runs (
-        run_id TEXT PRIMARY KEY,
-        model TEXT NOT NULL,
-        edit_mode TEXT NOT NULL,
-        effort REAL NOT NULL,
-        outcome TEXT NOT NULL,
-        attempts INTEGER NOT NULL,
-        turns INTEGER NOT NULL,
-        epochs INTEGER NOT NULL,
-        prompt_tokens INTEGER NOT NULL,
-        cached_tokens INTEGER NOT NULL,
-        completion_tokens INTEGER NOT NULL,
-        prefill_ms REAL NOT NULL,
-        decode_ms REAL NOT NULL,
-        total_prefill_ms REAL NOT NULL DEFAULT 0.0,
-        total_decode_ms REAL NOT NULL DEFAULT 0.0,
-        avg_decode_tps REAL NOT NULL DEFAULT 0.0,
-        thinking_capped_turns INTEGER NOT NULL DEFAULT 0,
-        edit_ok INTEGER NOT NULL,
-        edit_fail INTEGER NOT NULL,
-        tool_errors INTEGER NOT NULL,
-        kv_drops_count INTEGER NOT NULL,
-        kv_tokens_dropped INTEGER NOT NULL,
-        kv_drop_ms_total REAL NOT NULL,
-        images_attached INTEGER NOT NULL,
-        elapsed_ms INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS turns (
-        run_id TEXT NOT NULL,
-        attempt INTEGER NOT NULL,
-        turn INTEGER NOT NULL,
-        epoch INTEGER NOT NULL,
-        context_tokens INTEGER NOT NULL,
-        context_exact INTEGER NOT NULL,
-        prompt_tokens INTEGER NOT NULL,
-        cached_tokens INTEGER NOT NULL,
-        completion_tokens INTEGER NOT NULL,
-        prefill_ms REAL NOT NULL,
-        decode_ms REAL NOT NULL,
-        prompt_tps REAL NOT NULL DEFAULT 0.0,
-        decode_tps REAL NOT NULL DEFAULT 0.0,
-        draft_accept_rate REAL NOT NULL DEFAULT 0.0,
-        avg_tok_per_step REAL NOT NULL DEFAULT 0.0,
-        thinking_tokens INTEGER NOT NULL DEFAULT 0,
-        thinking_capped INTEGER NOT NULL DEFAULT 0,
-        tool_calls INTEGER NOT NULL,
-        tool_errors INTEGER NOT NULL,
-        edit_ok INTEGER NOT NULL,
-        edit_fail INTEGER NOT NULL,
-        thinking_chars INTEGER NOT NULL,
-        thinking_aborted INTEGER NOT NULL,
-        kv_drops_count INTEGER NOT NULL,
-        kv_tokens_dropped INTEGER NOT NULL,
-        kv_drop_ms_total REAL NOT NULL,
-        finish_reason TEXT NOT NULL
-    );
-    """
-    let _ = db.exec(schema_sql) catch {
-        e => fail TraceError { message: "failed to initialize trace schema: ${bsqlite.error_text(e)}" }
-    }
-    ensure_table_columns(mut db, "runs", [
-        ("total_prefill_ms", "REAL NOT NULL DEFAULT 0.0")
-        ("total_decode_ms", "REAL NOT NULL DEFAULT 0.0")
-        ("avg_decode_tps", "REAL NOT NULL DEFAULT 0.0")
-        ("thinking_capped_turns", "INTEGER NOT NULL DEFAULT 0")
-    ])?
-    ensure_table_columns(mut db, "turns", [
-        ("prompt_tps", "REAL NOT NULL DEFAULT 0.0")
-        ("decode_tps", "REAL NOT NULL DEFAULT 0.0")
-        ("draft_accept_rate", "REAL NOT NULL DEFAULT 0.0")
-        ("avg_tok_per_step", "REAL NOT NULL DEFAULT 0.0")
-        ("thinking_tokens", "INTEGER NOT NULL DEFAULT 0")
-        ("thinking_capped", "INTEGER NOT NULL DEFAULT 0")
-    ])?
-    let run_params: Vec<bsqlite.OwnedVal> = [
-        val_text(metrics.run_id)
-        val_text(metrics.model)
-        val_text(metrics.edit_mode.as_str())
-        .Real(metrics.effort)
-        val_text(metrics.outcome.as_str())
-        .Int(metrics.attempts.to_i64())
-        .Int(metrics.turns.to_i64())
-        .Int(metrics.epochs.to_i64())
-        .Int(metrics.prompt_tokens.to_i64())
-        .Int(metrics.cached_tokens.to_i64())
-        .Int(metrics.completion_tokens.to_i64())
-        .Real(metrics.prefill_ms)
-        .Real(metrics.decode_ms)
-        .Real(metrics.total_prefill_ms)
-        .Real(metrics.total_decode_ms)
-        .Real(metrics.avg_decode_tps)
-        .Int(metrics.thinking_capped_turns.to_i64())
-        .Int(metrics.edit_ok.to_i64())
-        .Int(metrics.edit_fail.to_i64())
-        .Int(metrics.tool_errors.to_i64())
-        .Int(metrics.kv_drops_count.to_i64())
-        .Int(metrics.kv_tokens_dropped.to_i64())
-        .Real(metrics.kv_drop_ms_total)
-        .Int(metrics.images_attached.to_i64())
-        .Int(metrics.elapsed_ms.to_i64())
-    ]
-    let _ = db.exec_params(
-        "INSERT OR REPLACE INTO runs (run_id, model, edit_mode, effort, outcome, attempts, turns, epochs, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, total_prefill_ms, total_decode_ms, avg_decode_tps, thinking_capped_turns, edit_ok, edit_fail, tool_errors, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, images_attached, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        run_params,
-    ) catch {
-        e => fail TraceError { message: "failed to insert run trace row: ${bsqlite.error_text(e)}" }
-    }
-    for i in 0..turns.len() {
-        let t = turns[i]
-        let aborted_i64: i64 = if t.thinking_aborted { 1 } else { 0 }
-        let capped_i64: i64 = if t.thinking_capped { 1 } else { 0 }
-        let exact_i64: i64 = if t.context_exact { 1 } else { 0 }
-        let turn_params: Vec<bsqlite.OwnedVal> = [
-            val_text(metrics.run_id)
-            .Int(t.attempt.to_i64())
-            .Int(t.turn.to_i64())
-            .Int(t.epoch.to_i64())
-            .Int(t.context_tokens.to_i64())
-            .Int(exact_i64)
-            .Int(t.prompt_tokens.to_i64())
-            .Int(t.cached_tokens.to_i64())
-            .Int(t.completion_tokens.to_i64())
-            .Real(t.prefill_ms)
-            .Real(t.decode_ms)
-            .Real(t.prompt_tps)
-            .Real(t.decode_tps)
-            .Real(t.draft_accept_rate)
-            .Real(t.avg_tok_per_step)
-            .Int(t.thinking_tokens.to_i64())
-            .Int(capped_i64)
-            .Int(t.tool_calls.to_i64())
-            .Int(t.tool_errors.to_i64())
-            .Int(t.edit_ok.to_i64())
-            .Int(t.edit_fail.to_i64())
-            .Int(t.thinking_chars.to_i64())
-            .Int(aborted_i64)
-            .Int(t.kv_drops_count.to_i64())
-            .Int(t.kv_tokens_dropped.to_i64())
-            .Real(t.kv_drop_ms_total)
-            val_text(t.finish_reason)
-        ]
-        let _ = db.exec_params(
-            "INSERT INTO turns (run_id, attempt, turn, epoch, context_tokens, context_exact, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, prompt_tps, decode_tps, draft_accept_rate, avg_tok_per_step, thinking_tokens, thinking_capped, tool_calls, tool_errors, edit_ok, edit_fail, thinking_chars, thinking_aborted, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, finish_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            turn_params,
-        ) catch {
-            e => fail TraceError { message: "failed to insert turn trace row: ${bsqlite.error_text(e)}" }
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
+    db.transaction_immediate { mut tx =>
+        let schema_sql = """
+        CREATE TABLE IF NOT EXISTS runs (
+            run_id TEXT PRIMARY KEY,
+            model TEXT NOT NULL,
+            edit_mode TEXT NOT NULL,
+            effort REAL NOT NULL,
+            outcome TEXT NOT NULL,
+            attempts INTEGER NOT NULL,
+            turns INTEGER NOT NULL,
+            epochs INTEGER NOT NULL,
+            prompt_tokens INTEGER NOT NULL,
+            cached_tokens INTEGER NOT NULL,
+            completion_tokens INTEGER NOT NULL,
+            prefill_ms REAL NOT NULL,
+            decode_ms REAL NOT NULL,
+            total_prefill_ms REAL NOT NULL DEFAULT 0.0,
+            total_decode_ms REAL NOT NULL DEFAULT 0.0,
+            avg_decode_tps REAL NOT NULL DEFAULT 0.0,
+            thinking_capped_turns INTEGER NOT NULL DEFAULT 0,
+            edit_ok INTEGER NOT NULL,
+            edit_fail INTEGER NOT NULL,
+            tool_errors INTEGER NOT NULL,
+            kv_drops_count INTEGER NOT NULL,
+            kv_tokens_dropped INTEGER NOT NULL,
+            kv_drop_ms_total REAL NOT NULL,
+            images_attached INTEGER NOT NULL,
+            elapsed_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS turns (
+            run_id TEXT NOT NULL,
+            attempt INTEGER NOT NULL,
+            turn INTEGER NOT NULL,
+            epoch INTEGER NOT NULL,
+            context_tokens INTEGER NOT NULL,
+            context_exact INTEGER NOT NULL,
+            prompt_tokens INTEGER NOT NULL,
+            cached_tokens INTEGER NOT NULL,
+            completion_tokens INTEGER NOT NULL,
+            prefill_ms REAL NOT NULL,
+            decode_ms REAL NOT NULL,
+            prompt_tps REAL NOT NULL DEFAULT 0.0,
+            decode_tps REAL NOT NULL DEFAULT 0.0,
+            draft_accept_rate REAL NOT NULL DEFAULT 0.0,
+            avg_tok_per_step REAL NOT NULL DEFAULT 0.0,
+            thinking_tokens INTEGER NOT NULL DEFAULT 0,
+            thinking_capped INTEGER NOT NULL DEFAULT 0,
+            tool_calls INTEGER NOT NULL,
+            tool_errors INTEGER NOT NULL,
+            edit_ok INTEGER NOT NULL,
+            edit_fail INTEGER NOT NULL,
+            thinking_chars INTEGER NOT NULL,
+            thinking_aborted INTEGER NOT NULL,
+            kv_drops_count INTEGER NOT NULL,
+            kv_tokens_dropped INTEGER NOT NULL,
+            kv_drop_ms_total REAL NOT NULL,
+            finish_reason TEXT NOT NULL
+        );
+        """
+        let _ = tx.exec(schema_sql) catch {
+            e => fail TraceError { message: "failed to initialize trace schema: ${bsqlite.error_text(e)}" }
         }
+        ensure_table_columns(mut tx, "runs", [
+            ("total_prefill_ms", "REAL NOT NULL DEFAULT 0.0")
+            ("total_decode_ms", "REAL NOT NULL DEFAULT 0.0")
+            ("avg_decode_tps", "REAL NOT NULL DEFAULT 0.0")
+            ("thinking_capped_turns", "INTEGER NOT NULL DEFAULT 0")
+        ])?
+        ensure_table_columns(mut tx, "turns", [
+            ("prompt_tps", "REAL NOT NULL DEFAULT 0.0")
+            ("decode_tps", "REAL NOT NULL DEFAULT 0.0")
+            ("draft_accept_rate", "REAL NOT NULL DEFAULT 0.0")
+            ("avg_tok_per_step", "REAL NOT NULL DEFAULT 0.0")
+            ("thinking_tokens", "INTEGER NOT NULL DEFAULT 0")
+            ("thinking_capped", "INTEGER NOT NULL DEFAULT 0")
+        ])?
+        let run_params: Vec<bsqlite.OwnedVal> = [
+            val_text(metrics.run_id)
+            val_text(metrics.model)
+            val_text(metrics.edit_mode.as_str())
+            .Real(metrics.effort)
+            val_text(metrics.outcome.as_str())
+            .Int(metrics.attempts.to_i64())
+            .Int(metrics.turns.to_i64())
+            .Int(metrics.epochs.to_i64())
+            .Int(metrics.prompt_tokens.to_i64())
+            .Int(metrics.cached_tokens.to_i64())
+            .Int(metrics.completion_tokens.to_i64())
+            .Real(metrics.prefill_ms)
+            .Real(metrics.decode_ms)
+            .Real(metrics.total_prefill_ms)
+            .Real(metrics.total_decode_ms)
+            .Real(metrics.avg_decode_tps)
+            .Int(metrics.thinking_capped_turns.to_i64())
+            .Int(metrics.edit_ok.to_i64())
+            .Int(metrics.edit_fail.to_i64())
+            .Int(metrics.tool_errors.to_i64())
+            .Int(metrics.kv_drops_count.to_i64())
+            .Int(metrics.kv_tokens_dropped.to_i64())
+            .Real(metrics.kv_drop_ms_total)
+            .Int(metrics.images_attached.to_i64())
+            .Int(metrics.elapsed_ms.to_i64())
+        ]
+        let _ = tx.exec_params(
+            "INSERT OR REPLACE INTO runs (run_id, model, edit_mode, effort, outcome, attempts, turns, epochs, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, total_prefill_ms, total_decode_ms, avg_decode_tps, thinking_capped_turns, edit_ok, edit_fail, tool_errors, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, images_attached, elapsed_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            run_params,
+        ) catch {
+            e => fail TraceError { message: "failed to insert run trace row: ${bsqlite.error_text(e)}" }
+        }
+        for i in 0..turns.len() {
+            let t = turns[i]
+            let aborted_i64: i64 = if t.thinking_aborted { 1 } else { 0 }
+            let capped_i64: i64 = if t.thinking_capped { 1 } else { 0 }
+            let exact_i64: i64 = if t.context_exact { 1 } else { 0 }
+            let turn_params: Vec<bsqlite.OwnedVal> = [
+                val_text(metrics.run_id)
+                .Int(t.attempt.to_i64())
+                .Int(t.turn.to_i64())
+                .Int(t.epoch.to_i64())
+                .Int(t.context_tokens.to_i64())
+                .Int(exact_i64)
+                .Int(t.prompt_tokens.to_i64())
+                .Int(t.cached_tokens.to_i64())
+                .Int(t.completion_tokens.to_i64())
+                .Real(t.prefill_ms)
+                .Real(t.decode_ms)
+                .Real(t.prompt_tps)
+                .Real(t.decode_tps)
+                .Real(t.draft_accept_rate)
+                .Real(t.avg_tok_per_step)
+                .Int(t.thinking_tokens.to_i64())
+                .Int(capped_i64)
+                .Int(t.tool_calls.to_i64())
+                .Int(t.tool_errors.to_i64())
+                .Int(t.edit_ok.to_i64())
+                .Int(t.edit_fail.to_i64())
+                .Int(t.thinking_chars.to_i64())
+                .Int(aborted_i64)
+                .Int(t.kv_drops_count.to_i64())
+                .Int(t.kv_tokens_dropped.to_i64())
+                .Real(t.kv_drop_ms_total)
+                val_text(t.finish_reason)
+            ]
+            let _ = tx.exec_params(
+                "INSERT INTO turns (run_id, attempt, turn, epoch, context_tokens, context_exact, prompt_tokens, cached_tokens, completion_tokens, prefill_ms, decode_ms, prompt_tps, decode_tps, draft_accept_rate, avg_tok_per_step, thinking_tokens, thinking_capped, tool_calls, tool_errors, edit_ok, edit_fail, thinking_chars, thinking_aborted, kv_drops_count, kv_tokens_dropped, kv_drop_ms_total, finish_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                turn_params,
+            ) catch {
+                e => fail TraceError { message: "failed to insert turn trace row: ${bsqlite.error_text(e)}" }
+            }
+        }
+    } catch {
+        TraceError { message } => fail TraceError { message }
+        e => fail TraceError { message: "trace transaction failed: ${bsqlite.error_text(e)}" }
     }
 }
 
@@ -254,7 +260,7 @@ pub fn TraceSink.flush(sink: TraceSink, metrics: redquill_swe_core.RunMetrics) n
         out.push_byte('\n')
     }
     let text = out.to_str() ?? ""
-    std.sys.write_text(sink.jsonl_path, text) catch {
+    std.sys.Fs.write_atomic(sink.jsonl_path, std.bytes.of_str(text)) catch {
         std.sys.IoError { path, .. } => fail TraceError { message: "failed to write trace jsonl '${path}'" }
     }
     write_sqlite_trace(sink.db_path, metrics, sink.turns)?

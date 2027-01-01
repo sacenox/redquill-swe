@@ -34,6 +34,20 @@ priv fn is_symbol_line(trimmed: str) -> bool {
 }
 
 priv fn outline_file(abs_path: str, display_path: str) -> ToolOutput needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(abs_path)) catch {
+        std.sys.IoError { path, .. } => return ToolOutput {
+            content: "outline failed: cannot access '${path}'"
+            is_error: true
+            target: display_path.clone()
+        }
+    }
+    if st.len > MAX_READ_FILE_BYTES {
+        return ToolOutput {
+            content: "outline failed: '${display_path}' is ${st.len} bytes (exceeds ${MAX_READ_FILE_BYTES}-byte limit)"
+            is_error: true
+            target: display_path.clone()
+        }
+    }
     let text = std.sys.Fs.read_text(abs_path) catch {
         std.sys.IoError { path, .. } => return ToolOutput {
             content: "outline failed: cannot read '${path}'"
@@ -48,12 +62,16 @@ priv fn outline_file(abs_path: str, display_path: str) -> ToolOutput needs { std
     }
     let (lines, _) = redquill_swe_core.split_lines_exact(text)
     let syms: Vec<str> = []
-    for i in 0..lines.len() {
+    let truncated = for i in 0..lines.len() {
         let trimmed = lines[i].trim()
         if is_symbol_line(trimmed) {
+            if syms.len() >= MAX_OUTLINE_ENTRIES {
+                break true
+            }
             syms.push(redquill_swe_core.format_hashed_line(i + 1, lines[i]))
-            if syms.len() >= MAX_OUTLINE_ENTRIES { break }
         }
+    } else {
+        false
     }
     if syms.is_empty() {
         return ToolOutput {
@@ -62,7 +80,7 @@ priv fn outline_file(abs_path: str, display_path: str) -> ToolOutput needs { std
             target: display_path.clone()
         }
     }
-    let out = std.bytes.Bytes.with_capacity(syms.len() * 48)
+    let out = std.bytes.Bytes.with_capacity(syms.len() * 48 + 64)
     out.push_str("[outline ")
     out.push_str(display_path)
     out.push_str(": ")
@@ -73,6 +91,9 @@ priv fn outline_file(abs_path: str, display_path: str) -> ToolOutput needs { std
     for i in 0..syms.len() {
         if i > 0 { out.push_byte('\n') }
         out.push_str(syms[i])
+    }
+    if truncated {
+        out.push_str("\n[truncated at ${MAX_OUTLINE_ENTRIES} symbols]")
     }
     ToolOutput {
         content: out.to_str() ?? ""
@@ -131,9 +152,17 @@ priv fn outline_directory(target_abs: str, display_root: str) -> ToolOutput need
 }
 
 pub fn run_outline(workspace_root: str, cwd: str, path_arg: Option<str>) -> ToolOutput needs { std.sys.Fs } {
-    let base_raw = (path_arg ?? ".").clone()
-    let target_abs = resolve_path(cwd, base_raw)
-    let st = std.sys.Fs.stat(target_abs) catch {
+    let (base_raw, target_abs) = match path_arg {
+        .Some(p) => {
+            if p.trim().is_empty() {
+                (".", workspace_root.clone())
+            } else {
+                (p.clone(), resolve_path(cwd, p))
+            }
+        }
+        .None => (".", workspace_root.clone())
+    }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target_abs)) catch {
         std.sys.IoError { path, .. } => return ToolOutput {
             content: "outline failed: cannot access '${path}'"
             is_error: true

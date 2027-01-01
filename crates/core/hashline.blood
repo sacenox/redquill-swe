@@ -1,6 +1,8 @@
 namespace redquill_swe_core
 
 pub const DEFAULT_READ_LIMIT: u64 = 250
+pub const MAX_READ_LINE_BYTES: u64 = 2000
+pub const MAX_READ_TOTAL_BYTES: u64 = 65536
 
 const BASE36: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -43,14 +45,41 @@ pub fn split_lines_exact(content: str) -> (Vec<str>, bool) {
     (lines, trailing_nl)
 }
 
-pub fn join_lines_exact(lines: Vec<str>, trailing_nl: bool) -> str {
+pub fn detect_line_ending(content: str) -> str {
+    let crlf: u64 = 0
+    let lf: u64 = 0
+    for i in 0..content.len() {
+        if content.byte(i) == '\n' {
+            if i > 0 && content.byte(i - 1) == '\r' {
+                crlf += 1
+            } else {
+                lf += 1
+            }
+        }
+    }
+    if crlf > 0 && crlf >= lf { "\r\n" } else { "\n" }
+}
+
+priv fn convert_lf_to_crlf(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '\n' && (i == 0 || text.byte(i - 1) != '\r') {
+            out.push_byte('\r')
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? text
+}
+
+pub fn join_lines_exact(lines: Vec<str>, trailing_nl: bool, eol: str = "\n") -> str {
     if lines.is_empty() { return "" }
     let out = std.bytes.Bytes.with_capacity(lines.len() * 32)
     for i in 0..lines.len() {
-        if i > 0 { out.push_byte('\n') }
+        if i > 0 { out.push_str(eol) }
         out.push_str(lines[i])
     }
-    if trailing_nl { out.push_byte('\n') }
+    if trailing_nl { out.push_str(eol) }
     out.to_str() ?? ""
 }
 
@@ -59,7 +88,14 @@ pub fn format_hashed_line(line_no: u64, line: str) -> str {
     "${line_no}:${h}|${line}"
 }
 
-pub fn format_read_window(content: str, start_line: u64, end_line: u64, max_lines: u64) -> str {
+pub fn format_read_window(
+    content: str,
+    start_line: u64,
+    end_line: u64,
+    max_lines: u64,
+    max_line_bytes: u64 = MAX_READ_LINE_BYTES,
+    max_total_bytes: u64 = MAX_READ_TOTAL_BYTES,
+) -> str {
     let (lines, _) = split_lines_exact(content)
     let total = lines.len()
     if total == 0 { return "[empty file, 0 lines]" }
@@ -73,28 +109,53 @@ pub fn format_read_window(content: str, start_line: u64, end_line: u64, max_line
         return "[end_line ${requested_end} is before start_line ${s}; total lines ${total}]"
     }
     let cap_end = if s + eff_max - 1 < requested_end { s + eff_max - 1 } else { requested_end }
-    let out = std.bytes.Bytes.with_capacity((cap_end - s + 1) * 48)
+    let body_buf = std.bytes.Bytes.with_capacity((cap_end - s + 1) * 48)
+    let actual_end = s
+    let byte_capped = for line_no in s..=cap_end {
+        let line = lines[line_no - 1]
+        let row = std.bytes.Bytes.with_capacity(if line.len() < max_line_bytes { line.len() + 16 } else { max_line_bytes + 64 })
+        row.push_u64(line_no)
+        row.push_byte(':')
+        row.push_str(line_hash(line))
+        row.push_byte('|')
+        if max_line_bytes > 0 && line.len() > max_line_bytes {
+            let cut = line.floor_char_boundary(max_line_bytes)
+            let clipped: view str = line[0..cut]
+            row.push_str(clipped.to_owned())
+            row.push_str("...[line truncated: ")
+            row.push_u64(line.len())
+            row.push_str(" bytes total]")
+        } else {
+            row.push_str(line)
+        }
+        let extra = if line_no > s { row.len() + 1 } else { row.len() }
+        if line_no > s && max_total_bytes > 0 && body_buf.len() + extra > max_total_bytes {
+            break true
+        }
+        if line_no > s { body_buf.push_byte('\n') }
+        body_buf.push_bytes(row)
+        actual_end = line_no
+    } else {
+        false
+    }
+    let out = std.bytes.Bytes.with_capacity(body_buf.len() + 128)
     out.push_str("[lines ")
     out.push_u64(s)
     out.push_byte('-')
-    out.push_u64(cap_end)
+    out.push_u64(actual_end)
     out.push_str(" of ")
     out.push_u64(total)
     out.push_str("]\n")
-    for line_no in s..=cap_end {
-        if line_no > s { out.push_byte('\n') }
-        let line = lines[line_no - 1]
-        out.push_u64(line_no)
-        out.push_byte(':')
-        out.push_str(line_hash(line))
-        out.push_byte('|')
-        out.push_str(line)
-    }
-    if cap_end < total {
+    out.push_bytes(body_buf)
+    if actual_end < total {
         out.push_str("\n[truncated: ")
-        out.push_u64(total - cap_end)
-        out.push_str(" more lines; pass start_line=")
-        out.push_u64(cap_end + 1)
+        out.push_u64(total - actual_end)
+        out.push_str(" more lines")
+        if byte_capped {
+            out.push_str(" (byte cap)")
+        }
+        out.push_str("; pass start_line=")
+        out.push_u64(actual_end + 1)
         out.push_str(" to continue]")
     }
     out.to_str() ?? ""
@@ -281,8 +342,9 @@ pub fn apply_hashline_edits(original: str, path: str, edits: Vec<HashEdit>) -> E
         }
         work = next
     }
-    let trailing_nl = if work.is_empty() { false } else { orig_trailing_nl || true }
-    let updated = join_lines_exact(work, trailing_nl)
+    let trailing_nl = if work.is_empty() { false } else { orig_trailing_nl }
+    let eol = detect_line_ending(original)
+    let updated = join_lines_exact(work, trailing_nl, eol)
     let (diff_text, added, removed) = render_unified_diff(path, orig_lines, work, 3)
     .Applied { content: updated, diff: diff_text, lines_added: added, lines_removed: removed }
 }
@@ -293,16 +355,32 @@ pub struct StrReplaceEdit {
     pub replace_all: bool = false
 }
 
+priv fn find_all_occurrences(haystack: str, needle: str) -> Vec<u64> {
+    let positions: Vec<u64> = []
+    let pos: u64 = 0
+    while pos <= haystack.len() {
+        let hit = haystack.find_from(needle, pos) catch { NotFound => break }
+        positions.push(hit)
+        pos = hit + needle.len()
+    }
+    positions
+}
+
 pub fn apply_str_replace(original: str, path: str, edit: StrReplaceEdit) -> EditOutcome {
     if edit.old_str.is_empty() {
         return .Invalid { message: "old_str must be non-empty" }
     }
-    let positions: Vec<u64> = []
-    let pos: u64 = 0
-    while pos <= original.len() {
-        let hit = original.find_from(edit.old_str, pos) catch { NotFound => break }
-        positions.push(hit)
-        pos = hit + edit.old_str.len()
+    let eol = detect_line_ending(original)
+    let target_old = edit.old_str.clone()
+    let target_new = edit.new_str.clone()
+    let positions = find_all_occurrences(original, target_old)
+    if positions.is_empty() && eol == "\r\n" && target_old.contains("\n") && !target_old.contains("\r\n") {
+        let crlf_old = convert_lf_to_crlf(target_old)
+        let crlf_positions = find_all_occurrences(original, crlf_old)
+        if !crlf_positions.is_empty() {
+            target_old = crlf_old
+            positions = crlf_positions
+        }
     }
     if positions.is_empty() {
         return .Mismatch { message: "old_str not found in ${path}", refreshed_context: "" }
@@ -313,14 +391,17 @@ pub fn apply_str_replace(original: str, path: str, edit: StrReplaceEdit) -> Edit
             refreshed_context: ""
         }
     }
-    let out = std.bytes.Bytes.with_capacity(original.len() + edit.new_str.len())
+    if eol == "\r\n" && target_new.contains("\n") && !target_new.contains("\r\n") {
+        target_new = convert_lf_to_crlf(target_new)
+    }
+    let out = std.bytes.Bytes.with_capacity(original.len() + target_new.len())
     let cursor: u64 = 0
     for i in 0..positions.len() {
         let at = positions[i]
         let pre: view str = original[cursor..at]
         out.push_str(pre.to_owned())
-        out.push_str(edit.new_str)
-        cursor = at + edit.old_str.len()
+        out.push_str(target_new)
+        cursor = at + target_old.len()
     }
     let tail: view str = original[cursor..]
     out.push_str(tail.to_owned())
@@ -466,10 +547,18 @@ pub fn render_unified_diff(path: str, old_lines: Vec<str>, new_lines: Vec<str>, 
             ci += 1
         }
         let hunk_end = if last_chg + context + 1 < ops.len() { last_chg + context + 1 } else { ops.len() }
-        let a_start = old_pos[hunk_start]
-        let b_start = new_pos[hunk_start]
-        let a_count = old_pos[hunk_end] - a_start
-        let b_count = new_pos[hunk_end] - b_start
+        let a_count = old_pos[hunk_end] - old_pos[hunk_start]
+        let b_count = new_pos[hunk_end] - new_pos[hunk_start]
+        let a_start = if a_count == 0 {
+            if old_pos[hunk_start] > 0 { old_pos[hunk_start] - 1 } else { 0 }
+        } else {
+            old_pos[hunk_start]
+        }
+        let b_start = if b_count == 0 {
+            if new_pos[hunk_start] > 0 { new_pos[hunk_start] - 1 } else { 0 }
+        } else {
+            new_pos[hunk_start]
+        }
         out.push_str("@@ -")
         out.push_u64(a_start)
         out.push_byte(',')

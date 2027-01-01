@@ -9,6 +9,10 @@ priv fn check_json_syntax(content: str) -> Option<str> {
     .None
 }
 
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
 priv fn check_blood_delimiters(content: str) -> Option<str> {
     let stack: Vec<u8> = []
     let line_no: u64 = 1
@@ -36,6 +40,95 @@ priv fn check_blood_delimiters(content: str) -> Option<str> {
         }
         if b == '/' && i + 1 < content.len() && content.byte(i + 1) == '/' {
             while i < content.len() && content.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '/' && i + 1 < content.len() && content.byte(i + 1) == '*' {
+            i += 2
+            let depth: u64 = 1
+            while i < content.len() && depth > 0 {
+                if content.byte(i) == '\n' {
+                    line_no += 1
+                    i += 1
+                } else if content.byte(i) == '/' && i + 1 < content.len() && content.byte(i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                } else if content.byte(i) == '*' && i + 1 < content.len() && content.byte(i + 1) == '/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if b == 'r' && (i == 0 || !is_ident_byte(content.byte(i - 1))) {
+            let j = i + 1
+            while j < content.len() && content.byte(j) == '#' {
+                j += 1
+            }
+            if j < content.len() && content.byte(j) == '"' {
+                let hashes = j - (i + 1)
+                i = j + 1
+                let closed = false
+                while i < content.len() {
+                    if content.byte(i) == '\n' {
+                        line_no += 1
+                        i += 1
+                    } else if content.byte(i) == '"' {
+                        let ok = true
+                        if i + hashes < content.len() {
+                            for k in 1..=hashes {
+                                if content.byte(i + k) != '#' {
+                                    ok = false
+                                    break
+                                }
+                            }
+                        } else {
+                            ok = false
+                        }
+                        if ok {
+                            i += hashes + 1
+                            closed = true
+                            break
+                        }
+                        i += 1
+                    } else {
+                        i += 1
+                    }
+                }
+                if !closed {
+                    return .Some("blood syntax error: unterminated raw string literal")
+                }
+                continue
+            }
+        }
+        if b == '"' && i + 2 < content.len() && content.byte(i + 1) == '"' && content.byte(i + 2) == '"' {
+            i += 3
+            let closed = false
+            let t_esc = false
+            while i < content.len() {
+                let tb = content.byte(i)
+                if tb == '\n' {
+                    line_no += 1
+                    t_esc = false
+                    i += 1
+                } else if t_esc {
+                    t_esc = false
+                    i += 1
+                } else if tb == '\\' {
+                    t_esc = true
+                    i += 1
+                } else if tb == '"' && i + 2 < content.len() && content.byte(i + 1) == '"' && content.byte(i + 2) == '"' {
+                    i += 3
+                    closed = true
+                    break
+                } else {
+                    i += 1
+                }
+            }
+            if !closed {
+                return .Some("blood syntax error: unterminated multiline string literal")
+            }
             continue
         }
         if b == '"' {
@@ -89,7 +182,10 @@ priv fn run_checker_cmd(program: str, args: Vec<str>) -> Option<str> needs { std
     }
     std.sys.timeout(mut cmd, SYNTAX_TIMEOUT_NS)
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => return .None
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { return .None }
+            return .None
+        }
     }
     if out.timed_out { return .None }
     match out.status {
@@ -116,7 +212,7 @@ pub fn check_file_syntax(abs_path: str, content: str) -> Option<str> needs { std
         return check_blood_delimiters(content)
     }
     if lower.ends_with(".py") {
-        return run_checker_cmd("python3", ["-m", "py_compile", abs_path.clone()])
+        return run_checker_cmd("python3", ["-c", "import ast,sys; ast.parse(open(sys.argv[1],'rb').read(), sys.argv[1])", abs_path.clone()])
     }
     if lower.ends_with(".sh") || lower.ends_with(".bash") {
         return run_checker_cmd("bash", ["-n", abs_path.clone()])

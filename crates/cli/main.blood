@@ -61,9 +61,29 @@ priv fn next_arg(args: Vec<str>, idx: u64, flag: str) -> str fails { CliError } 
 }
 
 priv fn parse_f64_flag(v: str, flag: str) -> f64 fails { CliError } {
-    std.num.parse_f64(v) catch {
+    let val = std.num.parse_f64(v) catch {
         std.Malformed { .. } => fail CliError { message: "invalid ${flag} value '${v}'" }
     }
+    if val != val || val - val != 0.0 {
+        fail CliError { message: "${flag} must be a finite number; got '${v}'" }
+    }
+    val
+}
+
+priv fn parse_effort_flag(v: str) -> f64 fails { CliError } {
+    let eff = parse_f64_flag(v, "--effort")?
+    if eff < 0.0 || eff > 1.0 {
+        fail CliError { message: "--effort must be between 0.0 and 1.0 (inclusive); got '${v}'" }
+    }
+    eff
+}
+
+priv fn parse_temp_flag(v: str) -> f64 fails { CliError } {
+    let t = parse_f64_flag(v, "--temp")?
+    if t < 0.0 {
+        fail CliError { message: "--temp must be >= 0.0; got '${v}'" }
+    }
+    t
 }
 
 priv fn parse_i64_flag(v: str, flag: str) -> i64 fails { CliError } {
@@ -110,10 +130,10 @@ priv fn parse_run_cli(args: Vec<str>) -> CliAction fails { CliError } {
             cfg.model = next_arg(args, i, a)?
             i += 2
         } else if a == "--effort" {
-            cfg.effort = parse_f64_flag(next_arg(args, i, a)?, a)?
+            cfg.effort = parse_effort_flag(next_arg(args, i, a)?)?
             i += 2
         } else if a == "--temp" {
-            cfg.temperature = parse_f64_flag(next_arg(args, i, a)?, a)?
+            cfg.temperature = parse_temp_flag(next_arg(args, i, a)?)?
             i += 2
         } else if a == "--seed" {
             cfg.seed = .Some(parse_i64_flag(next_arg(args, i, a)?, a)?)
@@ -192,10 +212,10 @@ priv fn parse_acp_cli(args: Vec<str>) -> CliAction fails { CliError } {
             cfg.model = next_arg(args, i, a)?
             i += 2
         } else if a == "--effort" {
-            cfg.effort = parse_f64_flag(next_arg(args, i, a)?, a)?
+            cfg.effort = parse_effort_flag(next_arg(args, i, a)?)?
             i += 2
         } else if a == "--temp" {
-            cfg.temperature = parse_f64_flag(next_arg(args, i, a)?, a)?
+            cfg.temperature = parse_temp_flag(next_arg(args, i, a)?)?
             i += 2
         } else if a == "--seed" {
             cfg.seed = .Some(parse_i64_flag(next_arg(args, i, a)?, a)?)
@@ -260,10 +280,10 @@ priv fn parse_web_cli(args: Vec<str>) -> CliAction fails { CliError } {
             cfg.model = next_arg(args, i, a)?
             i += 2
         } else if a == "--effort" {
-            cfg.effort = parse_f64_flag(next_arg(args, i, a)?, a)?
+            cfg.effort = parse_effort_flag(next_arg(args, i, a)?)?
             i += 2
         } else if a == "--temp" {
-            cfg.temperature = parse_f64_flag(next_arg(args, i, a)?, a)?
+            cfg.temperature = parse_temp_flag(next_arg(args, i, a)?)?
             i += 2
         } else if a == "--seed" {
             cfg.seed = .Some(parse_i64_flag(next_arg(args, i, a)?, a)?)

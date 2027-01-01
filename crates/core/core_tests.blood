@@ -1048,3 +1048,110 @@ test "sse and non-streaming parsers extract full redquill timings and default cl
     assert (re_v.get("avg_decode_tps")?.as_f64() ?? 0.0) > 20.6
     assert (re_v.get("thinking_capped_turns")?.as_u64() ?? 0) == 1
 }
+
+test "hashline preserves missing trailing newline, CRLF endings, str_replace CRLF, empty hunk headers, and read caps" {
+    let no_nl = "alpha\nbeta"
+    let h1 = line_hash("alpha")
+    let out_no_nl = apply_hashline_edits(no_nl, "n.txt", [
+        HashEdit { op: .Replace, start_line: 1, start_hash: h1, content: "ALPHA" }
+    ])
+    match out_no_nl {
+        .Applied { content, .. } => assert content == "ALPHA\nbeta"
+        _ => assert false
+    }
+
+    let crlf_src = "line1\r\nline2\r\nline3\r\n"
+    let out_crlf = apply_hashline_edits(crlf_src, "w.txt", [
+        HashEdit { op: .Replace, start_line: 2, start_hash: line_hash("line2"), content: "LINE_TWO" }
+    ])
+    match out_crlf {
+        .Applied { content, .. } => assert content == "line1\r\nLINE_TWO\r\nline3\r\n"
+        _ => assert false
+    }
+
+    let sr_crlf = apply_str_replace(crlf_src, "w.txt", StrReplaceEdit {
+        old_str: "line1\nline2"
+        new_str: "L1\nL2"
+    })
+    match sr_crlf {
+        .Applied { content, .. } => assert content == "L1\r\nL2\r\nline3\r\n"
+        _ => assert false
+    }
+
+    let (ins_diff, _, _) = render_unified_diff("new.txt", [], ["a", "b"], 3)
+    assert ins_diff.contains("@@ -0,0 +1,2 @@")
+    let (del_diff, _, _) = render_unified_diff("old.txt", ["a", "b"], [], 3)
+    assert del_diff.contains("@@ -1,2 +0,0 @@")
+
+    let long_buf = std.bytes.Bytes.with_capacity(3000)
+    for _ in 0..300 { long_buf.push_str("0123456789") }
+    let long_line = long_buf.to_str() ?? ""
+    let read_capped = format_read_window("${long_line}\nsecond\n", 1, 0, 250, 100, 300)
+    assert read_capped.contains("...[line truncated: 3000 bytes total]")
+    assert read_capped.contains("second")
+}
+
+test "guards watermark refreshes on fresh verify, tightens verification commands, allows multiline bash, and spill enforces max_bytes" {
+    let wm = TerminationWatermark.new(2)
+    assert wm.record_turn(TurnWatermarkSignal { turn: 1, edited: true, verify: .Passed, fingerprint: "fp1" }) is .Ok
+    assert wm.record_turn(TurnWatermarkSignal { turn: 2, edited: true, fingerprint: "fp2" }) is .Ok
+    assert wm.churn_turns() == 1
+    assert wm.record_turn(TurnWatermarkSignal { turn: 3, verify: .Passed, fingerprint: "fp2" }) is .Ok
+    assert wm.churn_turns() == 0
+    assert wm.verified_fingerprint() is .Some("fp2")
+    assert wm.record_turn(TurnWatermarkSignal { turn: 4, fingerprint: "fp2" }) is .Ok
+    assert wm.churn_turns() == 1
+
+    assert !is_verification_command("rm -rf tmp")
+    assert !is_verification_command("mkdir -p build")
+    assert !is_verification_command("git add .")
+    assert !is_verification_command("sed -i 's/a/b/' foo.py")
+    assert !is_verification_command("echo hi > out.txt")
+    assert !is_verification_command("pytest -q || true")
+    assert is_verification_command("pytest -q")
+    assert is_verification_command("cd sub && cargo test")
+    assert is_verification_command("blood check && blood lint && blood test")
+    assert is_verification_command("python3 -c 'import calc; assert calc.add(1, 2) == 3'")
+
+    assert !is_degenerate_noop_bash("echo \"running tests\"\npytest -q")
+    assert !is_degenerate_noop_bash("echo bg &")
+
+    let utf8_buf = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..500 { utf8_buf.push_str("αβγδε") }
+    let v = virtualize_output(utf8_buf.to_str() ?? "", ".redquill-swe/spill/u.log", 40, 80, 512)
+    assert v.spilled
+    assert v.inline_text.len() <= 512
+    let v_tiny = virtualize_output(utf8_buf.to_str() ?? "", "", 40, 80, 32)
+    assert v_tiny.spilled
+    assert v_tiny.inline_text.len() <= 32
+    assert !v_tiny.inline_text.contains("full output spilled to")
+}
+
+test "sse parser tracks wire finish, handles missing index, duplicate name, sparse slots, aborted finish, and bad utf8" {
+    let p_trunc = SseStreamParser.new()
+    let _ = p_trunc.feed_bytes("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}\n\n")?
+    assert !p_trunc.saw_wire_finish()
+    let t_trunc = p_trunc.finish()?
+    assert t_trunc.finish_reason.is_empty()
+
+    let p_abort = SseStreamParser.new()
+    let _ = p_abort.feed_bytes("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"partial\"}}]}\n\ndata: {\"broken")?
+    let t_abort = p_abort.finish_aborted()
+    assert t_abort.reasoning_content == "partial"
+
+    let p_edge = SseStreamParser.new()
+    let _ = p_edge.feed_bytes("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n")?
+    let _ = p_edge.feed_bytes("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read\",\"arguments\":\"\\\"a.py\\\"}\"}}]}}]}\n\n")?
+    let _ = p_edge.feed_bytes("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":3,\"id\":\"c3\",\"function\":{\"name\":\"outline\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")?
+    let t_edge = p_edge.finish()?
+    assert t_edge.tool_calls.len() == 2
+    assert t_edge.tool_calls[0].id == "c1"
+    assert t_edge.tool_calls[0].name == "read"
+    assert t_edge.tool_calls[0].arguments == "{\"path\":\"a.py\"}"
+    assert t_edge.tool_calls[1].id == "c3"
+    assert t_edge.tool_calls[1].name == "outline"
+
+    let p_utf8 = SseStreamParser.new()
+    let bad_bytes: Vec<u8> = [0xffu8, 0xfeu8, '\n']
+    assert (try p_utf8.feed_bytes(bad_bytes)).is_err()
+}

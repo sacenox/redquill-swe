@@ -52,11 +52,23 @@ pub fn AcpState.new(move config: AcpConfig) -> AcpState {
     }
 }
 
+const MAX_ACP_KNOWN_DIRS: u64 = 128
+
 priv fn remember_dir(mut state: AcpState, dir: str) {
     if dir.is_empty() { return }
     let norm = std.path.normalize(dir)
     for i in 0..state.known_dirs.len() {
         if state.known_dirs[i] == norm { return }
+    }
+    if state.known_dirs.len() >= MAX_ACP_KNOWN_DIRS {
+        let kept: Vec<str> = []
+        let drop_idx: u64 = if !state.config.cwd.is_empty() && state.known_dirs.len() > 1 { 1 } else { 0 }
+        for i in 0..state.known_dirs.len() {
+            if i != drop_idx {
+                kept.push(state.known_dirs[i].clone())
+            }
+        }
+        state.known_dirs = kept
     }
     state.known_dirs.push(norm)
 }
@@ -662,6 +674,7 @@ priv struct ActiveToolSlot {
     acp_id: str
     name: str
     arguments: str
+    raw_path: str
     path: str
     line: Option<u64>
     start_claimed: bool
@@ -724,7 +737,8 @@ priv fn alloc_unique_tool_call_id(mut tracker: AcpEventTracker, raw_id: str) -> 
     }
 }
 
-priv fn claim_start_slot(mut tracker: AcpEventTracker, raw_id: str, name: str, arguments: str) -> Option<str> {
+priv fn claim_start_slot(mut tracker: AcpEventTracker, raw_id: str, name: str, arguments: str) -> Option<(str, str, Option<u64>)> {
+    let idx_opt: Option<u64> = .None
     for i in 0..tracker.active_slots.len() {
         let ok = !tracker.active_slots[i].start_claimed
             && !tracker.denied_acp_ids.contains(tracker.active_slots[i].acp_id)
@@ -732,33 +746,45 @@ priv fn claim_start_slot(mut tracker: AcpEventTracker, raw_id: str, name: str, a
             && tracker.active_slots[i].name == name
             && tracker.active_slots[i].arguments == arguments
         if ok {
-            let aid = tracker.active_slots[i].acp_id.clone()
-            tracker.active_slots[i].start_claimed = true
-            return .Some(aid)
+            idx_opt = .Some(i)
+            break
         }
     }
-    for i in 0..tracker.active_slots.len() {
-        let ok = !tracker.active_slots[i].start_claimed
-            && !tracker.denied_acp_ids.contains(tracker.active_slots[i].acp_id)
-            && tracker.active_slots[i].raw_id == raw_id
-            && tracker.active_slots[i].name == name
-        if ok {
-            let aid = tracker.active_slots[i].acp_id.clone()
-            tracker.active_slots[i].start_claimed = true
-            return .Some(aid)
+    if idx_opt.is_none() {
+        for i in 0..tracker.active_slots.len() {
+            let ok = !tracker.active_slots[i].start_claimed
+                && !tracker.denied_acp_ids.contains(tracker.active_slots[i].acp_id)
+                && tracker.active_slots[i].raw_id == raw_id
+                && tracker.active_slots[i].name == name
+            if ok {
+                idx_opt = .Some(i)
+                break
+            }
         }
     }
-    for i in 0..tracker.active_slots.len() {
-        let ok = !tracker.active_slots[i].start_claimed
-            && !tracker.denied_acp_ids.contains(tracker.active_slots[i].acp_id)
-            && tracker.active_slots[i].raw_id == raw_id
-        if ok {
-            let aid = tracker.active_slots[i].acp_id.clone()
-            tracker.active_slots[i].start_claimed = true
-            return .Some(aid)
+    if idx_opt.is_none() {
+        for i in 0..tracker.active_slots.len() {
+            let ok = !tracker.active_slots[i].start_claimed
+                && !tracker.denied_acp_ids.contains(tracker.active_slots[i].acp_id)
+                && tracker.active_slots[i].raw_id == raw_id
+            if ok {
+                idx_opt = .Some(i)
+                break
+            }
         }
     }
-    .None
+    let .Some(i) = idx_opt else { return .None }
+    tracker.active_slots[i].start_claimed = true
+    if !tracker.active_slots[i].raw_path.is_empty() && !tracker.cwd.is_empty() {
+        let fresh_path = redquill_swe_tools.resolve_path(tracker.cwd, tracker.active_slots[i].raw_path)
+        tracker.active_slots[i].path = fresh_path.clone()
+        tracker.tool_paths.insert(tracker.active_slots[i].acp_id.clone(), fresh_path)
+    }
+    .Some((
+        tracker.active_slots[i].acp_id.clone(),
+        tracker.active_slots[i].path.clone(),
+        tracker.active_slots[i].line,
+    ))
 }
 
 priv fn claim_result_slot(mut tracker: AcpEventTracker, raw_id: str) -> Option<(str, str, Option<u64>)> {
@@ -784,7 +810,7 @@ priv fn update_cwd_from_bash_output(mut tracker: AcpEventTracker, output: str) {
     let idx = head.find(marker) catch { NotFound => return }
     let after_v: view str = head[idx + marker.len()..]
     let after = after_v.to_owned()
-    let end = after.find(" ") catch {
+    let end = after.find(" elapsed_ms=") catch {
         NotFound => after.find("]") catch { NotFound => after.len() }
     }
     if end == 0 { return }
@@ -960,13 +986,15 @@ pub fn encode_acp_event_update(
         }
         .ToolCall { id, name, arguments, .. } => {
             let acp_id = alloc_unique_tool_call_id(mut tracker, id)
-            let resolved = match acp_tool_path(arguments) {
-                .Some(p) => if !tracker.cwd.is_empty() {
-                    redquill_swe_tools.resolve_path(tracker.cwd, p)
+            let raw_p = acp_tool_path(arguments) ?? ""
+            let resolved = if !raw_p.is_empty() {
+                if !tracker.cwd.is_empty() {
+                    redquill_swe_tools.resolve_path(tracker.cwd, raw_p)
                 } else {
-                    p
+                    raw_p.clone()
                 }
-                .None => ""
+            } else {
+                ""
             }
             let line = acp_tool_line(name, arguments)
             if !resolved.is_empty() {
@@ -977,6 +1005,7 @@ pub fn encode_acp_event_update(
                 acp_id: acp_id.clone()
                 name: name.clone()
                 arguments: arguments.clone()
+                raw_path: raw_p
                 path: resolved.clone()
                 line
                 start_claimed: false
@@ -995,10 +1024,15 @@ pub fn encode_acp_event_update(
             return .Some(encode_rpc_notification("session/update", params))
         }
         .ToolStart { id, name, arguments, .. } => {
-            let acp_id = claim_start_slot(mut tracker, id, name, arguments) ?? id.clone()
+            let (acp_id, start_path, start_line): (str, str, Option<u64>) = match claim_start_slot(mut tracker, id, name, arguments) {
+                .Some(triple) => triple
+                .None => (id.clone(), "", .None)
+            }
             u.push_str("{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":")
             std.json.push_str(mut u, acp_id)
-            u.push_str(",\"status\":\"in_progress\"}")
+            u.push_str(",\"status\":\"in_progress\"")
+            push_locations_json(mut u, start_path, start_line)
+            u.push_byte('}')
         }
         .ToolResult { id, name, is_error, output, spill_path, file_diff, .. } => {
             if name == "bash" {
@@ -1291,9 +1325,21 @@ pub fn encode_prompt_result(
     out.to_str() ?? "{}"
 }
 
-priv fn make_acp_session_id(seq: u64) -> str needs { std.sys.Clock } {
-    let ts = std.sys.Clock.now() / 1_000_000u64
-    "sess_${ts}_${seq}"
+priv fn make_acp_session_id(mut state: AcpState, cwd: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let wall_ns = std.sys.Clock.wall().ns
+    let wall_ms: u64 = if wall_ns > 0 { (wall_ns / 1_000_000i64).to_u64() } else { 0u64 }
+    let mono = std.sys.Clock.now()
+    let pid = std.sys.Process.pid()
+    loop {
+        let seq = state.next_session_seq
+        state.next_session_seq += 1
+        let hex = redquill_swe_core.fnv1a_hex("${wall_ms}:${mono}:${pid}:${seq}")
+        let hv: view str = hex[0..8]
+        let cand = "sess_${wall_ms}_${seq}_${hv.to_owned()}"
+        if !state.sessions.contains(cand) && !acp_session_file_exists(cwd, cand) {
+            return cand
+        }
+    }
 }
 
 priv fn encode_session_info_update(title: str, updated_at: str) -> str {
@@ -1322,6 +1368,7 @@ priv struct PendingPermSlot {
     acp_id: str
     name: str
     arguments: str
+    raw_path: str
     path: str
     line: Option<u64>
     claimed: bool
@@ -1404,6 +1451,7 @@ priv fn run_acp_prompt(
     let replay = entry.replay
     let seen_ids = entry.seen_tool_call_ids
     let tool_seq = entry.tool_call_seq
+    let prompt_seq = entry.prompt_seq + 1
     let title_user_set = entry.title_user_set
     let updated_at = entry.updated_at
     if !title_user_set && sess.title == "New session" {
@@ -1428,24 +1476,30 @@ priv fn run_acp_prompt(
     )
     let perm_slots: std.sync.Shared<std.sync.Mutex<Vec<PendingPermSlot>>> = std.sync.Shared.new_mutex([])
     let denied_ids: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    let live_cwd: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex(sess.tool_ctx.cwd.clone())
     defer std.sync.Shared.release_mutex(move perm_slots)
     defer std.sync.Shared.release_mutex(move denied_ids)
+    defer std.sync.Shared.release_mutex(move live_cwd)
     let max_ctx = sess.max_ctx
     let guards_seen: Vec<str> = []
-    let sink = TraceSink.new(sess.cwd, sid)
+    let trace_run_id = "${sid}_p${prompt_seq}"
+    let sink = TraceSink.new(sess.cwd, trace_run_id)
     let metrics = sess.run_prompt(
         prompt_text,
         images,
         { => is_cancelled(sid) },
         { _, tc =>
+            let cur_cwd = live_cwd.with_mutex { mut c => c.clone() }
             let (mapped_id, perm_path, perm_line): (str, str, Option<u64>) = perm_slots.with_mutex { mut slots =>
                 let found_id = tc.id.clone()
+                let found_raw = ""
                 let found_path = ""
                 let found_line: Option<u64> = .None
                 let matched = for i in 0..slots.len() {
                     if !slots[i].claimed && slots[i].raw_id == tc.id && slots[i].name == tc.name && slots[i].arguments == tc.arguments {
                         slots[i].claimed = true
                         found_id = slots[i].acp_id.clone()
+                        found_raw = slots[i].raw_path.clone()
                         found_path = slots[i].path.clone()
                         found_line = slots[i].line
                         break true
@@ -1458,13 +1512,19 @@ priv fn run_acp_prompt(
                         if !slots[i].claimed && slots[i].raw_id == tc.id && slots[i].name == tc.name {
                             slots[i].claimed = true
                             found_id = slots[i].acp_id.clone()
+                            found_raw = slots[i].raw_path.clone()
                             found_path = slots[i].path.clone()
                             found_line = slots[i].line
                             break
                         }
                     }
                 }
-                (found_id, found_path, found_line)
+                let eff_path = if !found_raw.is_empty() && !cur_cwd.is_empty() {
+                    redquill_swe_tools.resolve_path(cur_cwd, found_raw)
+                } else {
+                    found_path
+                }
+                (found_id, eff_path, found_line)
             }
             let perm_tc = redquill_swe_core.ToolCallData {
                 id: mapped_id.clone()
@@ -1514,6 +1574,10 @@ priv fn run_acp_prompt(
         if encode_acp_event_update(sid, max_ctx, guards_seen, ev, mut tracker) is .Some(notif) {
             send_line(notif)
         }
+        if ev is .ToolResult { name, .. } && name == "bash" {
+            let next_cwd = tracker.cwd.clone()
+            live_cwd.with_mutex { mut c => c = next_cwd }
+        }
         if ev is .ToolCall { id, name, arguments, .. } {
             if !redquill_swe_tools.is_read_only_tool(name) && !tracker.active_slots.is_empty() {
                 let slot = tracker.active_slots[tracker.active_slots.len() - 1]
@@ -1523,6 +1587,7 @@ priv fn run_acp_prompt(
                         acp_id: slot.acp_id.clone()
                         name: name.clone()
                         arguments: arguments.clone()
+                        raw_path: slot.raw_path.clone()
                         path: slot.path.clone()
                         line: slot.line
                         claimed: false
@@ -1536,7 +1601,9 @@ priv fn run_acp_prompt(
     if tracker.last_context_tokens > 0 {
         sess.last_context_tokens = tracker.last_context_tokens
     }
-    sink.flush(metrics) catch {
+    let trace_metrics = clone_run_metrics(metrics)
+    trace_metrics.run_id = trace_run_id
+    sink.flush(trace_metrics) catch {
         TraceError { message } => std.sys.Stdio.eprintln("acp trace persistence error: ${message}")
     }
     let next_entry = AcpSessionEntry {
@@ -1545,10 +1612,13 @@ priv fn run_acp_prompt(
         replay
         seen_tool_call_ids: tracker.seen_tool_call_ids
         tool_call_seq: tracker.tool_call_seq
+        prompt_seq
         title_user_set
         updated_at
     }
-    save_acp_session(next_entry)
+    if save_acp_session(next_entry) is .Err(save_err) {
+        return (next_entry, .Err(save_err))
+    }
     if metrics.outcome is .Error {
         let msg = if metrics.final_text.is_empty() { "internal error during prompt execution" } else { metrics.final_text.clone() }
         return (next_entry, .Err(msg))
@@ -1826,8 +1896,7 @@ pub fn handle_acp_message(
                 if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32602, msg)) }
                 return
             }
-            let sid = make_acp_session_id(state.next_session_seq)
-            state.next_session_seq += 1
+            let sid = make_acp_session_id(mut state, cwd)
             let cfg = redquill_swe_core.RunConfig {
                 task: ""
                 base_url: state.config.base_url.clone()
@@ -1846,7 +1915,6 @@ pub fn handle_acp_message(
                 cwd
             }
             let sess = AgentSession.new(sid, cfg)
-            remember_dir(mut state, sess.cwd)
             let res_json = encode_new_session_result(sid, sess)
             let entry = AcpSessionEntry {
                 session: sess
@@ -1854,10 +1922,15 @@ pub fn handle_acp_message(
                 replay: []
                 seen_tool_call_ids: Map.new()
                 tool_call_seq: 0
+                prompt_seq: 0
                 title_user_set: false
                 updated_at: acp_now_iso8601()
             }
-            save_acp_session(entry)
+            if save_acp_session(entry) is .Err(msg) {
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32603, msg)) }
+                return
+            }
+            remember_dir(mut state, entry.session.cwd)
             state.sessions.insert(sid, move entry)
             if id_opt is .Some(id) {
                 send_line(encode_rpc_result(id, res_json))
@@ -1936,6 +2009,7 @@ pub fn handle_acp_message(
                 return
             }
             remember_dir(mut state, cwd)
+            let was_in_mem = state.sessions.contains(sid)
             let entry_opt: Option<AcpSessionEntry> = match state.sessions.remove(sid) {
                 .Some(e) => .Some(e)
                 .None => find_persisted_session(state, sid, .Some(cwd.clone()))
@@ -1946,10 +2020,21 @@ pub fn handle_acp_message(
                 }
                 return
             }
+            let old_cwd = entry.session.cwd.clone()
             let norm_new = canonical_dir(cwd)
-            if canonical_dir(entry.session.cwd) != norm_new {
+            if canonical_dir(old_cwd) != norm_new {
                 entry.session.set_cwd(norm_new)
-                save_acp_session(entry)
+                if save_acp_session(entry) is .Err(msg) {
+                    entry.session.set_cwd(old_cwd)
+                    if was_in_mem {
+                        state.sessions.insert(sid, move entry)
+                    }
+                    if id_opt is .Some(id) {
+                        send_line(encode_rpc_error(id, -32603, msg))
+                    }
+                    return
+                }
+                delete_acp_session_file(old_cwd, sid)
             }
             remember_dir(mut state, entry.session.cwd)
             if method == "session/load" {
@@ -1994,14 +2079,22 @@ pub fn handle_acp_message(
                 if id_opt is .Some(id) { send_line(encode_unknown_session_error(id, sid)) }
                 return
             }
+            let prev_mode = entry.session.edit_mode
+            let prev_ts = entry.updated_at.clone()
             entry.session.set_edit_mode(mode)
             entry.updated_at = acp_now_iso8601()
+            if save_acp_session(entry) is .Err(msg) {
+                entry.session.set_edit_mode(prev_mode)
+                entry.updated_at = prev_ts
+                state.sessions.insert(sid, move entry)
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32603, msg)) }
+                return
+            }
             let upd = "{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"${mode.as_str()}\"}"
             send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, upd)))
             let opts = encode_config_options(entry.session.model, entry.session.effort, entry.session.edit_mode)
             let cfg_upd = "{\"sessionUpdate\":\"config_option_update\",\"configOptions\":${opts}}"
             send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, cfg_upd)))
-            save_acp_session(entry)
             state.sessions.insert(sid, move entry)
             if id_opt is .Some(id) { send_line(encode_rpc_result(id, "{}")) }
         }
@@ -2054,6 +2147,10 @@ pub fn handle_acp_message(
                 if id_opt is .Some(id) { send_line(encode_unknown_session_error(id, sid)) }
                 return
             }
+            let prev_model = entry.session.model.clone()
+            let prev_effort = entry.session.effort
+            let prev_mode = entry.session.edit_mode
+            let prev_ts = entry.updated_at.clone()
             let mode_changed = false
             if config_id == "model" {
                 let model_raw = val.as_str() ?? ""
@@ -2086,6 +2183,15 @@ pub fn handle_acp_message(
                 return
             }
             entry.updated_at = acp_now_iso8601()
+            if save_acp_session(entry) is .Err(msg) {
+                entry.session.set_model(prev_model)
+                entry.session.set_effort(prev_effort)
+                entry.session.set_edit_mode(prev_mode)
+                entry.updated_at = prev_ts
+                state.sessions.insert(sid, move entry)
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32603, msg)) }
+                return
+            }
             if mode_changed {
                 let m_upd = "{\"sessionUpdate\":\"current_mode_update\",\"currentModeId\":\"${entry.session.edit_mode.as_str()}\"}"
                 send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, m_upd)))
@@ -2093,7 +2199,6 @@ pub fn handle_acp_message(
             let opts = encode_config_options(entry.session.model, entry.session.effort, entry.session.edit_mode)
             let upd = "{\"sessionUpdate\":\"config_option_update\",\"configOptions\":${opts}}"
             send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, upd)))
-            save_acp_session(entry)
             state.sessions.insert(sid, move entry)
             if id_opt is .Some(id) {
                 send_line(encode_rpc_result(id, "{\"configOptions\":${opts}}"))
@@ -2136,10 +2241,22 @@ pub fn handle_acp_message(
                 if id_opt is .Some(id) { send_line(encode_unknown_session_error(id, sid)) }
                 return
             }
+            let prev_title = entry.session.title.clone()
+            let prev_user_set = entry.title_user_set
+            let prev_ts = entry.updated_at.clone()
             entry.session.title = title.clone()
             entry.title_user_set = true
             entry.updated_at = acp_now_iso8601()
-            save_acp_session(entry)
+            if save_acp_session(entry) is .Err(msg) {
+                if was_active {
+                    entry.session.title = prev_title
+                    entry.title_user_set = prev_user_set
+                    entry.updated_at = prev_ts
+                    state.sessions.insert(sid, move entry)
+                }
+                if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32603, msg)) }
+                return
+            }
             if was_active {
                 let upd = encode_session_info_update(title, entry.updated_at)
                 send_line(encode_rpc_notification("session/update", encode_session_update_params(sid, upd)))
@@ -2187,8 +2304,13 @@ pub fn handle_acp_message(
             }
             mark_cancel(sid)
             if state.sessions.remove(sid) is .Some(entry) {
-                save_acp_session(entry)
+                if save_acp_session(entry) is .Err(msg) {
+                    state.sessions.insert(sid, move entry)
+                    if id_opt is .Some(id) { send_line(encode_rpc_error(id, -32603, msg)) }
+                    return
+                }
             }
+            clear_cancel(sid)
             if id_opt is .Some(id) { send_line(encode_rpc_result(id, "{}")) }
         }
         "session/prompt" => {
@@ -2255,11 +2377,27 @@ priv struct PendingCancelReq {
     seq: u64
 }
 
+const MAX_CANCEL_SEQ_ENTRIES: u64 = 512
+
 priv struct CancelTracker {
     cancel_seq: Map<str, u64>
     active_prompt_sid: str
     active_prompt_id: Option<RpcId>
+    waiting_for_perm: bool
     cancelled_requests: Vec<PendingCancelReq>
+}
+
+priv fn insert_bounded_cancel_seq(mut ct: CancelTracker, sid: str, seq: u64) {
+    if !ct.cancel_seq.contains(sid) && ct.cancel_seq.len() >= MAX_CANCEL_SEQ_ENTRIES {
+        let keys = ct.cancel_seq.keys()
+        for i in 0..keys.len() {
+            if keys[i] != ct.active_prompt_sid {
+                let _ = ct.cancel_seq.remove(keys[i])
+                break
+            }
+        }
+    }
+    ct.cancel_seq.insert(sid.clone(), seq)
 }
 
 priv fn write_acp_stdout_line(out_lock: std.sync.Shared<std.sync.Mutex<u64>>, line: str) needs { std.sys.Stdio } {
@@ -2277,6 +2415,7 @@ pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.
         cancel_seq: Map.new()
         active_prompt_sid: ""
         active_prompt_id: .None
+        waiting_for_perm: false
         cancelled_requests: []
     })
     let out_lock: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
@@ -2321,28 +2460,32 @@ pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.
                     if is_rpc_response_message(root) {
                         let _ = reader_perm_sink.send(trimmed)
                     } else if json_str_field(root, "jsonrpc") is .Some("2.0") && root.get_view("id").is_none() && json_str_field(root, "method") is .Some("session/cancel") {
-                        let cancel_sid = ""
+                        let notify_sid = ""
                         if root.get_view("params") is .Some(p) && p.is_object() {
                             if json_str_field(p, "sessionId") is .Some(sid) && !sid.is_empty() {
-                                cancel_sid = sid.clone()
                                 reader_cancel.with_mutex { mut ct =>
-                                    ct.cancel_seq.insert(sid, cur_seq)
+                                    insert_bounded_cancel_seq(mut ct, sid, cur_seq)
+                                    if ct.waiting_for_perm && ct.active_prompt_sid == sid {
+                                        notify_sid = sid
+                                    }
                                 }
                             }
                         }
-                        if !cancel_sid.is_empty() {
-                            let _ = reader_perm_sink.send("__cancel__:${cancel_sid}")
+                        if !notify_sid.is_empty() {
+                            let _ = reader_perm_sink.send("__cancel__:${notify_sid}")
                         }
                     } else if json_str_field(root, "jsonrpc") is .Some("2.0") && root.get_view("id").is_none() && json_str_field(root, "method") is .Some("$/cancel_request") {
-                        let matched_sid = ""
+                        let notify_sid = ""
                         if root.get_view("params") is .Some(p) && p.is_object() {
                             if p.get_view("requestId") is .Some(rv) {
                                 if parse_rpc_id_value(rv) is .Some(target_id) {
                                     reader_cancel.with_mutex { mut ct =>
                                         if ct.active_prompt_id is .Some(active_id) && rpc_id_eq(active_id, target_id) && !ct.active_prompt_sid.is_empty() {
                                             let active_sid = ct.active_prompt_sid.clone()
-                                            ct.cancel_seq.insert(active_sid.clone(), cur_seq)
-                                            matched_sid = active_sid
+                                            insert_bounded_cancel_seq(mut ct, active_sid, cur_seq)
+                                            if ct.waiting_for_perm {
+                                                notify_sid = active_sid
+                                            }
                                         } else {
                                             if ct.cancelled_requests.len() >= 256 {
                                                 let trimmed_reqs: Vec<PendingCancelReq> = []
@@ -2363,22 +2506,24 @@ pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.
                                 }
                             }
                         }
-                        if !matched_sid.is_empty() {
-                            let _ = reader_perm_sink.send("__cancel__:${matched_sid}")
+                        if !notify_sid.is_empty() {
+                            let _ = reader_perm_sink.send("__cancel__:${notify_sid}")
                         }
                     } else {
                         if json_str_field(root, "jsonrpc") is .Some("2.0") && json_str_field(root, "method") is .Some("session/close") {
-                            let close_sid = ""
+                            let notify_sid = ""
                             if root.get_view("params") is .Some(p) && p.is_object() {
                                 if json_str_field(p, "sessionId") is .Some(sid) && !sid.is_empty() {
-                                    close_sid = sid.clone()
                                     reader_cancel.with_mutex { mut ct =>
-                                        ct.cancel_seq.insert(sid, cur_seq)
+                                        insert_bounded_cancel_seq(mut ct, sid, cur_seq)
+                                        if ct.waiting_for_perm && ct.active_prompt_sid == sid {
+                                            notify_sid = sid
+                                        }
                                     }
                                 }
                             }
-                            if !close_sid.is_empty() {
-                                let _ = reader_perm_sink.send("__cancel__:${close_sid}")
+                            if !notify_sid.is_empty() {
+                                let _ = reader_perm_sink.send("__cancel__:${notify_sid}")
                             }
                         }
                         let _ = reader_req_sink.send(QueuedRpc { seq: cur_seq, line: trimmed })
@@ -2443,19 +2588,33 @@ pub fn run_acp_server(move cfg: AcpConfig) -> u8 needs { std.sys.Clock, std.sys.
                         (ct.cancel_seq.lookup(sid) ?? 0) > prompt_seq
                     }
                 },
-                { _ => () },
+                { sid =>
+                    cancel_state.with_mutex { mut ct =>
+                        if ct.active_prompt_sid != sid {
+                            let _ = ct.cancel_seq.remove(sid)
+                        }
+                    }
+                },
                 { sid =>
                     cancel_state.with_mutex { mut ct =>
                         let prev = ct.cancel_seq.lookup(sid) ?? 0
                         let next_v = if prev > prompt_seq { prev } else { prompt_seq + 1 }
-                        ct.cancel_seq.insert(sid.clone(), next_v)
+                        insert_bounded_cancel_seq(mut ct, sid, next_v)
                     }
                 },
                 { sid, tc, perm_path, perm_line =>
                     let already_cancelled = cancel_state.with_mutex { mut ct =>
-                        (ct.cancel_seq.lookup(sid) ?? 0) > prompt_seq
+                        if (ct.cancel_seq.lookup(sid) ?? 0) > prompt_seq {
+                            true
+                        } else {
+                            ct.waiting_for_perm = true
+                            false
+                        }
                     }
                     if already_cancelled { return .Cancelled }
+                    defer cancel_state.with_mutex { mut ct =>
+                        ct.waiting_for_perm = false
+                    }
                     let req_id = next_req_id
                     next_req_id += 1
                     write_acp_stdout_line(out_lock, encode_permission_request(req_id, sid, tc, perm_path, perm_line))

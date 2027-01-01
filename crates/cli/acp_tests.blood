@@ -1346,7 +1346,8 @@ test "acp cancellation on permission returns cancelled stopReason and preserves 
                         } else {
                             send_mock_http_json(cfd, 500u16, "Internal Server Error", "upstream exploded")
                             std.sys.Net.close_quiet(move cfd)
-                            break
+                            if chat_n >= 6 { break }
+                            continue
                         }
                     } else {
                         send_mock_http_json(cfd, 404u16, "Not Found", "not found")
@@ -1861,5 +1862,147 @@ test "acp redquill SSE timings stay strictly inside _meta without leaking top-le
         assert (res_meta.get("total_decode_ms")?.as_f64() ?? 0.0) > 6210.39
         assert (res_meta.get("avg_decode_tps")?.as_f64() ?? 0.0) > 20.60
         assert (res_meta.get("thinking_capped_turns")?.as_u64() ?? 0) == 1
+    }
+}
+
+test "acp migrates cwd without stale duplicate, propagates save errors, validates store filenames, handles spaces in cwd, and isolates multi-prompt traces" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp1 = std.r#test.TempDir.with_prefix("rqswe_acp_mig1")?
+        defer std.r#test.TempDir.close_quiet(move tmp1)
+        let tmp2 = std.r#test.TempDir.with_prefix("rqswe_acp_mig2")?
+        defer std.r#test.TempDir.close_quiet(move tmp2)
+        let tmp_ro = std.r#test.TempDir.with_prefix("rqswe_acp_ro")?
+        defer std.r#test.TempDir.close_quiet(move tmp_ro)
+
+        let spaced_sub = std.path.join(tmp1.path(), "dir with spaces")
+        std.sys.Fs.make_dir_all(spaced_sub)?
+        let tracker = AcpEventTracker.new(tmp1.path(), 0)
+        update_cwd_from_bash_output(mut tracker, "[exit_code=0 cwd=dir with spaces elapsed_ms=12]\nok")
+        assert tracker.cwd == spaced_sub
+
+        let state = AcpState.new(move AcpConfig { cwd: tmp1.path(), auto_approve: true })
+        init_acp_state(mut state)
+        let sent: Vec<str> = []
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp1.path()}\",\"mcpServers\":[]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        let sid = std.json.Value.parse(sent[0])?.get("result")?.get("sessionId")?.as_str() ?? ""
+        let old_file = std.path.join(tmp1.path(), ".redquill-swe/acp-sessions/${sid}.json")
+        let new_file = std.path.join(tmp2.path(), ".redquill-swe/acp-sessions/${sid}.json")
+        assert std.sys.Fs.exists(old_file)?
+
+        std.sys.write_text(
+            std.path.join(tmp1.path(), ".redquill-swe/acp-sessions/spoofed.json"),
+            "{\"sessionId\":\"different_id\",\"cwd\":\"${tmp1.path()}\",\"title\":\"Spoof\"}",
+        )?
+        let listed = list_acp_sessions_in_dir(tmp1.path())
+        for i in 0..listed.len() {
+            assert listed[i].session_id != "different_id"
+        }
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":\"${sid}\",\"cwd\":\"${tmp2.path()}\",\"mcpServers\":[]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        assert !(std.sys.Fs.exists(old_file)?)
+        assert std.sys.Fs.exists(new_file)?
+
+        std.sys.write_text(std.path.join(tmp_ro.path(), ".redquill-swe"), "blocking file")?
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp_ro.path()}\",\"mcpServers\":[]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        assert sent.len() == 1
+        assert sent[0].contains("-32603")
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let st2 = AcpState.new(move AcpConfig { base_url, cwd: tmp2.path(), auto_approve: true })
+        init_acp_state(mut st2)
+        sent.clear()
+        handle_acp_message(
+            mut st2,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/new\",\"params\":{\"cwd\":\"${tmp2.path()}\",\"mcpServers\":[]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        let sid2 = std.json.Value.parse(sent[0])?.get("result")?.get("sessionId")?.as_str() ?? ""
+
+        scope {
+            let srv = fork {
+                let n: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, _)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    } else if head.path == "/v1/chat/completions" {
+                        n += 1
+                        send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("reply ${n}", 100))
+                        std.sys.Net.close_quiet(move cfd)
+                        if n >= 2 { break }
+                        continue
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            handle_acp_message(
+                mut st2,
+                "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid2}\",\"prompt\":[{\"type\":\"text\",\"text\":\"first prompt\"}]}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, _, _, _ => .AllowOnce },
+                { _ => () },
+            )
+            handle_acp_message(
+                mut st2,
+                "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid2}\",\"prompt\":[{\"type\":\"text\",\"text\":\"second prompt\"}]}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, _, _, _ => .AllowOnce },
+                { _ => () },
+            )
+            std.tasks.Task.join_ok(move srv)
+        }
+
+        assert std.sys.Fs.exists(std.path.join(tmp2.path(), ".redquill-swe/traces/${sid2}_p1.jsonl"))?
+        assert std.sys.Fs.exists(std.path.join(tmp2.path(), ".redquill-swe/traces/${sid2}_p2.jsonl"))?
+        let db = bsqlite.Database.open(std.path.join(tmp2.path(), ".redquill-swe/traces/traces.db"))?
+        defer db.close()
+        let runs_rows = db.query("SELECT run_id FROM runs WHERE run_id LIKE '${sid2}_p%'")?
+        assert runs_rows.len() == 2
     }
 }

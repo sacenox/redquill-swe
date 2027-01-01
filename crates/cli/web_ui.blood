@@ -1,12 +1,8 @@
 namespace redquill_swe
 
-pub fn web_index_html() -> str {
-    r###"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>redquill-swe</title>
+pub fn web_index_html(csrf_token: str = "") -> str {
+    let head = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"redquill-token\" content=\"${csrf_token}\">\n"
+    let tail = r###"<title>redquill-swe</title>
 <script>
 (function(){
   try {
@@ -979,6 +975,7 @@ select.cfg-select:disabled {
       }
     }
     var locked = Boolean(s.prefix_locked || s.active || state.streaming);
+    var busy = Boolean(s.active || state.streaming);
     el.effortSelect.disabled = locked;
     el.effortLockTag.classList.toggle('hidden', !s.prefix_locked);
     el.modeLockTag.classList.toggle('hidden', !s.prefix_locked);
@@ -986,6 +983,8 @@ select.cfg-select:disabled {
     el.modeStrReplace.disabled = locked;
     el.modeHashline.classList.toggle('selected', s.edit_mode === 'hashline');
     el.modeStrReplace.classList.toggle('selected', s.edit_mode === 'str_replace');
+    el.sendBtn.disabled = busy;
+    el.attachBtn.disabled = busy;
   }
 
   function renderSessionsList() {
@@ -1435,6 +1434,22 @@ select.cfg-select:disabled {
     if (state.currentSession) updateConfigPanel(state.currentSession);
   }
 
+  function getCsrfToken() {
+    var m = document.querySelector('meta[name="redquill-token"]');
+    return m ? (m.getAttribute('content') || '') : '';
+  }
+
+  function apiHeaders(extra) {
+    var h = { 'X-Redquill-Token': getCsrfToken() };
+    if (extra) {
+      var keys = Object.keys(extra);
+      for (var i = 0; i < keys.length; i++) {
+        h[keys[i]] = extra[keys[i]];
+      }
+    }
+    return h;
+  }
+
   function fetchJson(url, opts) {
     return fetch(url, opts).then(function(r) {
       if (!r.ok) {
@@ -1493,7 +1508,7 @@ select.cfg-select:disabled {
     };
     return fetchJson('/api/sessions', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload)
     }).then(function(sess) {
       return loadSessions().then(function() {
@@ -1506,7 +1521,7 @@ select.cfg-select:disabled {
     if (!state.currentId || !state.currentSession || state.currentSession.prefix_locked) return;
     fetchJson('/api/sessions/' + encodeURIComponent(state.currentId), {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(patch)
     }).then(function(sess) {
       state.currentSession = sess;
@@ -1518,17 +1533,12 @@ select.cfg-select:disabled {
   }
 
   function sendPrompt() {
-    if (state.streaming) return;
+    if (state.streaming || (state.currentSession && state.currentSession.active)) return;
     var text = el.promptInput.value.trim();
     var pending = state.pendingImages.slice();
     if (!text && pending.length === 0) return;
     var ensure = state.currentId ? Promise.resolve() : createSession();
     ensure.then(function() {
-      el.promptInput.value = '';
-      state.pendingImages = [];
-      renderImageStrip();
-      appendUserMessage(text, pending);
-      el.transcriptWrap.scrollTop = el.transcriptWrap.scrollHeight;
       setStreaming(true);
       state.abortCtrl = new AbortController();
       var payload = { prompt: text };
@@ -1539,7 +1549,7 @@ select.cfg-select:disabled {
       }
       return fetch('/api/sessions/' + encodeURIComponent(state.currentId) + '/prompt', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
+        headers: apiHeaders({ 'Content-Type': 'application/json', 'Accept': 'text/event-stream' }),
         body: JSON.stringify(payload),
         signal: state.abortCtrl.signal
       });
@@ -1547,6 +1557,11 @@ select.cfg-select:disabled {
       if (!resp.ok) {
         return resp.text().then(function(t) { throw new Error(t || ('HTTP ' + resp.status)); });
       }
+      el.promptInput.value = '';
+      state.pendingImages = [];
+      renderImageStrip();
+      appendUserMessage(text, pending);
+      el.transcriptWrap.scrollTop = el.transcriptWrap.scrollHeight;
       var reader = resp.body.getReader();
       var decoder = new TextDecoder();
       var buf = '';
@@ -1584,18 +1599,23 @@ select.cfg-select:disabled {
       setStreaming(false);
       loadSessions();
       if (state.currentId) {
-        fetchJson('/api/sessions/' + encodeURIComponent(state.currentId)).then(function(data) {
-          state.currentSession = data.session;
-          updateTelemetry(data.session);
-          updateConfigPanel(data.session);
-        }).catch(function() {});
+        selectSession(state.currentId).catch(function() {});
       }
     });
   }
 
   function cancelTurn() {
     if (!state.currentId || !state.streaming) return;
-    fetch('/api/sessions/' + encodeURIComponent(state.currentId) + '/cancel', { method: 'POST' }).catch(function() {});
+    var sid = state.currentId;
+    fetch('/api/sessions/' + encodeURIComponent(sid) + '/cancel', {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: '{}'
+    }).then(function() {
+      if (state.currentId === sid && !state.streaming) {
+        return selectSession(sid);
+      }
+    }).catch(function() {});
     if (state.abortCtrl) state.abortCtrl.abort();
   }
 
@@ -1703,4 +1723,5 @@ select.cfg-select:disabled {
 </body>
 </html>
 "###
+    "${head}${tail}"
 }

@@ -148,3 +148,93 @@ test "execute_tool_batch parallelizes distinct-file edits and serializes same-fi
         assert (std.sys.Fs.read_text(std.path.join(root, "b.py"))?) == "y = 20\n"
     }
 }
+
+test "tools handle bash timeout, deleted cwd recovery, symlinks, py ast syntax check, blood raw strings, search skips, and outline root" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_tools_audit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let sub = std.path.join(root, "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text(std.path.join(root, "root_marker.txt"), "root\n")?
+        std.sys.write_text(std.path.join(root, "real.py"), "val = 1\n")?
+        std.sys.Fs.symlink(std.path.join(root, "real.py"), std.path.join(root, "link.py"))?
+
+        let ctx = ToolContext.new(root, .StrReplace)
+        let to_res = execute_tool_call(mut ctx, 1, redquill_swe_core.ToolCallData {
+            id: "to1"
+            name: "bash"
+            arguments: "{\"command\":\"sleep 3\",\"timeout_sec\":1}"
+        })
+        assert to_res.is_error
+        assert to_res.content.contains("[timed_out after 1s")
+        assert !to_res.content.contains("failed to spawn")
+
+        let del_cwd_res = execute_tool_call(mut ctx, 2, redquill_swe_core.ToolCallData {
+            id: "dc1"
+            name: "bash"
+            arguments: "{\"command\":\"mkdir -p doomed && cd doomed && rmdir ../doomed\"}"
+        })
+        assert !del_cwd_res.is_error
+        let after_del = execute_tool_call(mut ctx, 3, redquill_swe_core.ToolCallData {
+            id: "dc2"
+            name: "bash"
+            arguments: "{\"command\":\"pwd\"}"
+        })
+        assert !after_del.is_error
+
+        let alias_batch: Vec<redquill_swe_core.ToolCallData> = [
+            redquill_swe_core.ToolCallData {
+                id: "s1"
+                name: "edit"
+                arguments: "{\"path\":\"link.py\",\"old_str\":\"val = 1\",\"new_str\":\"val = 2\"}"
+            }
+            redquill_swe_core.ToolCallData {
+                id: "s2"
+                name: "edit"
+                arguments: "{\"path\":\"real.py\",\"old_str\":\"val = 2\",\"new_str\":\"val = 3\"}"
+            }
+        ]
+        let alias_outs = execute_tool_batch(mut ctx, 4, alias_batch)
+        assert !alias_outs[0].is_error && !alias_outs[1].is_error
+        assert (std.sys.Fs.read_text(std.path.join(root, "real.py"))?) == "val = 3\n"
+        assert (try std.sys.Fs.read_link(std.path.join(root, "link.py"))).is_ok()
+        assert !(std.sys.Fs.exists(std.path.join(root, "__pycache__"))?)
+
+        let raw_blood = r####"pub fn demo() -> str {
+    let a = r###"unbalanced { [ ("###
+    let b = """unbalanced } ] )"""
+    a
+}
+"####
+        assert check_file_syntax(std.path.join(root, "ok.blood"), raw_blood).is_none()
+
+        let bin_bytes: Vec<u8> = ['A', 'B', 0u8, 'C', 'D']
+        std.sys.Fs.write(std.path.join(root, "bin.dat"), bin_bytes)?
+        let srch = run_search(root, root, "zzzz_never_found", .None, .None)
+        assert srch.content.contains("0 matches")
+        assert srch.content.contains("skipped 1 binary")
+
+        let cd_sub = execute_tool_call(mut ctx, 5, redquill_swe_core.ToolCallData {
+            id: "cd1"
+            name: "bash"
+            arguments: "{\"command\":\"cd sub\"}"
+        })
+        assert !cd_sub.is_error
+        let out_default = execute_tool_call(mut ctx, 6, redquill_swe_core.ToolCallData {
+            id: "ol1"
+            name: "outline"
+            arguments: "{}"
+        })
+        assert !out_default.is_error
+        assert out_default.content.contains("root_marker.txt")
+
+        let big_syms = std.bytes.Bytes.with_capacity(4096)
+        for i in 1..=210 {
+            big_syms.push_str("def fn_${i}():\n    pass\n")
+        }
+        std.sys.write_text(std.path.join(root, "many.py"), big_syms.to_str() ?? "")?
+        let out_many = run_outline(root, root, .Some("many.py"))
+        assert out_many.content.contains("[truncated at 200 symbols]")
+    }
+}

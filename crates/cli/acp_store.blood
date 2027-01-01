@@ -38,6 +38,7 @@ pub struct AcpSessionEntry {
     pub replay: Vec<AcpReplayItem>
     pub seen_tool_call_ids: Map<str, bool>
     pub tool_call_seq: u64
+    pub prompt_seq: u64 = 0
     pub title_user_set: bool
     pub updated_at: str
 }
@@ -159,12 +160,11 @@ priv fn parse_images_json(v: std.json.Value) -> Vec<redquill_swe_core.ImageAttac
     if !v.is_array() { return out }
     for i in 0..v.len() {
         let .Some(item) = v.at_view(i) else { continue }
-        let mime = store_json_str(item, "mime") ?? ""
         let data_url = store_json_str(item, "dataUrl") ?? ""
         let label = store_json_str(item, "label") ?? "image"
-        let raw_bytes = store_json_u64(item, "rawBytes") ?? 0
-        if !mime.is_empty() && !data_url.is_empty() {
-            out.push(redquill_swe_core.ImageAttachment { mime, data_url, label, raw_bytes })
+        if data_url.is_empty() { continue }
+        if redquill_swe_core.validate_image_data_url(data_url, label) is .Ok(att) {
+            out.push(att)
         }
     }
     out
@@ -395,18 +395,35 @@ priv fn parse_replay_items_json(v: std.json.Value) -> Vec<AcpReplayItem> {
     out
 }
 
-pub fn save_acp_session(entry: AcpSessionEntry) needs { std.sys.Fs, std.sys.Stdio } {
-    let .Some(file_path) = acp_session_file_path(entry.session.cwd, entry.session.id) else { return }
+pub fn delete_acp_session_file(cwd: str, sid: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(file_path) = acp_session_file_path(cwd, sid) else { return }
+    if (try std.sys.Fs.remove(file_path)) is .Err(e) {
+        if !(e.kind is .NotFound) {
+            std.sys.Stdio.eprintln("acp session delete warning: ${e.path}")
+        }
+    }
+}
+
+pub fn acp_session_file_exists(cwd: str, sid: str) -> bool needs { std.sys.Fs } {
+    let .Some(file_path) = acp_session_file_path(cwd, sid) else { return false }
+    (try std.sys.Fs.exists(file_path)) is .Ok(true)
+}
+
+pub fn save_acp_session(entry: AcpSessionEntry) -> Result<(), str> needs { std.sys.Fs } {
+    let .Some(file_path) = acp_session_file_path(entry.session.cwd, entry.session.id) else {
+        return .Err("invalid ACP session id '${entry.session.id}'")
+    }
     let dir = acp_sessions_dir(entry.session.cwd)
     if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
-        std.sys.Stdio.eprintln("acp session save mkdir error: ${e.path}")
-        return
+        return .Err("failed to create ACP session directory '${e.path}'")
     }
     let out = std.bytes.Bytes.with_capacity(2048)
     out.push_str("{\"version\":1,\"sessionId\":")
     std.json.push_str(mut out, entry.session.id)
     out.push_str(",\"cwd\":")
     std.json.push_str(mut out, entry.session.cwd)
+    out.push_str(",\"toolCwd\":")
+    std.json.push_str(mut out, entry.session.tool_ctx.cwd)
     out.push_str(",\"title\":")
     std.json.push_str(mut out, entry.session.title)
     out.push_str(",\"titleUserSet\":")
@@ -429,6 +446,8 @@ pub fn save_acp_session(entry: AcpSessionEntry) needs { std.sys.Fs, std.sys.Stdi
     out.push_u64(entry.session.epoch)
     out.push_str(",\"toolCallSeq\":")
     out.push_u64(entry.tool_call_seq)
+    out.push_str(",\"promptSeq\":")
+    out.push_u64(entry.prompt_seq)
     out.push_str(",\"seenToolCallIds\":[")
     let seen_keys = entry.seen_tool_call_ids.keys()
     for i in 0..seen_keys.len() {
@@ -453,8 +472,9 @@ pub fn save_acp_session(entry: AcpSessionEntry) needs { std.sys.Fs, std.sys.Stdi
     out.push_byte('}')
     let text = out.to_str() ?? "{}"
     if (try std.sys.Fs.write_atomic(file_path, std.bytes.of_str(text))) is .Err(e) {
-        std.sys.Stdio.eprintln("acp session save error: ${e.path}")
+        return .Err("failed to persist ACP session '${e.path}'")
     }
+    .Ok(())
 }
 
 pub fn load_acp_session_from_dir(dir: str, sid: str, cfg: AcpConfig) -> Option<AcpSessionEntry> needs { std.sys.Fs } {
@@ -494,6 +514,12 @@ pub fn load_acp_session_from_dir(dir: str, sid: str, cfg: AcpConfig) -> Option<A
         cwd: stored_cwd
     }
     let sess = AgentSession.new(stored_sid, run_cfg)
+    if store_json_str(root, "toolCwd") is .Some(tcwd) && store_is_valid_abs_cwd(tcwd) {
+        let norm_tcwd = std.path.normalize(tcwd)
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(norm_tcwd))) is .Ok(st) && (st.kind is .Dir) {
+            sess.tool_ctx.cwd = norm_tcwd
+        }
+    }
     sess.title = store_json_str(root, "title") ?? "New session"
     sess.last_context_tokens = store_json_u64(root, "lastContextTokens") ?? 0
     sess.total_turns = store_json_u64(root, "totalTurns") ?? 0
@@ -537,6 +563,7 @@ pub fn load_acp_session_from_dir(dir: str, sid: str, cfg: AcpConfig) -> Option<A
         replay
         seen_tool_call_ids: seen_ids
         tool_call_seq: store_json_u64(root, "toolCallSeq") ?? 0
+        prompt_seq: store_json_u64(root, "promptSeq") ?? 0
         title_user_set: store_json_bool(root, "titleUserSet") ?? false
         updated_at: safe_ts
     })
@@ -559,6 +586,7 @@ pub fn list_acp_sessions_in_dir(dir: str) -> Vec<AcpSessionSummary> needs { std.
         let sid = store_json_str(root, "sessionId") ?? ""
         let cwd = store_json_str(root, "cwd") ?? ""
         if !is_safe_session_id(sid) || !store_is_valid_abs_cwd(cwd) { continue }
+        if name != "${sid}.json" { continue }
         let raw_ts = store_json_str(root, "updatedAt") ?? ""
         let safe_ts = if is_valid_iso8601_timestamp(raw_ts) { raw_ts } else { "" }
         out.push(AcpSessionSummary {

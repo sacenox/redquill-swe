@@ -32,11 +32,24 @@ pub enum WebRoute {
     MethodNotAllowed
 }
 
+const MAX_WEB_BODY_BYTES: u64 = 32 * 1024 * 1024
+const MAX_WEB_STORED_EVENTS: u64 = 500
+const MAX_WEB_EVENT_BYTES: u64 = 16384
+const WEB_HEADER_TIMEOUT_NS: u64 = 10_000_000_000u64
+const WEB_BODY_TIMEOUT_NS: u64 = 30_000_000_000u64
+
 pub struct ParsedHttpHead {
     pub method: str
     pub path: str
     pub query: str
     pub content_length: u64
+    pub host: str = ""
+    pub origin: str = ""
+    pub referer: str = ""
+    pub content_type: str = ""
+    pub csrf_token: str = ""
+    pub chunked: bool = false
+    pub bad_content_length: bool = false
 }
 
 pub fn parse_http_request_head(header_text: str) -> Option<ParsedHttpHead> {
@@ -60,21 +73,68 @@ pub fn parse_http_request_head(header_text: str) -> Option<ParsedHttpHead> {
         (target, "")
     }
     let content_length: u64 = 0
+    let has_content_length = false
+    let bad_content_length = false
+    let host = ""
+    let origin = ""
+    let referer = ""
+    let content_type = ""
+    let csrf_token = ""
+    let chunked = false
     for i in 1..lines.len() {
         let line = lines[i]
         let colon = line.find(":") catch { NotFound => continue }
         let kv: view str = line[0..colon]
         let vv: view str = line[colon + 1..]
         let key = std.text.ascii_lower_str(kv.to_owned().trim())
+        let val = vv.to_owned().trim()
         if key == "content-length" {
-            let val = vv.to_owned().trim()
-            content_length = std.num.parse_u64(val) catch {
-                std.Malformed { .. } => 0
-                std.Overflow => 0
+            if val.is_empty() {
+                bad_content_length = true
+            } else {
+                let parsed_opt: Option<u64> = try std.num.parse_u64(val)
+                match parsed_opt {
+                    .Some(n) => {
+                        if has_content_length && n != content_length {
+                            bad_content_length = true
+                        }
+                        content_length = n
+                        has_content_length = true
+                    }
+                    .None => {
+                        bad_content_length = true
+                    }
+                }
             }
+        } else if key == "transfer-encoding" {
+            if std.text.ascii_lower_str(val).contains("chunked") {
+                chunked = true
+            }
+        } else if key == "host" {
+            host = val
+        } else if key == "origin" {
+            origin = val
+        } else if key == "referer" {
+            referer = val
+        } else if key == "content-type" {
+            content_type = val
+        } else if key == "x-redquill-token" {
+            csrf_token = val
         }
     }
-    .Some(ParsedHttpHead { method, path, query, content_length })
+    .Some(ParsedHttpHead {
+        method
+        path
+        query
+        content_length
+        host
+        origin
+        referer
+        content_type
+        csrf_token
+        chunked
+        bad_content_length
+    })
 }
 
 pub fn route_web_request(method: str, path: str) -> WebRoute {
@@ -154,24 +214,125 @@ pub struct WebSessionSummary {
 pub struct WebSessionSlot {
     pub summary: WebSessionSummary
     pub session: Option<AgentSession>
+    pub prompt_seq: u64 = 0
 }
 
 pub struct WebState {
     pub config: WebConfig
+    pub csrf_token: str
     pub slots: Map<str, WebSessionSlot>
     pub order: Vec<str>
     pub cancelled: Map<str, bool>
     pub next_seq: u64
 }
 
-pub fn WebState.new(move config: WebConfig) -> WebState {
+priv fn generate_csrf_token() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(16) catch {
+        std.os.Errno { .. } => []
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..raw.len() {
+        let b = raw[i].to_u64()
+        out.push_byte(hex.byte((b >> 4) & 15u64))
+        out.push_byte(hex.byte(b & 15u64))
+    }
+    let tok = out.to_str() ?? ""
+    if tok.len() == 32 { tok } else { "0123456789abcdef0123456789abcdef" }
+}
+
+pub fn WebState.new(move config: WebConfig) -> WebState needs { std.sys.Random } {
     WebState {
         config
+        csrf_token: generate_csrf_token()
         slots: Map.new()
         order: []
         cancelled: Map.new()
         next_seq: 1
     }
+}
+
+priv fn constant_time_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0u8
+}
+
+priv fn is_loopback_authority(raw: str) -> bool {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.is_empty() { return false }
+    if s.starts_with("[::1]") {
+        if s.len() == 5 { return true }
+        if s.byte(5) != ':' { return false }
+        let pv: view str = s[6..]
+        let p_opt: Option<u64> = try std.num.parse_u64(pv.to_owned())
+        return p_opt is .Some(p) && p > 0 && p <= 65535
+    }
+    let (host, port_opt): (str, Option<str>) = if (try s.find(":")) is .Ok(colon) {
+        let hv: view str = s[0..colon]
+        let h_owned = hv.to_owned()
+        let pv: view str = s[colon + 1..]
+        (h_owned, .Some(pv.to_owned()))
+    } else {
+        (s, .None)
+    }
+    if host != "127.0.0.1" && host != "localhost" {
+        return false
+    }
+    match port_opt {
+        .None => true
+        .Some(p_str) => {
+            let p_opt: Option<u64> = try std.num.parse_u64(p_str)
+            p_opt is .Some(p) && p > 0 && p <= 65535
+        }
+    }
+}
+
+priv fn is_loopback_origin_url(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return true }
+    let parsed = std.url.parse(trimmed) catch { std.Malformed { .. } => return false }
+    if parsed.scheme != "http" { return false }
+    let bare = strip_ipv6_brackets(std.text.ascii_lower_str(parsed.host))
+    bare == "127.0.0.1" || bare == "localhost" || bare == "::1"
+}
+
+priv fn is_json_content_type(raw: str) -> bool {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let semi = lower.find(";") catch { NotFound => lower.len() }
+    let media_v: view str = lower[0..semi]
+    media_v.to_owned().trim() == "application/json"
+}
+
+priv fn is_mutating_web_route(route: WebRoute) -> bool {
+    match route {
+        .CreateSession | .UpdateSession { .. } | .PromptSession { .. } | .CancelSession { .. } => true
+        _ => false
+    }
+}
+
+pub fn validate_web_security(head: ParsedHttpHead, route: WebRoute, expected_token: str) -> Result<(), (u16, str)> {
+    if !is_loopback_authority(head.host) {
+        return .Err((403u16, "forbidden Host header; loopback host required"))
+    }
+    if !head.origin.is_empty() && !is_loopback_origin_url(head.origin) {
+        return .Err((403u16, "forbidden cross-origin Origin header"))
+    }
+    if !head.referer.is_empty() && !is_loopback_origin_url(head.referer) {
+        return .Err((403u16, "forbidden cross-origin Referer header"))
+    }
+    if is_mutating_web_route(route) {
+        if !is_json_content_type(head.content_type) {
+            return .Err((415u16, "Content-Type: application/json required"))
+        }
+        if expected_token.is_empty() || !constant_time_eq(head.csrf_token, expected_token) {
+            return .Err((403u16, "missing or invalid X-Redquill-Token header"))
+        }
+    }
+    .Ok(())
 }
 
 priv fn push_web_kv_str(mut out: std.bytes.Bytes, key: str, val: str, comma: bool) {
@@ -289,11 +450,42 @@ priv fn web_json_u64(v: std.json.Value, key: str) -> Option<u64> {
     if v.get_view(key) is .Some(f) { f.as_u64() } else { .None }
 }
 
+priv fn resolve_confined_web_cwd(workdir: str, requested: str) -> Result<str, str> needs { std.sys.Fs } {
+    let base = std.path.resolve(workdir) catch {
+        std.sys.IoError { .. } => std.path.normalize(workdir)
+    }
+    let cand_raw = if requested.is_empty() {
+        base.clone()
+    } else if requested.byte(0) == '/' {
+        std.path.normalize(requested)
+    } else {
+        std.path.normalize(std.path.join(base, requested))
+    }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand_raw)) catch {
+        std.sys.IoError { .. } => return .Err("invalid cwd '${requested}': directory does not exist")
+    }
+    if !(st.kind is .Dir) {
+        return .Err("invalid cwd '${requested}': not a directory")
+    }
+    let cand_canon = std.path.resolve(cand_raw) catch {
+        std.sys.IoError { .. } => return .Err("invalid cwd '${requested}': cannot resolve path")
+    }
+    let inside = if base == "/" {
+        cand_canon.starts_with("/")
+    } else {
+        cand_canon == base || cand_canon.starts_with("${base}/")
+    }
+    if !inside {
+        return .Err("cwd '${requested}' escapes configured workspace '${base}'")
+    }
+    .Ok(cand_canon)
+}
+
 pub fn web_create_session(mut state: WebState, body: str) -> Result<str, str> needs { std.sys.Clock, std.sys.Fs } {
     let title = "Session ${state.next_seq}"
     let base_url = state.config.base_url.clone()
     let model = state.config.model.clone()
-    let cwd = state.config.cwd.clone()
+    let cwd = resolve_confined_web_cwd(state.config.cwd, "")?
     let effort = state.config.effort
     let edit_mode = state.config.edit_mode
     let max_turns = state.config.max_turns
@@ -304,9 +496,15 @@ pub fn web_create_session(mut state: WebState, body: str) -> Result<str, str> ne
             std.json.Bad { at, .. } => return .Err("malformed JSON body at byte ${at}")
         }
         if web_json_str(root, "title") is .Some(t) && !t.is_empty() { title = t }
-        if web_json_str(root, "base_url") is .Some(b) && !b.is_empty() { base_url = b }
+        if web_json_str(root, "base_url") is .Some(b) && !b.is_empty() {
+            if b != state.config.base_url {
+                return .Err("overriding base_url via web API is not permitted")
+            }
+        }
         if web_json_str(root, "model") is .Some(m) && !m.is_empty() { model = m }
-        if web_json_str(root, "cwd") is .Some(c) && !c.is_empty() { cwd = c }
+        if web_json_str(root, "cwd") is .Some(c) && !c.is_empty() {
+            cwd = resolve_confined_web_cwd(state.config.cwd, c)?
+        }
         if root.get_view("effort") is .Some(ev) {
             let .Some(pe) = parse_speed_value(ev) else {
                 return .Err("invalid effort value; expected 0.0 to 1.0")
@@ -377,7 +575,7 @@ pub fn web_create_session(mut state: WebState, body: str) -> Result<str, str> ne
     }
     let json_out = encode_web_summary_json(summary)
     state.order.push(id.clone())
-    state.slots.insert(id, WebSessionSlot { summary, session: .Some(sess) })
+    state.slots.insert(id, WebSessionSlot { summary, session: .Some(sess), prompt_seq: 0 })
     .Ok(json_out)
 }
 
@@ -391,11 +589,43 @@ pub fn web_update_session(mut state: WebState, id: str, body: str) -> Result<str
     }
     let summary = slot.summary
     let sess_opt = slot.session
+    let prompt_seq = slot.prompt_seq
     if summary.active {
-        state.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt })
+        state.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt, prompt_seq })
         return .Err((409u16, "cannot update active session '${id}'"))
     }
-    if web_json_str(root, "title") is .Some(t) && !t.is_empty() {
+    let next_title: Option<str> = if web_json_str(root, "title") is .Some(t) && !t.is_empty() {
+        .Some(t)
+    } else {
+        .None
+    }
+    let next_effort: Option<f64> = if root.get_view("effort") is .Some(ev) {
+        if summary.prefix_locked {
+            state.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt, prompt_seq })
+            return .Err((409u16, "reasoning_effort is locked after turn 1 to preserve KV-cache prefix"))
+        }
+        let .Some(pe) = parse_speed_value(ev) else {
+            state.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt, prompt_seq })
+            return .Err((400u16, "invalid effort value; expected 0.0 to 1.0"))
+        }
+        .Some(pe)
+    } else {
+        .None
+    }
+    let next_mode: Option<redquill_swe_core.EditMode> = if web_json_str(root, "edit_mode") is .Some(em) {
+        if summary.prefix_locked {
+            state.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt, prompt_seq })
+            return .Err((409u16, "edit_mode is locked after turn 1 to preserve KV-cache prefix"))
+        }
+        let .Some(pm) = redquill_swe_core.EditMode.parse(em) else {
+            state.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt, prompt_seq })
+            return .Err((400u16, "invalid edit_mode '${em}'; expected hashline or str_replace"))
+        }
+        .Some(pm)
+    } else {
+        .None
+    }
+    if next_title is .Some(t) {
         summary.title = t.clone()
         sess_opt = match move sess_opt {
             .Some(sess) => {
@@ -405,15 +635,7 @@ pub fn web_update_session(mut state: WebState, id: str, body: str) -> Result<str
             .None => .None
         }
     }
-    if root.get_view("effort") is .Some(ev) {
-        if summary.prefix_locked {
-            state.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt })
-            return .Err((409u16, "reasoning_effort is locked after turn 1 to preserve KV-cache prefix"))
-        }
-        let .Some(pe) = parse_speed_value(ev) else {
-            state.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt })
-            return .Err((400u16, "invalid effort value; expected 0.0 to 1.0"))
-        }
+    if next_effort is .Some(pe) {
         summary.effort = pe
         sess_opt = match move sess_opt {
             .Some(sess) => {
@@ -423,15 +645,7 @@ pub fn web_update_session(mut state: WebState, id: str, body: str) -> Result<str
             .None => .None
         }
     }
-    if web_json_str(root, "edit_mode") is .Some(em) {
-        if summary.prefix_locked {
-            state.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt })
-            return .Err((409u16, "edit_mode is locked after turn 1 to preserve KV-cache prefix"))
-        }
-        let .Some(pm) = redquill_swe_core.EditMode.parse(em) else {
-            state.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt })
-            return .Err((400u16, "invalid edit_mode '${em}'; expected hashline or str_replace"))
-        }
+    if next_mode is .Some(pm) {
         summary.edit_mode = pm
         sess_opt = match move sess_opt {
             .Some(sess) => {
@@ -442,7 +656,7 @@ pub fn web_update_session(mut state: WebState, id: str, body: str) -> Result<str
         }
     }
     let json_out = encode_web_summary_json(summary)
-    state.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt })
+    state.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt, prompt_seq })
     .Ok(json_out)
 }
 
@@ -451,10 +665,14 @@ priv fn status_reason(code: u16) -> str {
         200u16 => "OK"
         201u16 => "Created"
         400u16 => "Bad Request"
+        403u16 => "Forbidden"
         404u16 => "Not Found"
         405u16 => "Method Not Allowed"
         409u16 => "Conflict"
+        413u16 => "Payload Too Large"
+        415u16 => "Unsupported Media Type"
         500u16 => "Internal Server Error"
+        501u16 => "Not Implemented"
         _ => "OK"
     }
 }
@@ -494,7 +712,45 @@ priv fn find_http_header_end(buf: [u8]) -> Option<u64> {
     .None
 }
 
-priv fn read_http_request(fd: std.os.Fd) -> Option<(ParsedHttpHead, str)> needs { std.sys.Net } {
+priv enum HttpReadOutcome {
+    Ok { head: ParsedHttpHead, body: str }
+    Err { status: u16, message: str }
+    Closed
+}
+
+priv fn web_recv_with_deadline(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> Result<u64, bool> needs { std.sys.Clock, std.sys.Net } {
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            return .Err(true)
+        }
+        let res = try std.sys.Net.recv(fd, mut buf)
+        match res {
+            .Ok(n) => return .Ok(n)
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+                    continue
+                }
+                return .Err(false)
+            }
+        }
+    }
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> HttpReadOutcome needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        return .Closed
+    }
+    defer {
+        if (try std.sys.Net.set_nonblocking(fd, false)) is .Err(e) {
+            std.sys.Stdio.eprintln("web socket restore blocking error: ${e.path}")
+        }
+    }
+    let hdr_deadline = std.sys.Clock.now() + WEB_HEADER_TIMEOUT_NS
     let rx = std.bytes.Bytes.with_capacity(4096)
     let hdr_end: u64 = 0
     loop {
@@ -503,28 +759,51 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<(ParsedHttpHead, str)> needs 
             hdr_end = end_idx
             break
         }
-        if rx.len() > 65536 { return .None }
-        let n = std.sys.Net.recv(fd, mut rx) catch { std.sys.IoError { .. } => return .None }
-        if n == 0 { return .None }
+        if rx.len() > 65536 {
+            return .Err { status: 400u16, message: "HTTP headers exceed 64 KiB limit" }
+        }
+        match web_recv_with_deadline(fd, mut rx, hdr_deadline) {
+            .Ok(n) => {
+                if n == 0 { return .Closed }
+            }
+            .Err(_) => return .Closed
+        }
     }
     let hdr_str = std.text.from_utf8_slice(rx.view_of()[0..hdr_end]) catch {
-        std.Malformed { .. } => return .None
+        std.Malformed { .. } => return .Err { status: 400u16, message: "invalid UTF-8 in HTTP headers" }
     }
-    let .Some(head) = parse_http_request_head(hdr_str) else { return .None }
-    let body = std.bytes.Bytes.with_capacity(head.content_length)
+    let .Some(head) = parse_http_request_head(hdr_str) else {
+        return .Err { status: 400u16, message: "malformed HTTP request head" }
+    }
+    if head.chunked {
+        return .Err { status: 501u16, message: "Transfer-Encoding: chunked is not supported" }
+    }
+    if head.bad_content_length {
+        return .Err { status: 400u16, message: "malformed Content-Length header" }
+    }
+    if head.content_length > MAX_WEB_BODY_BYTES {
+        return .Err { status: 413u16, message: "request body exceeds ${MAX_WEB_BODY_BYTES}-byte limit" }
+    }
+    let init_cap = if head.content_length > 65536 { 65536 } else { head.content_length }
+    let body = std.bytes.Bytes.with_capacity(init_cap)
     body.push_bytes(rx.view_of()[hdr_end..])
-    let max_body: u64 = 32 * 1024 * 1024
-    let target_len = if head.content_length > max_body { max_body } else { head.content_length }
-    while body.len() < target_len {
-        let n = std.sys.Net.recv(fd, mut body) catch { std.sys.IoError { .. } => break }
-        if n == 0 { break }
+    let body_deadline = std.sys.Clock.now() + WEB_BODY_TIMEOUT_NS
+    while body.len() < head.content_length {
+        match web_recv_with_deadline(fd, mut body, body_deadline) {
+            .Ok(n) => {
+                if n == 0 {
+                    return .Err { status: 400u16, message: "truncated HTTP request body" }
+                }
+            }
+            .Err(_) => return .Err { status: 400u16, message: "timed out reading HTTP request body" }
+        }
     }
     let body_raw = body.view_of()
-    let take_len = if body_raw.len() > target_len { target_len } else { body_raw.len() }
+    let take_len = if body_raw.len() > head.content_length { head.content_length } else { body_raw.len() }
     let body_str = std.text.from_utf8_slice(body_raw[0..take_len]) catch {
-        std.Malformed { .. } => return .None
+        std.Malformed { .. } => return .Err { status: 400u16, message: "invalid UTF-8 in HTTP request body" }
     }
-    .Some((head, body_str))
+    .Ok { head, body: body_str }
 }
 
 pub fn parse_web_prompt_body(body: str) -> Result<(str, Vec<redquill_swe_core.ImageAttachment>), str> {
@@ -577,6 +856,65 @@ priv fn encode_user_prompt_event(text: str, images: Vec<redquill_swe_core.ImageA
     out.to_str() ?? "{}"
 }
 
+priv fn truncate_web_str(raw: str, max_bytes: u64) -> str {
+    if raw.len() <= max_bytes { return raw.clone() }
+    let cut = raw.floor_char_boundary(max_bytes)
+    let v: view str = raw[0..cut]
+    "${v.to_owned()}...[truncated]"
+}
+
+priv fn compact_event_for_web_store(ev: redquill_swe_core.AgentEvent, raw_json: str) -> str {
+    if raw_json.len() <= MAX_WEB_EVENT_BYTES {
+        return raw_json.clone()
+    }
+    match ev {
+        .ToolResult { turn, id, name, is_error, output, spill_path, .. } => {
+            redquill_swe_core.encode_event_json(.ToolResult {
+                turn
+                id: id.clone()
+                name: name.clone()
+                is_error
+                output: truncate_web_str(output, 8192)
+                spill_path: spill_path.clone()
+                file_diff: .None
+            })
+        }
+        .ToolCall { turn, id, name, arguments } => {
+            redquill_swe_core.encode_event_json(.ToolCall {
+                turn
+                id: id.clone()
+                name: name.clone()
+                arguments: truncate_web_str(arguments, 8192)
+            })
+        }
+        .ThinkingDelta { turn, text } => {
+            redquill_swe_core.encode_event_json(.ThinkingDelta {
+                turn
+                text: truncate_web_str(text, 8192)
+            })
+        }
+        .ContentDelta { turn, text } => {
+            redquill_swe_core.encode_event_json(.ContentDelta {
+                turn
+                text: truncate_web_str(text, 8192)
+            })
+        }
+        _ => "{\"type\":\"event_truncated\",\"bytes\":${raw_json.len()}}"
+    }
+}
+
+priv fn push_bounded_web_event(mut events: Vec<str>, item: str) {
+    if events.len() >= MAX_WEB_STORED_EVENTS {
+        let keep: Vec<str> = []
+        let start = events.len() - (MAX_WEB_STORED_EVENTS - 1)
+        for i in start..events.len() {
+            keep.push(events[i].clone())
+        }
+        events = keep
+    }
+    events.push(item.clone())
+}
+
 priv fn handle_prompt_sse(
     fd: std.os.Fd,
     state_shared: std.sync.Shared<std.sync.Mutex<WebState>>,
@@ -590,34 +928,36 @@ priv fn handle_prompt_sse(
             return
         }
     }
-    let user_ev_json = encode_user_prompt_event(prompt_text, images)
-    let checkout: Result<AgentSession, (u16, str)> = state_shared.with_mutex { mut st =>
+    let user_ev_json = encode_user_prompt_event(truncate_web_str(prompt_text, 8192), images)
+    let checkout: Result<(AgentSession, u64), (u16, str)> = state_shared.with_mutex { mut st =>
         let .Some(slot) = st.slots.remove(id) else {
             return .Err((404u16, "session '${id}' not found"))
         }
         let summary = slot.summary
         let sess_opt = slot.session
+        let prompt_seq = slot.prompt_seq
         if summary.active {
-            st.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt })
+            st.slots.insert(id.clone(), WebSessionSlot { summary, session: sess_opt, prompt_seq })
             return .Err((409u16, "session '${id}' already has an active turn"))
         }
         match move sess_opt {
             .Some(sess) => {
+                let next_pseq = prompt_seq + 1
                 summary.active = true
                 summary.prefix_locked = true
-                summary.events.push(user_ev_json.clone())
+                push_bounded_web_event(mut summary.events, user_ev_json.clone())
                 st.cancelled.insert(id.clone(), false)
-                st.slots.insert(id.clone(), WebSessionSlot { summary, session: .None })
-                .Ok(sess)
+                st.slots.insert(id.clone(), WebSessionSlot { summary, session: .None, prompt_seq: next_pseq })
+                .Ok((sess, next_pseq))
             }
             .None => {
-                st.slots.insert(id.clone(), WebSessionSlot { summary, session: .None })
+                st.slots.insert(id.clone(), WebSessionSlot { summary, session: .None, prompt_seq })
                 .Err((409u16, "session '${id}' is busy"))
             }
         }
     }
-    let sess = match checkout {
-        .Ok(s) => s
+    let (sess, prompt_seq) = match checkout {
+        .Ok(pair) => pair
         .Err((code, msg)) => {
             send_json_error(fd, code, msg)
             return
@@ -635,7 +975,8 @@ priv fn handle_prompt_sse(
         }
         return
     }
-    let sink = TraceSink.new(sess.cwd, id)
+    let trace_run_id = "${id}_p${prompt_seq}"
+    let sink = TraceSink.new(sess.cwd, trace_run_id)
     let metrics = sess.run_prompt(
         prompt_text,
         images,
@@ -648,6 +989,7 @@ priv fn handle_prompt_sse(
     ) { ev =>
         sink.record_event(ev)
         let ev_json = redquill_swe_core.encode_event_json(ev)
+        let stored_ev = compact_event_for_web_store(ev, ev_json)
         let frame = "data: ${ev_json}\n\n"
         let write_res = try std.sys.Net.send(fd, frame)
         if write_res.is_err() {
@@ -657,7 +999,7 @@ priv fn handle_prompt_sse(
         }
         state_shared.with_mutex { mut st =>
             if st.slots.remove(id) is .Some(slot) {
-                slot.summary.events.push(ev_json.clone())
+                push_bounded_web_event(mut slot.summary.events, stored_ev.clone())
                 match ev {
                     .TurnStart { epoch, context_tokens, context_exact, .. } => {
                         slot.summary.epochs = epoch
@@ -717,7 +1059,9 @@ priv fn handle_prompt_sse(
             }
         }
     }
-    sink.flush(metrics) catch {
+    let trace_metrics = clone_run_metrics(metrics)
+    trace_metrics.run_id = trace_run_id
+    sink.flush(trace_metrics) catch {
         TraceError { message } => std.sys.Stdio.eprintln("web trace persistence error: ${message}")
     }
     state_shared.with_mutex { mut st =>
@@ -738,26 +1082,53 @@ priv fn handle_prompt_sse(
     }
 }
 
-priv fn handle_web_connection(
-    fd: std.os.Fd,
+priv linear struct PromptJob {
+    fd: std.os.Fd
+    id: str
+    body: str
+}
+
+priv fn dispatch_web_request(
+    move fd: std.os.Fd,
     state_shared: std.sync.Shared<std.sync.Mutex<WebState>>,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
-    let .Some((head, body)) = read_http_request(fd) else { return }
-    match route_web_request(head.method, head.path) {
+) -> Option<PromptJob> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let (head, body) = match read_http_request(fd) {
+        .Ok { head, body } => (head, body)
+        .Err { status, message } => {
+            send_json_error(fd, status, message)
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+        .Closed => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+    }
+    let route = route_web_request(head.method, head.path)
+    let csrf_token = state_shared.with_mutex { mut st => st.csrf_token.clone() }
+    if validate_web_security(head, route, csrf_token) is .Err((code, msg)) {
+        send_json_error(fd, code, msg)
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    match route {
         .Index => {
-            send_http_response(fd, 200u16, "text/html; charset=utf-8", web_index_html())
+            send_http_response(fd, 200u16, "text/html; charset=utf-8", web_index_html(csrf_token))
+            std.sys.Net.close_quiet(move fd)
         }
         .Health => {
             let payload = state_shared.with_mutex { mut st =>
                 encode_web_health_json(st)
             }
             send_http_response(fd, 200u16, "application/json; charset=utf-8", payload)
+            std.sys.Net.close_quiet(move fd)
         }
         .ListSessions => {
             let payload = state_shared.with_mutex { mut st =>
                 encode_web_sessions_list_json(st)
             }
             send_http_response(fd, 200u16, "application/json; charset=utf-8", payload)
+            std.sys.Net.close_quiet(move fd)
         }
         .CreateSession => {
             let created = state_shared.with_mutex { mut st =>
@@ -767,6 +1138,7 @@ priv fn handle_web_connection(
                 .Ok(payload) => send_http_response(fd, 201u16, "application/json; charset=utf-8", payload)
                 .Err(msg) => send_json_error(fd, 400u16, msg)
             }
+            std.sys.Net.close_quiet(move fd)
         }
         .GetSession { id } => {
             let detail_opt: Option<str> = state_shared.with_mutex { mut st =>
@@ -780,6 +1152,7 @@ priv fn handle_web_connection(
                 .Some(payload) => send_http_response(fd, 200u16, "application/json; charset=utf-8", payload)
                 .None => send_json_error(fd, 404u16, "session '${id}' not found")
             }
+            std.sys.Net.close_quiet(move fd)
         }
         .UpdateSession { id } => {
             let updated = state_shared.with_mutex { mut st =>
@@ -789,9 +1162,10 @@ priv fn handle_web_connection(
                 .Ok(payload) => send_http_response(fd, 200u16, "application/json; charset=utf-8", payload)
                 .Err((code, msg)) => send_json_error(fd, code, msg)
             }
+            std.sys.Net.close_quiet(move fd)
         }
         .PromptSession { id } => {
-            handle_prompt_sse(fd, state_shared, id, body)
+            return .Some(PromptJob { fd, id, body })
         }
         .CancelSession { id } => {
             let found = state_shared.with_mutex { mut st =>
@@ -811,13 +1185,36 @@ priv fn handle_web_connection(
             } else {
                 send_json_error(fd, 404u16, "session '${id}' not found")
             }
+            std.sys.Net.close_quiet(move fd)
         }
-        .MethodNotAllowed => send_json_error(fd, 405u16, "method not allowed")
-        .NotFound => send_json_error(fd, 404u16, "not found")
+        .MethodNotAllowed => {
+            send_json_error(fd, 405u16, "method not allowed")
+            std.sys.Net.close_quiet(move fd)
+        }
+        .NotFound => {
+            send_json_error(fd, 404u16, "not found")
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    .None
+}
+
+priv fn handle_web_connection(
+    move fd: std.os.Fd,
+    state_shared: std.sync.Shared<std.sync.Mutex<WebState>>,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let job_opt = dispatch_web_request(move fd, state_shared)
+    match move job_opt {
+        .Some(job) => {
+            let PromptJob { fd: job_fd, id: job_id, body: job_body } = job
+            handle_prompt_sse(job_fd, state_shared, job_id, job_body)
+            std.sys.Net.close_quiet(move job_fd)
+        }
+        .None => {}
     }
 }
 
-pub fn run_web_server(move cfg: WebConfig) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run_web_server(move cfg: WebConfig) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let bind_addr = std.sys.SocketAddr.parse_ip(cfg.host, cfg.port) catch {
         std.Malformed { .. } => {
             std.sys.Stdio.eprintln("error: invalid --host '${cfg.host}' or --port ${cfg.port}")
@@ -841,23 +1238,63 @@ pub fn run_web_server(move cfg: WebConfig) -> u8 needs { std.sys.Clock, std.sys.
     cfg.cwd = resolved_cwd
     let state_shared: std.sync.Shared<std.sync.Mutex<WebState>> = std.sync.Shared.new_mutex(WebState.new(move cfg))
     let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(32)
+    let prompt_ch: std.sync.Channel<PromptJob> = std.sync.Channel.new(16)
     defer std.sync.Shared.release_mutex(move state_shared)
     defer std.sync.Channel.close_drain(move conn_ch) { move fd =>
         std.sys.Net.close_quiet(move fd)
     }
+    defer std.sync.Channel.close_drain(move prompt_ch) { move job =>
+        let PromptJob { fd: drain_fd, .. } = job
+        std.sys.Net.close_quiet(move drain_fd)
+    }
     std.sys.Stdio.eprintln("redquill-swe web listening on http://${host_copy}:${actual_port}")
     scope {
+        let prompt_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..8 {
+            let pw = fork {
+                let p_state = state_shared.share()
+                defer std.sync.Shared.release_mutex(move p_state)
+                loop {
+                    let job = prompt_ch.recv() catch {
+                        std.sync.ChannelClosed => break
+                    }
+                    let PromptJob { fd: job_fd, id: job_id, body: job_body } = job
+                    handle_prompt_sse(job_fd, p_state, job_id, job_body)
+                    std.sys.Net.close_quiet(move job_fd)
+                }
+            }
+            prompt_workers.push_linear(move pw)
+        }
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for _ in 0..8 {
             let w = fork {
                 let w_state = state_shared.share()
+                let p_sink = prompt_ch.sink()
                 defer std.sync.Shared.release_mutex(move w_state)
+                defer std.sync.Sink.release(move p_sink)
                 loop {
                     let client_fd = conn_ch.recv() catch {
                         std.sync.ChannelClosed => break
                     }
-                    handle_web_connection(client_fd, w_state)
-                    std.sys.Net.close_quiet(move client_fd)
+                    let job_opt = dispatch_web_request(move client_fd, w_state)
+                    match move job_opt {
+                        .Some(job) => {
+                            let sent = p_sink.send(move job)
+                            match move sent {
+                                .Ok(_) => {}
+                                .Err(.Full { item }) => {
+                                    let PromptJob { fd: err_fd, .. } = item
+                                    send_json_error(err_fd, 503u16, "prompt worker pool saturated")
+                                    std.sys.Net.close_quiet(move err_fd)
+                                }
+                                .Err(.Closed { item }) => {
+                                    let PromptJob { fd: err_fd, .. } = item
+                                    std.sys.Net.close_quiet(move err_fd)
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
                 }
             }
             workers.push_linear(move w)
@@ -886,6 +1323,10 @@ pub fn run_web_server(move cfg: WebConfig) -> u8 needs { std.sys.Clock, std.sys.
         }
         std.sync.Channel.close(conn_ch)
         workers.drain_with { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sync.Channel.close(prompt_ch)
+        prompt_workers.drain_with { move t =>
             std.tasks.Task.join_ok(move t)
         }
     }
