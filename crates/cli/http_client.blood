@@ -796,11 +796,11 @@ pub fn tokenize_text(
 pub fn tokenize_messages(
     base_url: str,
     messages: Vec<redquill_swe_core.ChatMessage>,
-    edit_mode: redquill_swe_core.EditMode,
+    tools_json: str,
     reasoning_effort: f64,
     is_cancelled: () -> bool,
 ) -> TokenizeResult needs { std.sys.Clock, std.sys.Dns, std.sys.Net } fails { HttpError } {
-    let req = redquill_swe_core.encode_tokenize_messages_json(messages, edit_mode, reasoning_effort)
+    let req = redquill_swe_core.encode_tokenize_messages_json_with_tools(messages, tools_json, reasoning_effort)
     post_tokenize(base_url, req, is_cancelled)?
 }
 

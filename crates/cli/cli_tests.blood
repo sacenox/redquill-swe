@@ -2216,3 +2216,160 @@ test "default max-turns is 100 across run/acp/web and exploration nudge fires on
         }
     }
 }
+
+test "parse_cli parses system prompt and builtin tool filter flags for run and acp" {
+    let run_act = parse_cli([
+        "run"
+        "--system-prompt-file", "/tmp/persona.md"
+        "--append-system-prompt", "Be brief."
+        "--disable-builtin-tools"
+        "answer question"
+    ])?
+    match run_act {
+        .Run { config } => {
+            assert config.system_prompt_file == .Some("/tmp/persona.md")
+            assert config.system_prompt_append == .Some("Be brief.")
+            assert config.builtin_tools == redquill_swe_core.BuiltinTools.none()
+            assert config.task == "answer question"
+        }
+        _ => assert false
+    }
+
+    let acp_act = parse_cli([
+        "acp"
+        "--system-prompt-file", "/tmp/sys.txt"
+        "--append-system-prompt", "Always verify."
+        "--tools", "read,outline"
+        "--auto-approve"
+    ])?
+    match acp_act {
+        .Acp { config } => {
+            assert config.system_prompt_file == .Some("/tmp/sys.txt")
+            assert config.system_prompt_append == .Some("Always verify.")
+            assert config.builtin_tools.read && config.builtin_tools.outline
+            assert !config.builtin_tools.edit && !config.builtin_tools.write && !config.builtin_tools.bash && !config.builtin_tools.search
+            assert config.auto_approve
+        }
+        _ => assert false
+    }
+
+    assert (try parse_cli(["acp", "--disable-builtin-tools", "--tools", "read"])).is_err()
+    assert (try parse_cli(["run", "--tools", "read", "--disable-builtin-tools", "task"])).is_err()
+    assert (try parse_cli(["acp", "--tools", "nonexistent"])).is_err()
+    assert (try parse_cli(["acp", "--system-prompt-file", "   "])).is_err()
+}
+
+test "AgentSession preserves custom prompt across set_edit_mode, rejects disabled builtins, and gates exploration nudge" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_prompt_filter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "readme.txt"), "hello\n")?
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let .Ok(read_only_tools) = redquill_swe_core.BuiltinTools.parse_csv("read") else { assert false; return }
+        let cfg = redquill_swe_core.RunConfig {
+            task: "chat only"
+            base_url: base_url.clone()
+            model: "Inkling-2-Mini"
+            max_turns: 20
+            system_prompt_override: .Some("Custom persona prompt.")
+            system_prompt_append: .Some("Appended policy.")
+            builtin_tools: read_only_tools
+            cwd: root.clone()
+        }
+        let sess = AgentSession.new("sess_custom", cfg)
+        sess.set_external_tools([
+            redquill_swe_core.ExternalToolSpec {
+                name: "mcp__intern__reply"
+                description: "Reply to room"
+                parameters_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}"
+                server_name: "intern"
+                remote_name: "reply"
+            }
+        ])
+        assert sess.messages[0] is .System { content: "Custom persona prompt.\n\nAppended policy." }
+        sess.set_edit_mode(.StrReplace)
+        assert sess.messages[0] is .System { content: "Custom persona prompt.\n\nAppended policy." }
+        assert sess.frozen_tools_json.contains("\"name\":\"read\"")
+        assert sess.frozen_tools_json.contains("\"name\":\"mcp__intern__reply\"")
+        assert !sess.frozen_tools_json.contains("\"name\":\"bash\"")
+
+        let seen_tok_tools: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        let seen_chat_tools: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move seen_tok_tools)
+        defer std.sync.Shared.release_mutex(move seen_chat_tools)
+
+        scope {
+            let srv = fork {
+                let tok_bg = seen_tok_tools.share()
+                let chat_bg = seen_chat_tools.share()
+                defer std.sync.Shared.release_mutex(move tok_bg)
+                defer std.sync.Shared.release_mutex(move chat_bg)
+                let step: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        if (try std.json.Value.parse(body)) is .Ok(v) {
+                            if v.get_view("tools") is .Some(tv) {
+                                let enc = tv.encode()
+                                tok_bg.with_mutex { mut s => if s.is_empty() { s = enc } }
+                            }
+                        }
+                        send_mock_http_json(cfd, 200u16, "OK", "{\"count\":40,\"tokens\":[]}")
+                    } else if head.path == "/v1/chat/completions" {
+                        step += 1
+                        if step == 1 {
+                            if (try std.json.Value.parse(body)) is .Ok(v) {
+                                if v.get_view("tools") is .Some(tv) {
+                                    let enc = tv.encode()
+                                    chat_bg.with_mutex { mut s => s = enc }
+                                }
+                            }
+                            let call_bash = "{\"id\":\"c1\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tc_bash\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"touch should_not_exist\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10,\"cached_tokens\":0}}"
+                            send_mock_http_json(cfd, 200u16, "OK", call_bash)
+                        } else if step <= 16 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("r_${step}", "readme.txt", "", 100))
+                        } else {
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("done without nudge", 120))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let disabled_err = ""
+            let nudge_fired = false
+            let m = sess.run_prompt("check tools", [], { => false }, { _, _ => .Allow }) { ev =>
+                if ev is .ToolResult { name, is_error, output, .. } && name == "bash" && is_error {
+                    disabled_err = output.clone()
+                }
+                if ev is .GuardTriggered { kind, .. } && kind == "exploration_nudge" {
+                    nudge_fired = true
+                }
+            }
+            std.tasks.Task.join_ok(move srv)
+
+            assert m.outcome is .Completed
+            assert disabled_err.contains("disabled")
+            assert !(std.sys.Fs.exists(std.path.join(root, "should_not_exist"))?)
+            assert !nudge_fired
+            let t_tools = seen_tok_tools.with_mutex { mut s => s.clone() }
+            let c_tools = seen_chat_tools.with_mutex { mut s => s.clone() }
+            assert !t_tools.is_empty() && t_tools == c_tools
+        }
+    }
+}

@@ -21,6 +21,10 @@ pub struct AgentSession {
     pub max_thinking_chars: u64
     pub thinking_budget_bypass_next: bool
     pub edit_mode: redquill_swe_core.EditMode
+    pub system_prompt_cfg: redquill_swe_core.SystemPromptConfig
+    pub builtin_tools: redquill_swe_core.BuiltinTools
+    pub extra_tools: Vec<redquill_swe_core.ExternalToolSpec>
+    pub frozen_tools_json: str
     pub cwd: str
     pub tool_ctx: redquill_swe_tools.ToolContext
     pub messages: Vec<redquill_swe_core.ChatMessage>
@@ -56,7 +60,18 @@ pub fn AgentSession.new(id: str, cfg: redquill_swe_core.RunConfig) -> AgentSessi
         std.sys.IoError { .. } => std.path.normalize(cfg.cwd)
     }
     let tool_ctx = redquill_swe_tools.ToolContext.new(workspace_root, cfg.edit_mode)
-    let sys_prompt = redquill_swe_core.system_prompt(cfg.edit_mode)
+    let prompt_cfg = redquill_swe_core.SystemPromptConfig {
+        override_text: match cfg.system_prompt_override {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        append_text: match cfg.system_prompt_append {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+    }
+    let sys_prompt = redquill_swe_core.build_system_prompt(cfg.edit_mode, cfg.builtin_tools, prompt_cfg)
+    let frozen_tools_json = redquill_swe_core.tools_schema_json_for(cfg.edit_mode, cfg.builtin_tools, [])
     AgentSession {
         id: id.clone()
         title: "New session"
@@ -72,6 +87,10 @@ pub fn AgentSession.new(id: str, cfg: redquill_swe_core.RunConfig) -> AgentSessi
         max_thinking_chars: cfg.max_thinking_chars
         thinking_budget_bypass_next: false
         edit_mode: cfg.edit_mode
+        system_prompt_cfg: prompt_cfg
+        builtin_tools: cfg.builtin_tools
+        extra_tools: []
+        frozen_tools_json
         cwd: workspace_root
         tool_ctx
         messages: [.System { content: sys_prompt }]
@@ -117,9 +136,17 @@ pub fn AgentSession.set_edit_mode(mut s: AgentSession, mode: redquill_swe_core.E
     s.edit_mode = mode
     s.tool_ctx.edit_mode = mode
     s.metrics.edit_mode = mode
+    s.frozen_tools_json = redquill_swe_core.tools_schema_json_for(mode, s.builtin_tools, s.extra_tools)
     if !s.messages.is_empty() {
-        s.messages[0] = .System { content: redquill_swe_core.system_prompt(mode) }
+        s.messages[0] = .System {
+            content: redquill_swe_core.build_system_prompt(mode, s.builtin_tools, s.system_prompt_cfg)
+        }
     }
+}
+
+pub fn AgentSession.set_external_tools(mut s: AgentSession, tools: Vec<redquill_swe_core.ExternalToolSpec>) {
+    s.extra_tools = redquill_swe_core.clone_external_tool_specs(tools)
+    s.frozen_tools_json = redquill_swe_core.tools_schema_json_for(s.edit_mode, s.builtin_tools, s.extra_tools)
 }
 
 pub fn AgentSession.set_effort(mut s: AgentSession, effort: f64) {
@@ -225,10 +252,12 @@ priv fn emit_session_event(
 
 priv fn execute_approved_batch(
     mut tool_ctx: redquill_swe_tools.ToolContext,
+    builtins: redquill_swe_core.BuiltinTools,
     turn: u64,
     calls: Vec<redquill_swe_core.ToolCallData>,
     is_cancelled: () -> bool,
     approve_tool: (u64, redquill_swe_core.ToolCallData) -> ToolApproval,
+    exec_external: (u64, redquill_swe_core.ToolCallData, () -> bool) -> Option<redquill_swe_tools.ToolOutput>,
     on_event: redquill_swe_core.AgentEvent -> (),
 ) -> (Vec<redquill_swe_tools.ToolOutput>, Vec<str>, bool) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let results: Vec<redquill_swe_tools.ToolOutput> = []
@@ -238,9 +267,19 @@ priv fn execute_approved_batch(
         if is_cancelled() {
             return (results, start_logs, true)
         }
-        if redquill_swe_tools.is_read_only_tool(calls[i].name) {
+        if redquill_swe_tools.is_builtin_tool(calls[i].name) && !builtins.is_enabled(calls[i].name) {
+            let name = calls[i].name
+            results.push(redquill_swe_tools.ToolOutput {
+                content: "tool '${name}' is disabled"
+                is_error: true
+                target: name.clone()
+            })
+            i += 1
+            continue
+        }
+        if redquill_swe_tools.is_read_only_tool(calls[i].name) && builtins.is_enabled(calls[i].name) {
             let run_start = i
-            while i < calls.len() && redquill_swe_tools.is_read_only_tool(calls[i].name) {
+            while i < calls.len() && redquill_swe_tools.is_read_only_tool(calls[i].name) && builtins.is_enabled(calls[i].name) {
                 i += 1
             }
             let batch: Vec<redquill_swe_core.ToolCallData> = []
@@ -264,7 +303,7 @@ priv fn execute_approved_batch(
             for k in 0..batch_out.len() {
                 results.push(redquill_swe_tools.clone_tool_output(batch_out[k]))
             }
-        } else if calls[i].name == "edit" {
+        } else if calls[i].name == "edit" && builtins.edit {
             let run_start = i
             let seen_paths: Map<str, bool> = Map.new()
             while i < calls.len() && calls[i].name == "edit" {
@@ -359,7 +398,22 @@ priv fn execute_approved_batch(
                     }
                     start_logs.push(redquill_swe_core.encode_event_json(ev))
                     on_event(ev)
-                    results.push(redquill_swe_tools.execute_tool_call(mut tool_ctx, turn, tc))
+                    if redquill_swe_tools.is_builtin_tool(tc.name) {
+                        results.push(redquill_swe_tools.execute_tool_call_checked(mut tool_ctx, builtins, turn, tc))
+                    } else {
+                        match exec_external(turn, redquill_swe_core.ToolCallData {
+                            id: tc.id.clone()
+                            name: tc.name.clone()
+                            arguments: tc.arguments.clone()
+                        }, is_cancelled) {
+                            .Some(out) => results.push(out)
+                            .None => results.push(redquill_swe_tools.ToolOutput {
+                                content: "unknown tool '${tc.name}'"
+                                is_error: true
+                                target: tc.name.clone()
+                            })
+                        }
+                    }
                 }
                 .Deny { reason } => {
                     results.push(redquill_swe_tools.ToolOutput {
@@ -396,7 +450,7 @@ priv fn measure_context_tokens(
     }
     if s.tokenize_supported {
         if s.chat_tokenize_supported {
-            let res = try tokenize_messages(s.base_url, s.messages, s.edit_mode, s.effort, is_cancelled)
+            let res = try tokenize_messages(s.base_url, s.messages, tools_json, s.effort, is_cancelled)
             match res {
                 .Ok(.Exact { count, tokens }) => {
                     let tok_opt: Option<Vec<u32>> = if !tokens.is_empty() && tokens.len() == count {
@@ -431,6 +485,7 @@ priv fn measure_context_tokens(
 priv fn run_kv_drop_pass(
     mut s: AgentSession,
     turn: u64,
+    tools_json: str,
     move initial_tokens: Vec<u32>,
     is_cancelled: () -> bool,
     on_event: redquill_swe_core.AgentEvent -> (),
@@ -477,7 +532,7 @@ priv fn run_kv_drop_pass(
             content: orig_content.clone()
             tool_calls: clone_tool_calls(orig_calls)
         }
-        let tok_res = try tokenize_messages(s.base_url, s.messages, s.edit_mode, s.effort, is_cancelled)
+        let tok_res = try tokenize_messages(s.base_url, s.messages, tools_json, s.effort, is_cancelled)
         match tok_res {
             .Ok(.Exact { tokens: tokens_after, .. }) => {
                 let span_opt = redquill_swe_core.find_exact_single_span_drop(tokens_before, tokens_after)
@@ -590,7 +645,7 @@ priv fn run_kv_drop_pass(
                     spill_path: orig_spill.clone()
                     masked: true
                 }
-                let tok_res = try tokenize_messages(s.base_url, s.messages, s.edit_mode, s.effort, is_cancelled)
+                let tok_res = try tokenize_messages(s.base_url, s.messages, tools_json, s.effort, is_cancelled)
                 match tok_res {
                     .Ok(.Exact { tokens: tokens_after, .. }) => {
                         let span_opt = redquill_swe_core.find_exact_single_span_drop(tokens_before, tokens_after)
@@ -827,10 +882,11 @@ priv fn run_session_prompt(
     emit_run_bounds: bool,
     is_cancelled: () -> bool,
     approve_tool: (u64, redquill_swe_core.ToolCallData) -> ToolApproval,
+    exec_external: (u64, redquill_swe_core.ToolCallData, () -> bool) -> Option<redquill_swe_tools.ToolOutput>,
     on_event: redquill_swe_core.AgentEvent -> (),
 ) -> redquill_swe_core.RunMetrics needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
     let run_t0 = std.sys.Clock.now()
-    let tools_json = redquill_swe_core.tools_schema_json(s.edit_mode)
+    let tools_json = s.frozen_tools_json.clone()
     s.watermark.on_new_user_prompt()
     s.loop_guard.reset()
     s.thinking_budget_bypass_next = false
@@ -888,7 +944,7 @@ priv fn run_session_prompt(
         let turn_kv_drop_ms_total: f64 = 0.0
         if s.kv_drop_enabled && s.kv_drop_supported && s.tokenize_supported && s.chat_tokenize_supported && redquill_swe_core.should_kv_drop(ctx_count.tokens(), s.max_ctx, s.kv_drop_threshold) {
             if tokens_opt is .Some(tokens_before) {
-                let (d_cnt, d_tok, d_ms, tokens_after_len) = run_kv_drop_pass(mut s, turn, move tokens_before, is_cancelled, on_event)
+                let (d_cnt, d_tok, d_ms, tokens_after_len) = run_kv_drop_pass(mut s, turn, tools_json, move tokens_before, is_cancelled, on_event)
                 if d_cnt > 0 {
                     turn_kv_drops_count = d_cnt
                     turn_kv_tokens_dropped = d_tok
@@ -938,6 +994,7 @@ priv fn run_session_prompt(
             model: s.model.clone()
             messages: clone_messages(s.messages)
             edit_mode: s.edit_mode
+            tools_json: .Some(tools_json.clone())
             reasoning_effort: s.effort
             temperature: s.temperature
             top_p: s.top_p
@@ -1218,10 +1275,12 @@ priv fn run_session_prompt(
         })
         let (results, start_logs, was_cancelled) = execute_approved_batch(
             mut s.tool_ctx,
+            s.builtin_tools,
             turn,
             exec_calls,
             is_cancelled,
             approve_tool,
+            exec_external,
             on_event,
         )
         for i in 0..start_logs.len() {
@@ -1390,20 +1449,22 @@ priv fn run_session_prompt(
             }
             .Ok => {}
         }
-        if s.edited_files.is_empty() && !turn_edited {
-            consecutive_readonly_turns += 1
-            if !exploration_nudge_sent && consecutive_readonly_turns >= EXPLORATION_NUDGE_TURNS {
-                exploration_nudge_sent = true
-                s.guard_triggers.push("exploration_nudge")
-                emit_session_event(mut s, .GuardTriggered {
-                    turn
-                    kind: "exploration_nudge"
-                    detail: EXPLORATION_NUDGE_TEXT.clone()
-                }, on_event)
-                pivot_notes.push(EXPLORATION_NUDGE_TEXT.clone())
+        if s.builtin_tools.has_edit_tools() {
+            if s.edited_files.is_empty() && !turn_edited {
+                consecutive_readonly_turns += 1
+                if !exploration_nudge_sent && consecutive_readonly_turns >= EXPLORATION_NUDGE_TURNS {
+                    exploration_nudge_sent = true
+                    s.guard_triggers.push("exploration_nudge")
+                    emit_session_event(mut s, .GuardTriggered {
+                        turn
+                        kind: "exploration_nudge"
+                        detail: EXPLORATION_NUDGE_TEXT.clone()
+                    }, on_event)
+                    pivot_notes.push(EXPLORATION_NUDGE_TEXT.clone())
+                }
+            } else {
+                consecutive_readonly_turns = 0
             }
-        } else {
-            consecutive_readonly_turns = 0
         }
         metrics.tool_errors += tm.tool_errors
         metrics.edit_ok += tm.edit_ok
@@ -1433,7 +1494,19 @@ pub fn AgentSession.run_prompt(
     approve_tool: (u64, redquill_swe_core.ToolCallData) -> ToolApproval,
     on_event: redquill_swe_core.AgentEvent -> (),
 ) -> redquill_swe_core.RunMetrics needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
-    run_session_prompt(mut s, prompt, images, true, is_cancelled, approve_tool, on_event)
+    run_session_prompt(mut s, prompt, images, true, is_cancelled, approve_tool, { _, _, _ => .None }, on_event)
+}
+
+pub fn AgentSession.run_prompt_with_external(
+    mut s: AgentSession,
+    prompt: str,
+    images: Vec<redquill_swe_core.ImageAttachment>,
+    is_cancelled: () -> bool,
+    approve_tool: (u64, redquill_swe_core.ToolCallData) -> ToolApproval,
+    exec_external: (u64, redquill_swe_core.ToolCallData, () -> bool) -> Option<redquill_swe_tools.ToolOutput>,
+    on_event: redquill_swe_core.AgentEvent -> (),
+) -> redquill_swe_core.RunMetrics needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    run_session_prompt(mut s, prompt, images, true, is_cancelled, approve_tool, exec_external, on_event)
 }
 
 priv fn attempt_failure_reason(s: AgentSession, m: redquill_swe_core.RunMetrics, check_verify_on_complete: bool) -> Option<str> {
@@ -1456,6 +1529,18 @@ priv fn attempt_failure_reason(s: AgentSession, m: redquill_swe_core.RunMetrics,
 }
 
 priv fn make_attempt_config(cfg: redquill_swe_core.RunConfig, seed: Option<i64>) -> redquill_swe_core.RunConfig {
+    let sp_file: Option<str> = match cfg.system_prompt_file {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let sp_ov: Option<str> = match cfg.system_prompt_override {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    let sp_ap: Option<str> = match cfg.system_prompt_append {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
     redquill_swe_core.RunConfig {
         task: cfg.task.clone()
         base_url: cfg.base_url.clone()
@@ -1475,6 +1560,10 @@ priv fn make_attempt_config(cfg: redquill_swe_core.RunConfig, seed: Option<i64>)
         kv_drop: cfg.kv_drop
         kv_drop_threshold: cfg.kv_drop_threshold
         min_kv_drop_tokens: cfg.min_kv_drop_tokens
+        system_prompt_file: sp_file
+        system_prompt_override: sp_ov
+        system_prompt_append: sp_ap
+        builtin_tools: cfg.builtin_tools
         cwd: cfg.cwd.clone()
     }
 }
@@ -1585,6 +1674,7 @@ pub fn run_agent(
             false,
             { => false },
             { _, _ => .Allow },
+            { _, _, _ => .None },
             on_event,
         )
         tokenize_supported = sess.tokenize_supported

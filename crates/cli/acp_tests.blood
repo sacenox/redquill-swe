@@ -1,6 +1,6 @@
 namespace redquill_swe
 
-priv fn init_acp_state(mut state: AcpState) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+priv fn init_acp_state(mut state: AcpState) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     handle_acp_message(
         mut state,
         "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}",
@@ -17,6 +17,7 @@ test "acp initialize, session/new, set_mode, set_config_option, set_title, resum
         let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_test")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let state = AcpState.new(move AcpConfig { cwd: tmp.path(), auto_approve: true })
+        defer AcpState.close(move state)
         let sent: Vec<str> = []
         handle_acp_message(
             mut state,
@@ -182,6 +183,7 @@ test "acp jsonrpc 2.0 framing, pre-init guard, protocol negotiation, and error c
         let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_rpc")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let state = AcpState.new(move AcpConfig { cwd: tmp.path(), auto_approve: true })
+        defer AcpState.close(move state)
         let sent: Vec<str> = []
 
         handle_acp_message(mut state, "{not json", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { l => sent.push(l.clone()) })
@@ -263,6 +265,7 @@ test "acp session/load replays full history before LoadSessionResponse and set_c
         let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_load")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let state = AcpState.new(move AcpConfig { cwd: tmp.path(), effort: 0.6, auto_approve: true })
+        defer AcpState.close(move state)
         init_acp_state(mut state)
         let sent: Vec<str> = []
 
@@ -656,6 +659,7 @@ test "acp session/prompt forwards image content blocks to chat completions over 
             cwd: tmp.path()
             auto_approve: true
         })
+        defer AcpState.close(move state)
         init_acp_state(mut state)
         let sent: Vec<str> = []
         handle_acp_message(
@@ -786,6 +790,7 @@ test "acp issue 1 regression: full-file diff on multi-hunk edit and write, no ze
             cwd: root.clone()
             auto_approve: true
         })
+        defer AcpState.close(move state)
         init_acp_state(mut state)
         let sent: Vec<str> = []
         handle_acp_message(
@@ -990,6 +995,7 @@ test "acp lifecycle: pre-init guard, re-init idempotency, json-rpc errors, strin
         let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_life")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let state = AcpState.new(move AcpConfig { cwd: tmp.path(), auto_approve: true })
+        defer AcpState.close(move state)
         let sent: Vec<str> = []
 
         handle_acp_message(
@@ -1156,6 +1162,7 @@ test "acp tool lifecycle: unique toolCallIds, pending->in_progress->completed/fa
             cwd: root.clone()
             auto_approve: false
         })
+        defer AcpState.close(move state)
         init_acp_state(mut state)
         let sent: Vec<str> = []
         handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
@@ -1313,6 +1320,7 @@ test "acp cancellation on permission returns cancelled stopReason and preserves 
             cwd: root.clone()
             auto_approve: false
         })
+        defer AcpState.close(move state)
         init_acp_state(mut state)
         let sent: Vec<str> = []
         handle_acp_message(mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
@@ -1441,6 +1449,7 @@ test "acp persistence: session/list, session/load replay fidelity (images, thoug
             cwd: root1.clone()
             auto_approve: true
         })
+        defer AcpState.close(move state1)
         init_acp_state(mut state1)
         let sent: Vec<str> = []
         handle_acp_message(mut state1, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root1}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent.push(line.clone()) })
@@ -1515,6 +1524,7 @@ test "acp persistence: session/list, session/load replay fidelity (images, thoug
                 cwd: root1.clone()
                 auto_approve: true
             })
+            defer AcpState.close(move state2)
             init_acp_state(mut state2)
             handle_acp_message(mut state2, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/list\",\"params\":{\"cwd\":\"${root1}\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent_list.push(line.clone()) })
             handle_acp_message(mut state2, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session/load\",\"params\":{\"sessionId\":\"${sid}\",\"cwd\":\"${root2}\",\"mcpServers\":[]}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent_load.push(line.clone()) })
@@ -1525,6 +1535,7 @@ test "acp persistence: session/list, session/load replay fidelity (images, thoug
                 cwd: root1.clone()
                 auto_approve: true
             })
+            defer AcpState.close(move state3)
             init_acp_state(mut state3)
             handle_acp_message(mut state3, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"${sid}\",\"cwd\":\"${root2}\"}}", { _ => false }, { _ => () }, { _ => () }, { _, _, _, _ => .AllowOnce }, { line => sent_resume.push(line.clone()) })
 
@@ -1606,6 +1617,7 @@ test "acp adversarial regressions: cwd validation, tampered store files, malform
         std.sys.Fs.write(file_path, std.bytes.of_str("hello\n"))?
         let missing_dir = std.path.join(root, "does_not_exist_dir")
         let state = AcpState.new(move AcpConfig { cwd: root.clone(), auto_approve: true })
+        defer AcpState.close(move state)
         init_acp_state(mut state)
         let sent: Vec<str> = []
 
@@ -1700,6 +1712,7 @@ test "acp truncated SSE exhausting retries returns JSON-RPC -32603 error instead
         let base_url = "http://127.0.0.1:${port}/v1"
 
         let state = AcpState.new(move AcpConfig { base_url, cwd: root.clone(), auto_approve: true })
+        defer AcpState.close(move state)
         init_acp_state(mut state)
         let sent: Vec<str> = []
         handle_acp_message(
@@ -1771,6 +1784,7 @@ test "acp redquill SSE timings stay strictly inside _meta without leaking top-le
         let base_url = "http://127.0.0.1:${port}/v1"
 
         let state = AcpState.new(move AcpConfig { base_url, cwd: root.clone(), auto_approve: true })
+        defer AcpState.close(move state)
         init_acp_state(mut state)
         let sent: Vec<str> = []
         handle_acp_message(
@@ -1881,6 +1895,7 @@ test "acp migrates cwd without stale duplicate, propagates save errors, validate
         assert tracker.cwd == spaced_sub
 
         let state = AcpState.new(move AcpConfig { cwd: tmp1.path(), auto_approve: true })
+        defer AcpState.close(move state)
         init_acp_state(mut state)
         let sent: Vec<str> = []
         handle_acp_message(
@@ -1940,6 +1955,7 @@ test "acp migrates cwd without stale duplicate, propagates save errors, validate
         let base_url = "http://127.0.0.1:${port}/v1"
 
         let st2 = AcpState.new(move AcpConfig { base_url, cwd: tmp2.path(), auto_approve: true })
+        defer AcpState.close(move st2)
         init_acp_state(mut st2)
         sent.clear()
         handle_acp_message(
@@ -2004,5 +2020,364 @@ test "acp migrates cwd without stale duplicate, propagates save errors, validate
         defer db.close()
         let runs_rows = db.query("SELECT run_id FROM runs WHERE run_id LIKE '${sid2}_p%'")?
         assert runs_rows.len() == 2
+    }
+}
+
+priv fn write_test_mcp_server_script(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let script = """
+    import json, os, sys
+
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method = msg.get("method")
+        req_id = msg.get("id")
+        params = msg.get("params") or {}
+        if method == "initialize":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "test-mcp", "version": "1.0.0"},
+                },
+            }
+            print(json.dumps(resp), flush=True)
+        elif method == "notifications/initialized":
+            continue
+        elif method == "tools/list":
+            cursor = params.get("cursor")
+            if not cursor:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "zeta_fail",
+                                "description": "Always returns an MCP tool error",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "required": ["reason"],
+                                    "properties": {
+                                        "reason": {"type": "string"}
+                                    }
+                                }
+                            }
+                        ],
+                        "nextCursor": "page-2"
+                    }
+                }
+            else:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "intern_reply",
+                                "description": "Send a reply with env and cwd",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "required": ["text"],
+                                    "properties": {
+                                        "text": {"type": "string"}
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                }
+            print(json.dumps(resp), flush=True)
+        elif method == "tools/call":
+            name = params.get("name")
+            args = params.get("arguments") or {}
+            meta = params.get("_meta") or {}
+            if name == "intern_reply":
+                tok = os.environ.get("TEST_MCP_TOKEN", "")
+                out = f"replied:{args.get('text', '')}|token={tok}|cwd={os.getcwd()}|trace={meta.get('trace', '')}"
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": out}],
+                        "isError": False
+                    }
+                }
+            elif name == "zeta_fail":
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": "mcp-err:" + str(args.get("reason", ""))}],
+                        "isError": True
+                    }
+                }
+            else:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"unknown tool {name}"}
+                }
+            print(json.dumps(resp), flush=True)
+        elif req_id is not None:
+            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "not found"}}
+            print(json.dumps(resp), flush=True)
+    """
+    std.sys.write_text(path, script)?
+}
+
+priv fn pid_is_alive(pid: u32) -> bool needs { std.sys.Process } {
+    (try std.sys.Process.kill(pid.to_u64(), 0i32)).is_ok()
+}
+
+test "acp stdio MCP client: handshake, paginated tools/list, request_permission, tools/call, isError, rollback, and zero leaked children" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_acp_mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let script_path = std.path.join(root, "mcp_server.py")
+        write_test_mcp_server_script(script_path)?
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let state = AcpState.new(move AcpConfig {
+            base_url: base_url.clone()
+            cwd: root.clone()
+            auto_approve: false
+            system_prompt_override: .Some("You are Intern agent.")
+            system_prompt_append: .Some("Use MCP tools only.")
+            builtin_tools: redquill_swe_core.BuiltinTools.none()
+        })
+        defer AcpState.close(move state)
+        init_acp_state(mut state)
+
+        let sent: Vec<str> = []
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\",\"mcpServers\":[{\"name\":\"dup\",\"command\":\"python3\",\"args\":[\"${script_path}\"],\"env\":[]},{\"name\":\"dup\",\"command\":\"python3\",\"args\":[\"${script_path}\"],\"env\":[]}]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        assert sent.len() == 1 && sent[0].contains("-32602") && sent[0].contains("duplicate")
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\",\"mcpServers\":[{\"name\":\"intern\",\"command\":\"python3\",\"args\":[\"${script_path}\"],\"env\":[]},{\"name\":\"broken\",\"command\":\"/nonexistent_mcp_cmd_xyz_12345\",\"args\":[],\"env\":[]}]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        assert sent.len() == 1 && sent[0].contains("-32603")
+        assert std.Vec.len_linear(state.mcp_pool.groups) == 0
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"${root}\",\"mcpServers\":[{\"type\":\"stdio\",\"name\":\"intern\",\"command\":\"python3\",\"args\":[\"${script_path}\"],\"env\":[{\"name\":\"TEST_MCP_TOKEN\",\"value\":\"tok-99\"}]}]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        assert sent.len() == 1
+        let sid = std.json.Value.parse(sent[0])?.get("result")?.get("sessionId")?.as_str() ?? ""
+        assert sid.starts_with("sess_")
+
+        let pids = mcp_session_pids(state.mcp_pool, sid)
+        assert pids.len() == 1
+        let child_pid = pids[0]
+        assert pid_is_alive(child_pid)
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/set_mode\",\"params\":{\"sessionId\":\"${sid}\",\"modeId\":\"str_replace\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        let sess_view = state.sessions.get(sid)?
+        assert sess_view.session.messages[0] is .System { content: "You are Intern agent.\n\nUse MCP tools only." }
+        let tools_v = std.json.Value.parse(sess_view.session.frozen_tools_json)?
+        assert tools_v.len() == 2
+        assert (tools_v.at(0)?.get("function")?.get("name")?.as_str() ?? "") == "mcp__intern__intern_reply"
+        assert (tools_v.at(1)?.get("function")?.get("name")?.as_str() ?? "") == "mcp__intern__zeta_fail"
+        let p0 = tools_v.at(0)?.get("function")?.get("parameters")?.encode()
+        assert p0 == "{\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"],\"type\":\"object\"}"
+
+        let captured_tok_tools: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        let captured_chat_tools: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        let captured_turn2_body: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        let captured_turn3_body: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move captured_tok_tools)
+        defer std.sync.Shared.release_mutex(move captured_chat_tools)
+        defer std.sync.Shared.release_mutex(move captured_turn2_body)
+        defer std.sync.Shared.release_mutex(move captured_turn3_body)
+
+        let perm_requested: Vec<str> = []
+        sent.clear()
+        scope {
+            let srv = fork {
+                let tok_bg = captured_tok_tools.share()
+                let chat_bg = captured_chat_tools.share()
+                let t2_bg = captured_turn2_body.share()
+                let t3_bg = captured_turn3_body.share()
+                defer std.sync.Shared.release_mutex(move tok_bg)
+                defer std.sync.Shared.release_mutex(move chat_bg)
+                defer std.sync.Shared.release_mutex(move t2_bg)
+                defer std.sync.Shared.release_mutex(move t3_bg)
+                let turn_n: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        if (try std.json.Value.parse(body)) is .Ok(v) {
+                            if v.get_view("tools") is .Some(tv) {
+                                let enc = tv.encode()
+                                tok_bg.with_mutex { mut s => if s.is_empty() { s = enc } }
+                            }
+                        }
+                        send_mock_http_json(cfd, 200u16, "OK", "{\"count\":64,\"tokens\":[]}")
+                    } else if head.path == "/v1/chat/completions" {
+                        turn_n += 1
+                        if turn_n == 1 {
+                            if (try std.json.Value.parse(body)) is .Ok(v) {
+                                if v.get_view("tools") is .Some(tv) {
+                                    let enc = tv.encode()
+                                    chat_bg.with_mutex { mut s => s = enc }
+                                }
+                            }
+                            let c1 = "{\"id\":\"m1\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"mcp__intern__intern_reply\",\"arguments\":\"{\\\"text\\\":\\\"hello room\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":12,\"cached_tokens\":0}}"
+                            send_mock_http_json(cfd, 200u16, "OK", c1)
+                        } else if turn_n == 2 {
+                            t2_bg.with_mutex { mut s => s = body.clone() }
+                            let c2 = "{\"id\":\"m2\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tc_2\",\"type\":\"function\",\"function\":{\"name\":\"mcp__intern__zeta_fail\",\"arguments\":\"{\\\"reason\\\":\\\"bad input\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":90,\"completion_tokens\":12,\"cached_tokens\":60}}"
+                            send_mock_http_json(cfd, 200u16, "OK", c2)
+                        } else {
+                            t3_bg.with_mutex { mut s => s = body.clone() }
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("all done", 120))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            handle_acp_message(
+                mut state,
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"${sid}\",\"_meta\":{\"trace\":\"tr-7\"},\"prompt\":[{\"type\":\"text\",\"text\":\"reply to room\"}]}}",
+                { _ => false },
+                { _ => () },
+                { _ => () },
+                { _, tc, _, _ =>
+                    perm_requested.push(tc.name.clone())
+                    .AllowOnce
+                },
+                { l => sent.push(l.clone()) },
+            )
+            std.tasks.Task.join_ok(move srv)
+        }
+
+        assert perm_requested.len() == 2
+        assert perm_requested[0] == "mcp__intern__intern_reply"
+        assert perm_requested[1] == "mcp__intern__zeta_fail"
+        let tok_t = captured_tok_tools.with_mutex { mut s => s.clone() }
+        let chat_t = captured_chat_tools.with_mutex { mut s => s.clone() }
+        assert !tok_t.is_empty() && tok_t == chat_t
+        let t2 = captured_turn2_body.with_mutex { mut s => s.clone() }
+        assert t2.contains("replied:hello room|token=tok-99|cwd=${root}|trace=tr-7")
+        let t3 = captured_turn3_body.with_mutex { mut s => s.clone() }
+        assert t3.contains("mcp-err:bad input")
+        assert t3.contains("\"is_error\":true")
+
+        let saw_ok_mcp = false
+        let saw_err_mcp = false
+        for i in 0..sent.len() {
+            if sent[i].contains("replied:hello room") && sent[i].contains("\"status\":\"completed\"") {
+                saw_ok_mcp = true
+            }
+            if sent[i].contains("mcp-err:bad input") && sent[i].contains("\"status\":\"failed\"") {
+                saw_err_mcp = true
+            }
+        }
+        assert saw_ok_mcp && saw_err_mcp
+
+        sent.clear()
+        handle_acp_message(
+            mut state,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/close\",\"params\":{\"sessionId\":\"${sid}\"}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        assert sent.len() == 1 && sent[0].contains("\"result\":{}")
+        assert !pid_is_alive(child_pid)
+
+        let state_eof = AcpState.new(move AcpConfig {
+            base_url
+            cwd: root.clone()
+            auto_approve: true
+            builtin_tools: redquill_swe_core.BuiltinTools.none()
+        })
+        init_acp_state(mut state_eof)
+        sent.clear()
+        handle_acp_message(
+            mut state_eof,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"${sid}\",\"cwd\":\"${root}\",\"mcpServers\":[{\"name\":\"intern\",\"command\":\"python3\",\"args\":[\"${script_path}\"],\"env\":[]}]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        assert sent.len() == 1
+        let resume_pids = mcp_session_pids(state_eof.mcp_pool, sid)
+        assert resume_pids.len() == 1
+        let pid_after_resume = resume_pids[0]
+        assert pid_is_alive(pid_after_resume)
+
+        sent.clear()
+        handle_acp_message(
+            mut state_eof,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/load\",\"params\":{\"sessionId\":\"${sid}\",\"cwd\":\"${root}\",\"mcpServers\":[{\"name\":\"intern\",\"command\":\"python3\",\"args\":[\"${script_path}\"],\"env\":[]}]}}",
+            { _ => false },
+            { _ => () },
+            { _ => () },
+            { _, _, _, _ => .AllowOnce },
+            { l => sent.push(l.clone()) },
+        )
+        assert !pid_is_alive(pid_after_resume)
+        let load_pids = mcp_session_pids(state_eof.mcp_pool, sid)
+        assert load_pids.len() == 1
+        let pid_after_load = load_pids[0]
+        assert pid_is_alive(pid_after_load)
+
+        AcpState.close(move state_eof)
+        assert !pid_is_alive(pid_after_load)
     }
 }

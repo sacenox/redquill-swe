@@ -40,6 +40,13 @@ pub fn is_read_only_tool(name: str) -> bool {
     }
 }
 
+pub fn is_builtin_tool(name: str) -> bool {
+    match name {
+        "read" | "edit" | "search" | "outline" | "write" | "bash" => true
+        _ => false
+    }
+}
+
 priv fn resolve_write_target(abs_path: str) -> str needs { std.sys.Fs } {
     if (try std.path.resolve(abs_path)) is .Ok(canon) {
         return canon
@@ -516,6 +523,22 @@ priv fn execute_read_only_call(workspace_root: str, cwd: str, call: redquill_swe
             target: call.name.clone()
         }
     }
+}
+
+pub fn execute_tool_call_checked(
+    mut ctx: ToolContext,
+    builtins: redquill_swe_core.BuiltinTools,
+    turn: u64,
+    call: redquill_swe_core.ToolCallData,
+) -> ToolOutput needs { std.sys.Fs, std.sys.Process } {
+    if is_builtin_tool(call.name) && !builtins.is_enabled(call.name) {
+        return ToolOutput {
+            content: "tool '${call.name}' is disabled"
+            is_error: true
+            target: call.name.clone()
+        }
+    }
+    execute_tool_call(mut ctx, turn, call)
 }
 
 pub fn execute_tool_call(mut ctx: ToolContext, turn: u64, call: redquill_swe_core.ToolCallData) -> ToolOutput needs { std.sys.Fs, std.sys.Process } {
