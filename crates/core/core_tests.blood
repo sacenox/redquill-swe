@@ -1155,3 +1155,24 @@ test "sse parser tracks wire finish, handles missing index, duplicate name, spar
     let bad_bytes: Vec<u8> = [0xffu8, 0xfeu8, '\n']
     assert (try p_utf8.feed_bytes(bad_bytes)).is_err()
 }
+
+test "sse parser accepts live redquill 01a3b3a timings alias keys" {
+    let p = SseStreamParser.new()
+    let c1 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+    let c2 = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":279,\"completion_tokens\":131},\"timings\":{\"prefill_ms\":776.7,\"decode_ms\":6329.8,\"prompt_per_second\":359.1,\"predicted_per_second\":20.66,\"accept_rate\":86.1,\"avg_tok_per_step\":3.43,\"thinking_tokens\":42,\"thinking_capped\":false}}\n\n"
+    let c3 = "data: [DONE]\n\n"
+    let _ = p.feed_bytes(c1)?
+    let _ = p.feed_bytes(c2)?
+    let _ = p.feed_bytes(c3)?
+    let turn = p.finish()?
+    assert turn.usage.has_prompt_ms
+    assert turn.usage.has_predicted_ms
+    assert turn.usage.prefill_ms > 776.69 && turn.usage.prefill_ms < 776.71
+    assert turn.usage.decode_ms > 6329.79 && turn.usage.decode_ms < 6329.81
+    assert turn.usage.prompt_tps > 359.09 && turn.usage.prompt_tps < 359.11
+    assert turn.usage.decode_tps > 20.65 && turn.usage.decode_tps < 20.67
+    assert turn.usage.draft_accept_rate == 86.1
+    assert turn.usage.avg_tok_per_step > 3.42 && turn.usage.avg_tok_per_step < 3.44
+    assert turn.usage.thinking_tokens == 42
+    assert !turn.usage.thinking_capped
+}

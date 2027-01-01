@@ -356,6 +356,11 @@ priv fn get_f64_or_u64_field(v: std.json.Value, key: str) -> Option<f64> {
     .None
 }
 
+priv fn get_f64_or_u64_field_alias(v: std.json.Value, primary: str, alias: str) -> Option<f64> {
+    if get_f64_or_u64_field(v, primary) is .Some(f) { return .Some(f) }
+    get_f64_or_u64_field(v, alias)
+}
+
 priv fn get_bool_field(v: std.json.Value, key: str) -> Option<bool> {
     if v.get_view(key) is .Some(fv) {
         fv.as_bool()
@@ -442,11 +447,11 @@ priv fn apply_usage_and_timings(mut p: SseStreamParser, root: std.json.Value) {
             if get_u64_field(t, "predicted_n") is .Some(cn) && p.usage.completion_tokens == 0 {
                 p.usage.completion_tokens = cn
             }
-            if get_f64_or_u64_field(t, "prompt_ms") is .Some(pm) && pm >= 0.0 {
+            if get_f64_or_u64_field_alias(t, "prompt_ms", "prefill_ms") is .Some(pm) && pm >= 0.0 {
                 p.usage.prefill_ms = pm
                 p.usage.has_prompt_ms = true
             }
-            if get_f64_or_u64_field(t, "predicted_ms") is .Some(dm) && dm > 0.0 {
+            if get_f64_or_u64_field_alias(t, "predicted_ms", "decode_ms") is .Some(dm) && dm > 0.0 {
                 p.usage.decode_ms = dm
                 p.usage.has_predicted_ms = true
             }
@@ -456,7 +461,7 @@ priv fn apply_usage_and_timings(mut p: SseStreamParser, root: std.json.Value) {
             if get_f64_or_u64_field(t, "predicted_per_second") is .Some(dtps) && dtps >= 0.0 {
                 p.usage.decode_tps = dtps
             }
-            if get_f64_or_u64_field(t, "draft_accept_rate") is .Some(dar) && dar >= 0.0 {
+            if get_f64_or_u64_field_alias(t, "draft_accept_rate", "accept_rate") is .Some(dar) && dar >= 0.0 {
                 p.usage.draft_accept_rate = dar
             }
             if get_f64_or_u64_field(t, "avg_tok_per_step") is .Some(atps) && atps >= 0.0 {
