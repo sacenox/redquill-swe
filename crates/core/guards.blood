@@ -1517,7 +1517,7 @@ pub fn mask_epoch_observations(mut messages: Vec<ChatMessage>, keep_recent: u64 
 }
 
 pub const WALL_BUDGET_WRAP_UP_PROMPT: str = "Time budget reminder (~20% remaining): stop exploratory experiments, make sure all required builds and deliverables are cleanly regenerated and verified on disk, and finalize your solution."
-pub const SELF_REVIEW_PROMPT: str = "Before finishing, do one concise adversarial self-review against every requirement in the original task: (1) check for subtle edge cases, concurrency/ordering invariants, boundary inputs, or unaddressed requirements not covered by existing tests; (2) write and run a quick targeted test for any risky edge case you haven't directly verified; (3) ensure all modified/generated artifacts are cleanly built and left intact on disk, then conclude."
+pub const SELF_REVIEW_PROMPT: str = "Before finishing, do one concise adversarial self-review against every requirement in the task prompt: (1) check hidden invariants (concurrency/ordering, boundary inputs, error/leakage paths, or alternate entry points) that existing tests may not cover; (2) run one targeted test in `/tmp` (keep the repo clean!) for the riskiest unverified requirement and fix any gap you find; (3) re-run the project's full build/test check and verify all deliverables are intact on disk, then conclude."
 
 pub fn should_trigger_wall_budget_wrap_up(
     wall_budget_sec: u64,
@@ -1548,5 +1548,5 @@ pub fn should_trigger_self_review(check: SelfReviewCheck) -> bool {
         return true
     }
     let capped = if check.wall_budget_sec > 1_000_000_000u64 { 1_000_000_000u64 } else { check.wall_budget_sec }
-    check.elapsed_ms < capped * 650u64
+    check.elapsed_ms < capped * 780u64
 }
