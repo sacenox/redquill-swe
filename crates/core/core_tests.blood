@@ -1,21 +1,28 @@
 namespace redquill_swe_core
 
-test "hashline read formats anchors and caps at 250 lines" {
-    let buf = std.bytes.Bytes.with_capacity(4096)
-    for i in 1..=300 {
+test "hashline read formats anchors and caps at 2000 lines" {
+    let buf = std.bytes.Bytes.with_capacity(32768)
+    for i in 1..=2100 {
         buf.push_str("line_")
         buf.push_u64(i)
         buf.push_byte('\n')
     }
     let text = buf.to_str() ?? ""
     let out = format_read_window(text, 1, 0, DEFAULT_READ_LIMIT)
-    assert out.starts_with("[lines 1-250 of 300]\n")
+    assert DEFAULT_READ_LIMIT == 2000
+    assert MAX_READ_TOTAL_BYTES == 51200
+    assert out.starts_with("[lines 1-2000 of 2100]\n")
     let expected_l1 = format_hashed_line(1, "line_1")
     assert out.contains(expected_l1)
-    assert out.contains("[truncated: 50 more lines; pass start_line=251 to continue]")
-    let tail = format_read_window(text, 251, 300, DEFAULT_READ_LIMIT)
-    assert tail.starts_with("[lines 251-300 of 300]\n")
+    assert out.contains("[truncated: 100 more lines; pass start_line=2001 to continue]")
+    let tail = format_read_window(text, 2001, 2100, DEFAULT_READ_LIMIT)
+    assert tail.starts_with("[lines 2001-2100 of 2100]\n")
     assert !tail.contains("[truncated:")
+
+    let plain_full = format_read_window("alpha\nbeta\ngamma\n", 1, 0, 2000, MAX_READ_LINE_BYTES, MAX_READ_TOTAL_BYTES, true)
+    assert plain_full == "alpha\nbeta\ngamma"
+    let plain_slice = format_read_window("alpha\nbeta\ngamma\n", 2, 0, 1, MAX_READ_LINE_BYTES, MAX_READ_TOTAL_BYTES, true)
+    assert plain_slice.starts_with("beta\n\n[Showing lines 2-2 of 3. Use offset=3 to continue.]")
 }
 
 test "hashline batch edits apply bottom-up atomically with unified diff" {
@@ -106,25 +113,37 @@ test "str_replace mode handles exact single replace and rejects ambiguous match"
     }
 }
 
-test "spillover strips ANSI and virtualizes head 40 plus tail 80 lines" {
-    let buf = std.bytes.Bytes.with_capacity(8192)
-    for i in 1..=200 {
+test "spillover strips ANSI, normalizes CR, caps lines at 768B, and virtualizes tail 2000 lines / 50KB" {
+    assert MAX_INLINE_LINES == 2000
+    assert MAX_INLINE_BYTES == 51200
+    assert MAX_LINE_BYTES == 768
+    let buf = std.bytes.Bytes.with_capacity(32768)
+    for i in 1..=2100 {
         buf.push_str("\u{1b}[31mline_")
         buf.push_u64(i)
         buf.push_str("\u{1b}[0m\n")
     }
     let raw = buf.to_str() ?? ""
-    let v = virtualize_output(raw, ".redquill-swe/spill/1_bash.log")
+    let v = virtualize_output(raw, "/tmp/redquill-swe-spill-1-1-bash.log")
     assert v.spilled
-    assert v.total_lines == 200
+    assert v.total_lines == 2100
     assert !v.inline_text.contains("\u{1b}[31m")
-    assert v.inline_text.contains("line_1\n")
-    assert v.inline_text.contains("line_40\n")
-    assert !v.inline_text.contains("line_60\n")
-    assert v.inline_text.contains("line_121\n")
-    assert v.inline_text.contains("line_200")
-    assert v.inline_text.contains(".redquill-swe/spill/1_bash.log")
-    assert v.inline_text.contains("omitted 80 lines")
+    assert !v.inline_text.contains("line_1\n")
+    assert v.inline_text.contains("line_101\n")
+    assert v.inline_text.contains("line_2100")
+    assert v.inline_text.contains("[Showing lines 101-2100 of 2100. Full output: /tmp/redquill-swe-spill-1-1-bash.log]")
+
+    let cr_norm = normalize_carriage_returns("Downloading 10%\rDownloading 50%\rDownloading 100%\nnext\r\n")
+    assert cr_norm == "Downloading 100%\nnext\n"
+    let cr_eof = normalize_carriage_returns("step 1\rstep 2\r")
+    assert cr_eof == "step 2"
+
+    let long_buf = std.bytes.Bytes.with_capacity(2048)
+    for _ in 0..120 { long_buf.push_str("abcdefghij") }
+    let v_col = virtualize_output(long_buf.to_str() ?? "", "/tmp/redquill-swe-spill-1-2-col.log")
+    assert v_col.spilled
+    assert v_col.inline_text.contains("[... line truncated ...]")
+    assert v_col.inline_text.contains("/tmp/redquill-swe-spill-1-2-col.log")
 }
 
 test "spillover enforces hard byte cap on long single line" {
@@ -133,10 +152,66 @@ test "spillover enforces hard byte cap on long single line" {
         buf.push_str("abcdefghij")
     }
     let raw = buf.to_str() ?? ""
-    let v = virtualize_output(raw, ".redquill-swe/spill/2_bash.log", 40, 80, 2048)
+    let v = virtualize_output(raw, "/tmp/redquill-swe-spill-1-2-byte.log", 2000, 2048)
     assert v.spilled
-    assert v.inline_text.len() <= 2200
-    assert v.inline_text.contains(".redquill-swe/spill/2_bash.log")
+    assert v.inline_text.len() <= 2048
+    assert v.inline_text.contains("/tmp/redquill-swe-spill-1-2-byte.log")
+}
+
+test "minimize_bash_output collapses pytest, cargo, and git noise while preserving failures and respecting | cat" {
+    let py_buf = std.bytes.Bytes.with_capacity(8192)
+    py_buf.push_str("collected 120 items\n")
+    for i in 1..=100 {
+        py_buf.push_str("tests/test_suite_alpha.py::test_case_")
+        py_buf.push_u64(i)
+        py_buf.push_str(" PASSED [ 50%]\n")
+    }
+    py_buf.push_str("tests/test_suite_alpha.py::test_broken FAILED [ 99%]\n")
+    py_buf.push_str("E   AssertionError: expected 42 == 41\n")
+    py_buf.push_str("1 failed, 100 passed in 1.23s\n")
+    let py_raw = py_buf.to_str() ?? ""
+    assert py_raw.len() > MINIMIZE_THRESHOLD_BYTES
+
+    let min_py = minimize_bash_output(py_raw, "pytest -v")
+    assert min_py.minimized
+    assert min_py.collapsed_lines >= 99
+    assert min_py.text.contains("collapsed 100 passing test lines")
+    assert min_py.text.contains("test_broken FAILED")
+    assert min_py.text.contains("AssertionError: expected 42 == 41")
+    assert min_py.text.contains("1 failed, 100 passed")
+
+    let bypassed = minimize_bash_output(py_raw, "pytest -v | cat")
+    assert !bypassed.minimized
+    assert bypassed.text == py_raw
+
+    let cargo_buf = std.bytes.Bytes.with_capacity(8192)
+    for i in 1..=120 {
+        cargo_buf.push_str("   Compiling dep_crate_number_")
+        cargo_buf.push_u64(i)
+        cargo_buf.push_str(" v0.1.0 (/workspace/crates/dep)\n")
+    }
+    cargo_buf.push_str("error[E0308]: mismatched types\n")
+    cargo_buf.push_str("   Finished dev [unoptimized] target(s) in 4.2s\n")
+    let cargo_raw = cargo_buf.to_str() ?? ""
+    let min_cargo = minimize_bash_output(cargo_raw, "cargo build")
+    assert min_cargo.minimized
+    assert min_cargo.text.contains("collapsed 120 build progress lines")
+    assert min_cargo.text.contains("error[E0308]: mismatched types")
+
+    let git_buf = std.bytes.Bytes.with_capacity(8192)
+    for i in 1..=150 {
+        git_buf.push_str("Receiving objects: ")
+        git_buf.push_u64(i)
+        git_buf.push_str("% (100/150), 1.2 MiB | 5.0 MiB/s\n")
+    }
+    git_buf.push_str("Receiving objects: 100% (150/150), done.\n")
+    let min_git = minimize_bash_output(git_buf.to_str() ?? "", "git fetch")
+    assert min_git.minimized
+    assert min_git.text.contains("collapsed 150 git progress lines")
+    assert min_git.text.contains("100% (150/150), done.")
+
+    let small = minimize_bash_output("test_a PASSED\ntest_b PASSED\ntest_c PASSED\n", "pytest -v")
+    assert !small.minimized
 }
 
 test "thinking governor avoids code-quote false positives and catches long spinning loops" {
@@ -284,23 +359,31 @@ test "sse stream parser handles reasoning_content, tool_calls, usage, timings, a
 }
 
 test "request json echoes reasoning_content verbatim and sets is_error on failed tool results" {
-    let prompt = system_prompt(.Hashline)
-    assert prompt.len() < 3000
+    let prompt = system_prompt(.Hashline, "Inkling-2-Mini", "/workspace/app")
+    assert prompt.len() < 2600
+    assert prompt.contains("<tools>") && prompt.contains("</tools>")
+    assert prompt.contains("<rules>") && prompt.contains("</rules>")
+    assert prompt.contains("<model>\nInkling-2-Mini\n</model>")
+    assert prompt.contains("<cwd>\n/workspace/app\n</cwd>")
+    assert prompt.contains("Use bash for file operations like ls, rg, find.")
+    assert prompt.contains("Use read to examine files instead of cat or sed.")
+    assert prompt.contains("Use edit for targeted changes. Batch changes to one file in a single call.")
+    assert prompt.contains("Use write only for new files or complete rewrites.")
+    assert prompt.contains("Be concise in your responses.")
+    assert prompt.contains("Forward-only")
     assert !prompt.contains("think carefully")
     assert !prompt.contains("verify twice")
     assert !prompt.contains("never use")
     assert !prompt.contains("heredoc")
     assert !prompt.contains("<<'EOF'")
     assert !prompt.contains("Reserve `bash` strictly")
-    assert prompt.contains("Forward-only")
-    assert prompt.contains("1-3 sentences")
-    let prompt_sr = system_prompt(.StrReplace)
-    assert prompt_sr.len() < 3000
+    let prompt_sr = system_prompt(.StrReplace, "Inkling-2-Mini", "/workspace/app")
+    assert prompt_sr.len() < 2600
     assert !prompt_sr.contains("never use")
     assert !prompt_sr.contains("<<'EOF'")
     assert !prompt_sr.contains("Reserve `bash` strictly")
     assert prompt_sr.contains("Forward-only")
-    assert prompt_sr.contains("1-3 sentences")
+    assert prompt_sr.contains("Be concise in your responses.")
     assert !prompt_sr.contains("line:hash|")
     let req = ChatRequest {
         model: "Inkling-2-Mini"
@@ -326,6 +409,7 @@ test "request json echoes reasoning_content verbatim and sets is_error on failed
         temperature: 1.0
         top_p: 1.0
         seed: .Some(42)
+        max_thinking_tokens: 6500
     }
     let body = encode_chat_request_json(req)
     let parsed = std.json.Value.parse(body)?
@@ -334,10 +418,12 @@ test "request json echoes reasoning_content verbatim and sets is_error on failed
     assert body.contains("\"is_error\":true")
     assert body.contains("\"reasoning_effort\":0.70")
     assert body.contains("\"seed\":42")
+    assert body.contains("\"max_thinking_tokens\":6500")
+    assert body.contains("\"thinking_loop_detect\":true")
     let schema_hl_str = tools_schema_json(.Hashline)
     let schema_val = std.json.Value.parse(schema_hl_str)?
     assert schema_val.len() == 6
-    let expected_order: Vec<str> = ["read", "edit", "search", "outline", "write", "bash"]
+    let expected_order: Vec<str> = ["read", "bash", "edit", "write", "search", "outline"]
     for i in 0..expected_order.len() {
         let name = if schema_val.at_view(i) is .Some(item) {
             if item.get_view("function") is .Some(fn_obj) {
@@ -347,6 +433,9 @@ test "request json echoes reasoning_content verbatim and sets is_error on failed
         assert name == expected_order[i]
     }
     assert schema_hl_str.contains("line:hash|")
+    assert schema_hl_str.contains("\"offset\"")
+    assert schema_hl_str.contains("\"limit\"")
+    assert schema_hl_str.contains("\"timeout\"")
     let schema_sr_str = tools_schema_json(.StrReplace)
     let schema_sr = std.json.Value.parse(schema_sr_str)?
     assert schema_sr.len() == 6
@@ -359,6 +448,8 @@ test "request json echoes reasoning_content verbatim and sets is_error on failed
         assert name == expected_order[i]
     }
     assert !schema_sr_str.contains("line:hash")
+    assert schema_sr_str.contains("\"oldText\"")
+    assert schema_sr_str.contains("\"newText\"")
 }
 
 test "epoch compaction triggers at 65 percent and renders tokenize text" {
@@ -877,8 +968,8 @@ test "thinking governor budget cap returns thinking_budget_exceeded and 0 disabl
     let default_cfg = RunConfig { task: "t" }
     assert DEFAULT_MAX_THINKING_CHARS == 24000
     assert default_cfg.max_thinking_chars == 24000
-    assert DEFAULT_MAX_THINKING_TOKENS == 3000
-    assert default_cfg.max_thinking_tokens == 3000
+    assert DEFAULT_MAX_THINKING_TOKENS == 6500
+    assert default_cfg.max_thinking_tokens == 6500
     assert default_cfg.min_kv_drop_tokens == MIN_KV_DROP_TOKENS
     assert MIN_KV_DROP_TOKENS == 128u32
 
@@ -1118,13 +1209,13 @@ test "guards watermark refreshes on fresh verify, tightens verification commands
 
     let utf8_buf = std.bytes.Bytes.with_capacity(4096)
     for _ in 0..500 { utf8_buf.push_str("αβγδε") }
-    let v = virtualize_output(utf8_buf.to_str() ?? "", ".redquill-swe/spill/u.log", 40, 80, 512)
+    let v = virtualize_output(utf8_buf.to_str() ?? "", "/tmp/redquill-swe-spill-u.log", 120, 512)
     assert v.spilled
     assert v.inline_text.len() <= 512
-    let v_tiny = virtualize_output(utf8_buf.to_str() ?? "", "", 40, 80, 32)
+    let v_tiny = virtualize_output(utf8_buf.to_str() ?? "", "", 120, 32)
     assert v_tiny.spilled
     assert v_tiny.inline_text.len() <= 32
-    assert !v_tiny.inline_text.contains("full output spilled to")
+    assert !v_tiny.inline_text.contains("Full output:")
 }
 
 test "sse parser tracks wire finish, handles missing index, duplicate name, sparse slots, aborted finish, and bad utf8" {
@@ -1325,4 +1416,101 @@ test "tools_schema_json_for filters builtins, canonicalizes MCP schemas, sorts d
     let req_tools_str = std.json.Value.parse(req_custom)?.get("tools")?.encode()
     let tok_tools_str = std.json.Value.parse(tok_custom)?.get("tools")?.encode()
     assert req_tools_str == tok_tools_str
+}
+
+test "parse_effort_value accepts off, low, medium, high aliases and numeric floats" {
+    assert parse_effort_value("off") is .Ok(v) && v == 0.0
+    assert parse_effort_value("LOW") is .Ok(v) && v > 0.19 && v < 0.21
+    assert parse_effort_value("medium") is .Ok(v) && v > 0.69 && v < 0.71
+    assert parse_effort_value("High") is .Ok(v) && v > 0.89 && v < 0.91
+    assert parse_effort_value("0.35") is .Ok(v) && v > 0.34 && v < 0.36
+    assert parse_effort_value("1.5").is_err()
+    assert parse_effort_value("ultra").is_err()
+}
+
+test "plan_kv_drop_candidates prioritizes superseded reads, empty searches, bulky outputs/args, then reasoning" {
+    let big_body = std.bytes.Bytes.with_capacity(1400)
+    for i in 1..=60 {
+        big_body.push_str("payload_line_")
+        big_body.push_u64(i)
+        big_body.push_str("_padding_data\n")
+    }
+    let big_str = big_body.to_str() ?? ""
+    let big_write_args = "{\"path\":\"out.py\",\"content\":\"${big_str}\"}"
+    let msgs: Vec<ChatMessage> = [
+        .System { content: "sys" }
+        .User { content: "fix", images: [] }
+        .Assistant {
+            reasoning_content: "old reasoning turn 1"
+            content: ""
+            tool_calls: [
+                ToolCallData { id: "r_old", name: "read", arguments: "{\"path\":\"app.py\"}" }
+                ToolCallData { id: "s_empty", name: "search", arguments: "{\"pattern\":\"missing\"}" }
+            ]
+        }
+        .Tool { tool_call_id: "r_old", name: "read", content: big_str.clone(), is_error: false, spill_path: "", masked: false }
+        .Tool { tool_call_id: "s_empty", name: "search", content: "[search 'missing': 0 matches]", is_error: false, spill_path: "", masked: false }
+        .Assistant {
+            reasoning_content: "old reasoning turn 2"
+            content: ""
+            tool_calls: [
+                ToolCallData { id: "w_big", name: "write", arguments: big_write_args }
+                ToolCallData { id: "b_big", name: "bash", arguments: "{\"command\":\"make\"}" }
+            ]
+        }
+        .Tool { tool_call_id: "w_big", name: "write", content: "[wrote out.py]", is_error: false, spill_path: "", masked: false }
+        .Tool { tool_call_id: "b_big", name: "bash", content: "${big_str}${big_str}", is_error: false, spill_path: "", masked: false }
+        .Assistant {
+            reasoning_content: "latest turn"
+            content: ""
+            tool_calls: [ToolCallData { id: "r_new", name: "read", arguments: "{\"path\":\"./app.py\"}" }]
+        }
+        .Tool { tool_call_id: "r_new", name: "read", content: "new content", is_error: false, spill_path: "", masked: false }
+    ]
+    let plan = plan_kv_drop_candidates(msgs)
+    assert plan.len() == 6
+    assert plan[0].kind is .SupersededRead && plan[0].msg_index == 3
+    assert plan[1].kind is .EmptySearch && plan[1].msg_index == 4
+    assert plan[2].kind is .BulkyToolOutput && plan[2].msg_index == 7
+    assert plan[3].kind is .BulkyWriteEditArgs && plan[3].msg_index == 5 && plan[3].tool_call_index == 0
+    assert plan[4].kind is .Reasoning && plan[4].msg_index == 2
+    assert plan[5].kind is .Reasoning && plan[5].msg_index == 5
+
+    let arg_cands = kv_drop_tool_args_candidates("{\"path\":\"out.py\",\"content\":\"line1\\n${big_str}\"}")
+    assert !arg_cands.is_empty()
+    assert arg_cands[arg_cands.len() - 1] == "{\"path\":\"out.py\",\"content\":\"\"}"
+}
+
+test "canonicalize_loop_key and LoopGuard catch near-identical failing commands differing by timestamps, PIDs, and line numbers" {
+    let k1 = canonicalize_loop_key("pytest tests/a.py -k t1 --basetemp=/tmp/run_12345")
+    let k2 = canonicalize_loop_key("pytest   tests/a.py -k t2 --basetemp=/tmp/run_98765")
+    assert k1 == k2
+
+    let lg = LoopGuard.new(2, 3)
+    assert lg.record_failure("bash", "pytest -k t1 --pid 101", "AssertionError at line 42 (2027-01-02 10:01:01 0x7fff1234)") is .Ok
+    assert lg.record_failure("bash", "pytest  -k t2 --pid 202", "AssertionError at line 88 (2027-01-02 10:02:05 0x7fffabcd)") is .Ok
+    let v3 = lg.record_failure("bash", "pytest -k t3 --pid 303", "AssertionError at line 99 (2027-01-02 10:03:09 0x0000beef)")
+    assert v3 is .PivotRequired { count: 3, .. }
+    lg.record_success("bash", "pytest -k t4 --pid 404")
+    assert lg.record_failure("bash", "pytest -k t5 --pid 505", "AssertionError at line 12 (2027-01-02 10:04:01 0x11112222)") is .Ok
+}
+
+test "apply_str_replace_batch applies pi-style batched edits atomically" {
+    let src = "alpha = 1\nbeta = 2\ngamma = 3\n"
+    let ok = apply_str_replace_batch(src, "f.py", [
+        StrReplaceEdit { old_str: "alpha = 1", new_str: "alpha = 10" }
+        StrReplaceEdit { old_str: "gamma = 3", new_str: "gamma = 30" }
+    ])
+    match ok {
+        .Applied { content, lines_added, lines_removed, .. } => {
+            assert content == "alpha = 10\nbeta = 2\ngamma = 30\n"
+            assert lines_added == 2 && lines_removed == 2
+        }
+        _ => assert false
+    }
+    let bad = apply_str_replace_batch(src, "f.py", [
+        StrReplaceEdit { old_str: "alpha = 1", new_str: "alpha = 10" }
+        StrReplaceEdit { old_str: "missing", new_str: "x" }
+    ])
+    assert bad is .Mismatch { .. }
 }

@@ -921,6 +921,9 @@ pub struct AcpToolResultView {
     pub file_diff: Option<redquill_swe_core.FileDiff>
     pub path: str
     pub line: Option<u64>
+    pub exit_code: Option<i64> = .None
+    pub elapsed_ms: Option<u64> = .None
+    pub cwd: str = ""
 }
 
 pub fn encode_tool_call_update_body(tc: AcpToolCallView) -> str {
@@ -982,6 +985,18 @@ pub fn encode_tool_result_update_body(tr: AcpToolResultView) -> str {
     if !diff.is_empty() {
         u.push_str(",\"unifiedDiff\":")
         std.json.push_str(mut u, diff)
+    }
+    if tr.exit_code is .Some(code) {
+        u.push_str(",\"exitCode\":")
+        u.push_i64(code)
+    }
+    if tr.elapsed_ms is .Some(ms) {
+        u.push_str(",\"elapsedMs\":")
+        u.push_u64(ms)
+    }
+    if !tr.cwd.is_empty() {
+        u.push_str(",\"cwd\":")
+        std.json.push_str(mut u, tr.cwd)
     }
     u.push_byte('}')
     push_locations_json(mut u, tr.path, tr.line)
@@ -1064,7 +1079,7 @@ pub fn encode_acp_event_update(
             push_locations_json(mut u, start_path, start_line)
             u.push_byte('}')
         }
-        .ToolResult { id, name, is_error, output, spill_path, file_diff, .. } => {
+        .ToolResult { id, name, is_error, output, spill_path, file_diff, exit_code, elapsed_ms, cwd, .. } => {
             if name == "bash" {
                 update_cwd_from_bash_output(mut tracker, output)
             }
@@ -1092,6 +1107,9 @@ pub fn encode_acp_event_update(
                 file_diff: redquill_swe_core.clone_file_diff_opt(file_diff)
                 path
                 line
+                exit_code
+                elapsed_ms
+                cwd: cwd.clone()
             })
             let params = encode_session_update_params(session_id, body)
             return .Some(encode_rpc_notification("session/update", params))

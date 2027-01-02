@@ -549,9 +549,9 @@ test "kv drop e2e: exact drop commits compacted history and records metrics over
             assert metrics.epochs == 1
             assert epoch_compacts == 0
             assert kv_kinds.len() == 3
-            assert kv_kinds[0] == "reasoning"
+            assert kv_kinds[0] == "tool_prefix"
             assert kv_kinds[1] == "reasoning"
-            assert kv_kinds[2] == "tool_prefix"
+            assert kv_kinds[2] == "reasoning"
 
             let (srv_drops, srv_dropped_toks, turn4_body) = srv_state.with_mutex { mut st =>
                 let (dc, dt, lb) = st
@@ -1038,12 +1038,12 @@ test "kv drop e2e: low threshold 0.04 at 65536 ctx executes oldest-first drops a
             assert epoch_compacts == 0
             assert drop_events.len() == 3
             let (t0, k0, s0) = drop_events[0]
-            let (t1, k1, s1) = drop_events[1]
-            let (t2, k2, _) = drop_events[2]
+            let (t1, k1, _) = drop_events[1]
+            let (t2, k2, s2) = drop_events[2]
             assert t0 == 3 && k0 == "reasoning"
-            assert t1 == 4 && k1 == "reasoning"
-            assert t2 == 4 && k2 == "tool_prefix"
-            assert s0 < s1
+            assert t1 == 4 && k1 == "tool_prefix"
+            assert t2 == 4 && k2 == "reasoning"
+            assert s0 < s2
 
             let (ok_drops, rej_drops, turn4_body) = srv_state.with_mutex { mut st =>
                 let (ok_c, rej_c, lb) = st
@@ -1323,7 +1323,7 @@ test "parse_cli parses --max-thinking-chars and --max-thinking-tokens across run
     match r_def {
         .Run { config } => {
             assert config.max_thinking_chars == 24000
-            assert config.max_thinking_tokens == 3000
+            assert config.max_thinking_tokens == 6500
         }
         _ => assert false
     }
@@ -1628,8 +1628,9 @@ test "thinking budget abort preserves tail excerpt, bypasses next turn, re-arms 
                 out
             }
             assert bodies.len() == 5
-            assert bodies[0].contains("\"max_thinking_tokens\":3000")
-            assert bodies[1].contains("\"max_thinking_tokens\":3000")
+            assert bodies[0].contains("\"max_thinking_tokens\":6500")
+            assert bodies[0].contains("\"thinking_loop_detect\":true")
+            assert bodies[1].contains("\"max_thinking_tokens\":6500")
             assert bodies[1].contains("Thinking budget reached for this turn")
             assert bodies[1].contains("[reasoning interrupted; partial conclusion: ...")
             assert bodies[1].contains("TAIL_CONCLUSION_KEEP]")
@@ -2370,6 +2371,235 @@ test "AgentSession preserves custom prompt across set_edit_mode, rejects disable
             let t_tools = seen_tok_tools.with_mutex { mut s => s.clone() }
             let c_tools = seen_chat_tools.with_mutex { mut s => s.clone() }
             assert !t_tools.is_empty() && t_tools == c_tools
+        }
+    }
+}
+
+test "parse_cli parses effort string aliases off, low, medium, high" {
+    match parse_cli(["run", "--effort", "low", "task"])? {
+        .Run { config } => assert config.effort > 0.19 && config.effort < 0.21
+        _ => assert false
+    }
+    match parse_cli(["acp", "--effort", "high"])? {
+        .Acp { config } => assert config.effort > 0.89 && config.effort < 0.91
+        _ => assert false
+    }
+    match parse_cli(["web", "--effort", "off"])? {
+        .Web { config } => assert config.effort == 0.0
+        _ => assert false
+    }
+    match parse_cli(["run", "--effort", "medium", "task"])? {
+        .Run { config } => assert config.effort > 0.69 && config.effort < 0.71
+        _ => assert false
+    }
+    assert (try parse_cli(["run", "--effort", "bogus", "task"])).is_err()
+}
+
+test "bash workspace mutation resets exploration_nudge and triggers completion gate" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_bash_mut_nudge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "readme.txt"), "hello\n")?
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        scope {
+            let srv = fork {
+                let step: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, _)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 200u16, "OK", "{\"count\":40,\"tokens\":[]}")
+                    } else if head.path == "/v1/chat/completions" {
+                        step += 1
+                        if step == 1 {
+                            let bash_edit = "{\"id\":\"c1\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tc_b1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf 'patched' > app.py\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":10,\"cached_tokens\":0}}"
+                            send_mock_http_json(cfd, 200u16, "OK", bash_edit)
+                        } else if step <= 16 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("r_${step}", "readme.txt", "", 80))
+                        } else if step == 17 {
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("finished without tests", 100))
+                        } else {
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("done after gate", 110))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg = redquill_swe_core.RunConfig {
+                task: "edit via bash then inspect"
+                base_url
+                model: "Inkling-2-Mini"
+                max_turns: 22
+                cwd: root
+            }
+            let saw_nudge = false
+            let saw_gate = false
+            let m = run_agent(cfg, "run_bash_mut") { ev =>
+                if ev is .GuardTriggered { kind, .. } {
+                    if kind == "exploration_nudge" { saw_nudge = true }
+                    if kind == "completion_gate" { saw_gate = true }
+                }
+            }
+            std.tasks.Task.join_ok(move srv)
+
+            assert m.outcome is .Completed
+            assert !saw_nudge
+            assert saw_gate
+        }
+    }
+}
+
+test "empty completion retries up to twice before exiting cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_empty_retry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        scope {
+            let srv = fork {
+                let step: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, _)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 200u16, "OK", "{\"count\":40,\"tokens\":[]}")
+                    } else if head.path == "/v1/chat/completions" {
+                        step += 1
+                        if step <= 2 {
+                            let empty_stop = "{\"id\":\"e_${step}\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"reasoning_content\":\"thinking only\",\"content\":\"\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":20,\"cached_tokens\":0}}"
+                            send_mock_http_json(cfd, 200u16, "OK", empty_stop)
+                        } else {
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("recovered final answer", 80))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg = redquill_swe_core.RunConfig {
+                task: "answer concisely"
+                base_url
+                model: "Inkling-2-Mini"
+                max_turns: 6
+                cwd: root
+            }
+            let retry_count: u64 = 0
+            let m = run_agent(cfg, "run_empty_retry") { ev =>
+                if ev is .GuardTriggered { kind, .. } && kind == "empty_completion_retry" {
+                    retry_count += 1
+                }
+            }
+            std.tasks.Task.join_ok(move srv)
+
+            assert m.outcome is .Completed
+            assert retry_count == 2
+            assert m.turns == 3
+            assert m.final_text == "recovered final answer"
+        }
+    }
+}
+
+test "bash non-zero exit omits wire is_error while preserving ToolResult exit_code metadata and failing verification" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_bash_wire_err")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        let turn2_body: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move turn2_body)
+
+        scope {
+            let srv = fork {
+                let b_bg = turn2_body.share()
+                defer std.sync.Shared.release_mutex(move b_bg)
+                let step: u64 = 0
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, body)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 200u16, "OK", "{\"count\":40,\"tokens\":[]}")
+                    } else if head.path == "/v1/chat/completions" {
+                        step += 1
+                        if step == 1 {
+                            let call = "{\"id\":\"b1\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo fail_msg && exit 3\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10,\"cached_tokens\":0}}"
+                            send_mock_http_json(cfd, 200u16, "OK", call)
+                        } else {
+                            b_bg.with_mutex { mut s => s = body.clone() }
+                            send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("saw exit 3", 80))
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg = redquill_swe_core.RunConfig {
+                task: "run bash"
+                base_url
+                model: "Inkling-2-Mini"
+                max_turns: 4
+                cwd: root
+            }
+            let saw_exit: Option<i64> = .None
+            let saw_elapsed: Option<u64> = .None
+            let saw_is_err = true
+            let m = run_agent(cfg, "run_bash_wire") { ev =>
+                if ev is .ToolResult { name, is_error, exit_code, elapsed_ms, .. } && name == "bash" {
+                    saw_is_err = is_error
+                    saw_exit = exit_code
+                    saw_elapsed = elapsed_ms
+                }
+            }
+            std.tasks.Task.join_ok(move srv)
+
+            assert m.outcome is .Completed
+            assert !saw_is_err
+            assert saw_exit == .Some(3)
+            assert saw_elapsed is .Some(_)
+            let req2 = turn2_body.with_mutex { mut s => s.clone() }
+            assert req2.contains("Command exited with code 3")
+            assert !req2.contains("\"is_error\":true")
+            assert !req2.contains("[exit_code=")
         }
     }
 }

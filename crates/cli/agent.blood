@@ -44,6 +44,7 @@ pub struct AgentSession {
     pub last_context_tokens: u64
     pub last_context_exact: bool
     pub edited_files: Vec<str>
+    pub has_workspace_edits: bool
     pub actions_taken: Vec<str>
     pub last_verify_failed: bool
     pub last_verify_summary: str
@@ -70,7 +71,7 @@ pub fn AgentSession.new(id: str, cfg: redquill_swe_core.RunConfig) -> AgentSessi
             .None => .None
         }
     }
-    let sys_prompt = redquill_swe_core.build_system_prompt(cfg.edit_mode, cfg.builtin_tools, prompt_cfg)
+    let sys_prompt = redquill_swe_core.build_system_prompt(cfg.edit_mode, cfg.builtin_tools, prompt_cfg, cfg.model, workspace_root)
     let frozen_tools_json = redquill_swe_core.tools_schema_json_for(cfg.edit_mode, cfg.builtin_tools, [])
     AgentSession {
         id: id.clone()
@@ -110,6 +111,7 @@ pub fn AgentSession.new(id: str, cfg: redquill_swe_core.RunConfig) -> AgentSessi
         last_context_tokens: 0
         last_context_exact: false
         edited_files: []
+        has_workspace_edits: false
         actions_taken: []
         last_verify_failed: false
         last_verify_summary: ""
@@ -139,7 +141,7 @@ pub fn AgentSession.set_edit_mode(mut s: AgentSession, mode: redquill_swe_core.E
     s.frozen_tools_json = redquill_swe_core.tools_schema_json_for(mode, s.builtin_tools, s.extra_tools)
     if !s.messages.is_empty() {
         s.messages[0] = .System {
-            content: redquill_swe_core.build_system_prompt(mode, s.builtin_tools, s.system_prompt_cfg)
+            content: redquill_swe_core.build_system_prompt(mode, s.builtin_tools, s.system_prompt_cfg, s.model, s.cwd)
         }
     }
 }
@@ -497,153 +499,35 @@ priv fn run_kv_drop_pass(
     if tokens_before.len() <= redquill_swe_core.KV_DROP_SWA_TAIL_MARGIN + 1 {
         return (0, 0, 0.0, tokens_before.len())
     }
-    let last_assistant_idx: u64 = 0
-    let has_assistant = false
-    for i in 2..s.messages.len() {
-        if s.messages[i] is .Assistant { .. } {
-            last_assistant_idx = i
-            has_assistant = true
-        }
-    }
-    if !has_assistant {
-        return (0, 0, 0.0, tokens_before.len())
-    }
-    for i in 2..last_assistant_idx {
+    let plan = redquill_swe_core.plan_kv_drop_candidates(s.messages)
+    for p_idx in 0..plan.len() {
         if redquill_swe_core.below_kv_drop_target(tokens_before.len(), s.max_ctx, s.kv_drop_threshold) { break }
         if !s.kv_drop_supported || !s.tokenize_supported { break }
-        let orig_reasoning = ""
-        let orig_content = ""
-        let orig_calls: Vec<redquill_swe_core.ToolCallData> = []
-        let eligible = false
-        match s.messages[i] {
-            .Assistant { reasoning_content, content, tool_calls } => {
-                if !reasoning_content.is_empty() {
-                    orig_reasoning = reasoning_content.clone()
-                    orig_content = content.clone()
-                    orig_calls = clone_tool_calls(tool_calls)
-                    eligible = true
-                }
-            }
-            _ => {}
-        }
-        if !eligible { continue }
-        s.messages[i] = .Assistant {
-            reasoning_content: ""
-            content: orig_content.clone()
-            tool_calls: clone_tool_calls(orig_calls)
-        }
-        let tok_res = try tokenize_messages(s.base_url, s.messages, tools_json, s.effort, is_cancelled)
-        match tok_res {
-            .Ok(.Exact { tokens: tokens_after, .. }) => {
-                let span_opt = redquill_swe_core.find_exact_single_span_drop(tokens_before, tokens_after)
-                if span_opt is .Some((start_pos, end_pos)) && (end_pos - start_pos) >= s.min_kv_drop_tokens {
-                    let drop_res = try drop_kv_span(s.base_url, start_pos, end_pos, is_cancelled)
-                    match drop_res {
-                        .Ok(.Dropped { dropped, full_kv_len, logical_pos, drop_ms }) => {
-                            tokens_before = tokens_after
-                            drops_count += 1
-                            tokens_dropped += dropped
-                            drop_ms_total += drop_ms
-                            emit_session_event(mut s, .KvDrop {
-                                turn
-                                kind: "reasoning"
-                                start_pos
-                                end_pos
-                                dropped
-                                full_kv_len
-                                logical_pos
-                                drop_ms
-                            }, on_event)
-                        }
-                        .Ok(.Rejected { .. }) => {
-                            s.messages[i] = .Assistant {
-                                reasoning_content: orig_reasoning
-                                content: orig_content
-                                tool_calls: orig_calls
-                            }
-                            continue
-                        }
-                        .Ok(.Unsupported) => {
-                            s.messages[i] = .Assistant {
-                                reasoning_content: orig_reasoning
-                                content: orig_content
-                                tool_calls: orig_calls
-                            }
-                            s.kv_drop_supported = false
-                            break
-                        }
-                        .Err(_) => {
-                            s.messages[i] = .Assistant {
-                                reasoning_content: orig_reasoning
-                                content: orig_content
-                                tool_calls: orig_calls
-                            }
-                            break
+        let cand = plan[p_idx]
+        let i = cand.msg_index
+        if i >= s.messages.len() { continue }
+        match cand.kind {
+            .Reasoning => {
+                let orig_reasoning = ""
+                let orig_content = ""
+                let orig_calls: Vec<redquill_swe_core.ToolCallData> = []
+                let eligible = false
+                match s.messages[i] {
+                    .Assistant { reasoning_content, content, tool_calls } => {
+                        if !reasoning_content.is_empty() {
+                            orig_reasoning = reasoning_content.clone()
+                            orig_content = content.clone()
+                            orig_calls = clone_tool_calls(tool_calls)
+                            eligible = true
                         }
                     }
-                } else {
-                    s.messages[i] = .Assistant {
-                        reasoning_content: orig_reasoning
-                        content: orig_content
-                        tool_calls: orig_calls
-                    }
+                    _ => {}
                 }
-            }
-            .Ok(.Unsupported) => {
+                if !eligible { continue }
                 s.messages[i] = .Assistant {
-                    reasoning_content: orig_reasoning
-                    content: orig_content
-                    tool_calls: orig_calls
-                }
-                s.tokenize_supported = false
-                s.chat_tokenize_supported = false
-                break
-            }
-            .Err(_) => {
-                s.messages[i] = .Assistant {
-                    reasoning_content: orig_reasoning
-                    content: orig_content
-                    tool_calls: orig_calls
-                }
-                break
-            }
-        }
-    }
-    if s.kv_drop_supported && s.tokenize_supported && !redquill_swe_core.below_kv_drop_target(tokens_before.len(), s.max_ctx, s.kv_drop_threshold) {
-        for i in 2..last_assistant_idx {
-            if redquill_swe_core.below_kv_drop_target(tokens_before.len(), s.max_ctx, s.kv_drop_threshold) { break }
-            if !s.kv_drop_supported || !s.tokenize_supported { break }
-            let orig_id = ""
-            let orig_name = ""
-            let orig_content = ""
-            let orig_err = false
-            let orig_spill = ""
-            let eligible = false
-            match s.messages[i] {
-                .Tool { tool_call_id, name, content, is_error, spill_path, masked } => {
-                    if !masked && content.len() > redquill_swe_core.KV_DROP_TOOL_MIN_CHARS {
-                        orig_id = tool_call_id.clone()
-                        orig_name = name.clone()
-                        orig_content = content.clone()
-                        orig_err = is_error
-                        orig_spill = spill_path.clone()
-                        eligible = true
-                    }
-                }
-                _ => {}
-            }
-            if !eligible { continue }
-            let candidates = redquill_swe_core.kv_drop_tool_prefix_candidates(orig_content, 3)
-            if candidates.is_empty() { continue }
-            let stop_pass = false
-            for c_idx in 0..candidates.len() {
-                s.messages[i] = .Tool {
-                    tool_call_id: orig_id.clone()
-                    name: orig_name.clone()
-                    content: candidates[c_idx].clone()
-                    is_error: orig_err
-                    spill_path: orig_spill.clone()
-                    masked: true
+                    reasoning_content: ""
+                    content: orig_content.clone()
+                    tool_calls: clone_tool_calls(orig_calls)
                 }
                 let tok_res = try tokenize_messages(s.base_url, s.messages, tools_json, s.effort, is_cancelled)
                 match tok_res {
@@ -659,7 +543,7 @@ priv fn run_kv_drop_pass(
                                     drop_ms_total += drop_ms
                                     emit_session_event(mut s, .KvDrop {
                                         turn
-                                        kind: "tool_prefix"
+                                        kind: cand.kind.as_str()
                                         start_pos
                                         end_pos
                                         dropped
@@ -667,46 +551,279 @@ priv fn run_kv_drop_pass(
                                         logical_pos
                                         drop_ms
                                     }, on_event)
-                                    break
                                 }
                                 .Ok(.Rejected { .. }) => {
-                                    s.messages[i] = .Tool {
-                                        tool_call_id: orig_id.clone()
-                                        name: orig_name.clone()
-                                        content: orig_content.clone()
-                                        is_error: orig_err
-                                        spill_path: orig_spill.clone()
-                                        masked: false
+                                    s.messages[i] = .Assistant {
+                                        reasoning_content: orig_reasoning
+                                        content: orig_content
+                                        tool_calls: orig_calls
                                     }
-                                    break
+                                    continue
                                 }
                                 .Ok(.Unsupported) => {
-                                    s.messages[i] = .Tool {
-                                        tool_call_id: orig_id.clone()
-                                        name: orig_name.clone()
-                                        content: orig_content.clone()
-                                        is_error: orig_err
-                                        spill_path: orig_spill.clone()
-                                        masked: false
+                                    s.messages[i] = .Assistant {
+                                        reasoning_content: orig_reasoning
+                                        content: orig_content
+                                        tool_calls: orig_calls
                                     }
                                     s.kv_drop_supported = false
-                                    stop_pass = true
                                     break
                                 }
                                 .Err(_) => {
-                                    s.messages[i] = .Tool {
-                                        tool_call_id: orig_id.clone()
-                                        name: orig_name.clone()
-                                        content: orig_content.clone()
-                                        is_error: orig_err
-                                        spill_path: orig_spill.clone()
-                                        masked: false
+                                    s.messages[i] = .Assistant {
+                                        reasoning_content: orig_reasoning
+                                        content: orig_content
+                                        tool_calls: orig_calls
                                     }
-                                    stop_pass = true
                                     break
                                 }
                             }
                         } else {
+                            s.messages[i] = .Assistant {
+                                reasoning_content: orig_reasoning
+                                content: orig_content
+                                tool_calls: orig_calls
+                            }
+                        }
+                    }
+                    .Ok(.Unsupported) => {
+                        s.messages[i] = .Assistant {
+                            reasoning_content: orig_reasoning
+                            content: orig_content
+                            tool_calls: orig_calls
+                        }
+                        s.tokenize_supported = false
+                        s.chat_tokenize_supported = false
+                        break
+                    }
+                    .Err(_) => {
+                        s.messages[i] = .Assistant {
+                            reasoning_content: orig_reasoning
+                            content: orig_content
+                            tool_calls: orig_calls
+                        }
+                        break
+                    }
+                }
+            }
+            .BulkyWriteEditArgs => {
+                let orig_reasoning = ""
+                let orig_content = ""
+                let orig_calls: Vec<redquill_swe_core.ToolCallData> = []
+                let eligible = false
+                match s.messages[i] {
+                    .Assistant { reasoning_content, content, tool_calls } => {
+                        if cand.tool_call_index < tool_calls.len() {
+                            orig_reasoning = reasoning_content.clone()
+                            orig_content = content.clone()
+                            orig_calls = clone_tool_calls(tool_calls)
+                            eligible = true
+                        }
+                    }
+                    _ => {}
+                }
+                if !eligible { continue }
+                let arg_cands = redquill_swe_core.kv_drop_tool_args_candidates(orig_calls[cand.tool_call_index].arguments)
+                if arg_cands.is_empty() { continue }
+                let stop_pass = false
+                for c_idx in 0..arg_cands.len() {
+                    let mod_calls = clone_tool_calls(orig_calls)
+                    mod_calls[cand.tool_call_index].arguments = arg_cands[c_idx].clone()
+                    s.messages[i] = .Assistant {
+                        reasoning_content: orig_reasoning.clone()
+                        content: orig_content.clone()
+                        tool_calls: mod_calls
+                    }
+                    let tok_res = try tokenize_messages(s.base_url, s.messages, tools_json, s.effort, is_cancelled)
+                    match tok_res {
+                        .Ok(.Exact { tokens: tokens_after, .. }) => {
+                            let span_opt = redquill_swe_core.find_exact_single_span_drop(tokens_before, tokens_after)
+                            if span_opt is .Some((start_pos, end_pos)) && (end_pos - start_pos) >= s.min_kv_drop_tokens {
+                                let drop_res = try drop_kv_span(s.base_url, start_pos, end_pos, is_cancelled)
+                                match drop_res {
+                                    .Ok(.Dropped { dropped, full_kv_len, logical_pos, drop_ms }) => {
+                                        tokens_before = tokens_after
+                                        drops_count += 1
+                                        tokens_dropped += dropped
+                                        drop_ms_total += drop_ms
+                                        emit_session_event(mut s, .KvDrop {
+                                            turn
+                                            kind: cand.kind.as_str()
+                                            start_pos
+                                            end_pos
+                                            dropped
+                                            full_kv_len
+                                            logical_pos
+                                            drop_ms
+                                        }, on_event)
+                                        break
+                                    }
+                                    .Ok(.Rejected { .. }) => {
+                                        s.messages[i] = .Assistant {
+                                            reasoning_content: orig_reasoning.clone()
+                                            content: orig_content.clone()
+                                            tool_calls: clone_tool_calls(orig_calls)
+                                        }
+                                        break
+                                    }
+                                    .Ok(.Unsupported) => {
+                                        s.messages[i] = .Assistant {
+                                            reasoning_content: orig_reasoning.clone()
+                                            content: orig_content.clone()
+                                            tool_calls: clone_tool_calls(orig_calls)
+                                        }
+                                        s.kv_drop_supported = false
+                                        stop_pass = true
+                                        break
+                                    }
+                                    .Err(_) => {
+                                        s.messages[i] = .Assistant {
+                                            reasoning_content: orig_reasoning.clone()
+                                            content: orig_content.clone()
+                                            tool_calls: clone_tool_calls(orig_calls)
+                                        }
+                                        stop_pass = true
+                                        break
+                                    }
+                                }
+                            } else {
+                                s.messages[i] = .Assistant {
+                                    reasoning_content: orig_reasoning.clone()
+                                    content: orig_content.clone()
+                                    tool_calls: clone_tool_calls(orig_calls)
+                                }
+                            }
+                        }
+                        .Ok(.Unsupported) => {
+                            s.messages[i] = .Assistant {
+                                reasoning_content: orig_reasoning.clone()
+                                content: orig_content.clone()
+                                tool_calls: clone_tool_calls(orig_calls)
+                            }
+                            s.tokenize_supported = false
+                            s.chat_tokenize_supported = false
+                            stop_pass = true
+                            break
+                        }
+                        .Err(_) => {
+                            s.messages[i] = .Assistant {
+                                reasoning_content: orig_reasoning.clone()
+                                content: orig_content.clone()
+                                tool_calls: clone_tool_calls(orig_calls)
+                            }
+                            stop_pass = true
+                            break
+                        }
+                    }
+                }
+                if stop_pass { break }
+            }
+            .SupersededRead | .EmptySearch | .BulkyToolOutput => {
+                let orig_id = ""
+                let orig_name = ""
+                let orig_content = ""
+                let orig_err = false
+                let orig_spill = ""
+                let eligible = false
+                match s.messages[i] {
+                    .Tool { tool_call_id, name, content, is_error, spill_path, masked } => {
+                        if !masked && !content.is_empty() {
+                            orig_id = tool_call_id.clone()
+                            orig_name = name.clone()
+                            orig_content = content.clone()
+                            orig_err = is_error
+                            orig_spill = spill_path.clone()
+                            eligible = true
+                        }
+                    }
+                    _ => {}
+                }
+                if !eligible { continue }
+                let candidates = redquill_swe_core.kv_drop_tool_prefix_candidates_for(orig_content, cand.kind, 3)
+                if candidates.is_empty() { continue }
+                let stop_pass = false
+                for c_idx in 0..candidates.len() {
+                    s.messages[i] = .Tool {
+                        tool_call_id: orig_id.clone()
+                        name: orig_name.clone()
+                        content: candidates[c_idx].clone()
+                        is_error: orig_err
+                        spill_path: orig_spill.clone()
+                        masked: true
+                    }
+                    let tok_res = try tokenize_messages(s.base_url, s.messages, tools_json, s.effort, is_cancelled)
+                    match tok_res {
+                        .Ok(.Exact { tokens: tokens_after, .. }) => {
+                            let span_opt = redquill_swe_core.find_exact_single_span_drop(tokens_before, tokens_after)
+                            if span_opt is .Some((start_pos, end_pos)) && (end_pos - start_pos) >= s.min_kv_drop_tokens {
+                                let drop_res = try drop_kv_span(s.base_url, start_pos, end_pos, is_cancelled)
+                                match drop_res {
+                                    .Ok(.Dropped { dropped, full_kv_len, logical_pos, drop_ms }) => {
+                                        tokens_before = tokens_after
+                                        drops_count += 1
+                                        tokens_dropped += dropped
+                                        drop_ms_total += drop_ms
+                                        emit_session_event(mut s, .KvDrop {
+                                            turn
+                                            kind: cand.kind.as_str()
+                                            start_pos
+                                            end_pos
+                                            dropped
+                                            full_kv_len
+                                            logical_pos
+                                            drop_ms
+                                        }, on_event)
+                                        break
+                                    }
+                                    .Ok(.Rejected { .. }) => {
+                                        s.messages[i] = .Tool {
+                                            tool_call_id: orig_id.clone()
+                                            name: orig_name.clone()
+                                            content: orig_content.clone()
+                                            is_error: orig_err
+                                            spill_path: orig_spill.clone()
+                                            masked: false
+                                        }
+                                        break
+                                    }
+                                    .Ok(.Unsupported) => {
+                                        s.messages[i] = .Tool {
+                                            tool_call_id: orig_id.clone()
+                                            name: orig_name.clone()
+                                            content: orig_content.clone()
+                                            is_error: orig_err
+                                            spill_path: orig_spill.clone()
+                                            masked: false
+                                        }
+                                        s.kv_drop_supported = false
+                                        stop_pass = true
+                                        break
+                                    }
+                                    .Err(_) => {
+                                        s.messages[i] = .Tool {
+                                            tool_call_id: orig_id.clone()
+                                            name: orig_name.clone()
+                                            content: orig_content.clone()
+                                            is_error: orig_err
+                                            spill_path: orig_spill.clone()
+                                            masked: false
+                                        }
+                                        stop_pass = true
+                                        break
+                                    }
+                                }
+                            } else {
+                                s.messages[i] = .Tool {
+                                    tool_call_id: orig_id.clone()
+                                    name: orig_name.clone()
+                                    content: orig_content.clone()
+                                    is_error: orig_err
+                                    spill_path: orig_spill.clone()
+                                    masked: false
+                                }
+                            }
+                        }
+                        .Ok(.Unsupported) => {
                             s.messages[i] = .Tool {
                                 tool_call_id: orig_id.clone()
                                 name: orig_name.clone()
@@ -715,37 +832,27 @@ priv fn run_kv_drop_pass(
                                 spill_path: orig_spill.clone()
                                 masked: false
                             }
+                            s.tokenize_supported = false
+                            s.chat_tokenize_supported = false
+                            stop_pass = true
+                            break
                         }
-                    }
-                    .Ok(.Unsupported) => {
-                        s.messages[i] = .Tool {
-                            tool_call_id: orig_id.clone()
-                            name: orig_name.clone()
-                            content: orig_content.clone()
-                            is_error: orig_err
-                            spill_path: orig_spill.clone()
-                            masked: false
+                        .Err(_) => {
+                            s.messages[i] = .Tool {
+                                tool_call_id: orig_id.clone()
+                                name: orig_name.clone()
+                                content: orig_content.clone()
+                                is_error: orig_err
+                                spill_path: orig_spill.clone()
+                                masked: false
+                            }
+                            stop_pass = true
+                            break
                         }
-                        s.tokenize_supported = false
-                        s.chat_tokenize_supported = false
-                        stop_pass = true
-                        break
-                    }
-                    .Err(_) => {
-                        s.messages[i] = .Tool {
-                            tool_call_id: orig_id.clone()
-                            name: orig_name.clone()
-                            content: orig_content.clone()
-                            is_error: orig_err
-                            spill_path: orig_spill.clone()
-                            masked: false
-                        }
-                        stop_pass = true
-                        break
                     }
                 }
+                if stop_pass { break }
             }
-            if stop_pass { break }
         }
     }
     (drops_count, tokens_dropped, drop_ms_total, tokens_before.len())
@@ -870,6 +977,8 @@ priv fn stream_chat_completion_with_retries(
 
 const EXPLORATION_NUDGE_TURNS: u64 = 15
 const EXPLORATION_NUDGE_TEXT: str = "You have spent 15 turns exploring without editing files yet; implement and test your solution against the target deliverables now."
+const MAX_EMPTY_COMPLETION_RETRIES: u64 = 2
+const EMPTY_COMPLETION_NUDGE: str = "Your previous response ended without any visible text or tool calls. Emit your next tool call or concise final answer now."
 
 priv fn pop_last_message(mut msgs: Vec<redquill_swe_core.ChatMessage>) {
     let _ = msgs.pop() catch { std.NotFound => return }
@@ -911,6 +1020,7 @@ priv fn run_session_prompt(
     let decode_tps_weight: f64 = 0.0
     let consecutive_readonly_turns: u64 = 0
     let exploration_nudge_sent = false
+    let empty_completion_retries: u64 = 0
     s.metrics.images_attached += img_count
     if emit_run_bounds {
         emit_session_event(mut s, .RunStart {
@@ -1208,6 +1318,27 @@ priv fn run_session_prompt(
             emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
             break
         }
+        if outcome.turn.tool_calls.is_empty()
+            && outcome.turn.content.trim().is_empty()
+            && (outcome.turn.finish_reason == "stop" || outcome.turn.finish_reason == "length" || outcome.turn.finish_reason.is_empty())
+            && empty_completion_retries < MAX_EMPTY_COMPLETION_RETRIES
+        {
+            empty_completion_retries += 1
+            s.guard_triggers.push("empty_completion_retry")
+            emit_session_event(mut s, .GuardTriggered {
+                turn
+                kind: "empty_completion_retry"
+                detail: "retrying empty completion (${empty_completion_retries}/${MAX_EMPTY_COMPLETION_RETRIES})"
+            }, on_event)
+            s.messages.push(.Assistant {
+                reasoning_content: outcome.turn.reasoning_content
+                content: outcome.turn.content
+                tool_calls: []
+            })
+            s.messages.push(.User { content: EMPTY_COMPLETION_NUDGE, images: [] })
+            emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
+            continue
+        }
         if outcome.turn.finish_reason == "length" {
             metrics.outcome = .Completed
             metrics.final_text = outcome.turn.content.clone()
@@ -1254,8 +1385,10 @@ priv fn run_session_prompt(
             }
         }
         let exec_calls: Vec<redquill_swe_core.ToolCallData> = []
+        let has_bash_call = false
         for i in 0..outcome.turn.tool_calls.len() {
             let tc = outcome.turn.tool_calls[i]
+            if tc.name == "bash" { has_bash_call = true }
             emit_session_event(mut s, .ToolCall {
                 turn
                 id: tc.id.clone()
@@ -1268,6 +1401,7 @@ priv fn run_session_prompt(
                 arguments: tc.arguments.clone()
             })
         }
+        let pre_bash_fp = if has_bash_call { workspace_fingerprint(s.cwd, s.edited_files) } else { "" }
         s.messages.push(.Assistant {
             reasoning_content: outcome.turn.reasoning_content
             content: outcome.turn.content
@@ -1286,18 +1420,27 @@ priv fn run_session_prompt(
         for i in 0..start_logs.len() {
             s.event_log.push(start_logs[i].clone())
         }
+        let post_bash_fp = if has_bash_call && !was_cancelled { workspace_fingerprint(s.cwd, s.edited_files) } else { "" }
+        let bash_mutated = has_bash_call && !was_cancelled && !pre_bash_fp.is_empty() && post_bash_fp != pre_bash_fp
         let pivot_notes: Vec<str> = []
-        let turn_edited = false
+        let turn_edited = bash_mutated
         let turn_verify: redquill_swe_core.VerifyOutcome = .None
         let failed_verify_since_edit = false
+        if bash_mutated {
+            s.has_workspace_edits = true
+            s.gate.record_edit()
+        }
         for i in 0..results.len() {
             let res = results[i]
             let tc = exec_calls[i]
+            let bash_failed = tc.name == "bash" && (res.is_error || (res.exit_code is .Some(ec) && ec != 0))
+            let failed_for_guards = res.is_error || bash_failed
             if res.is_error { tm.tool_errors += 1 }
             if res.edit_ok { tm.edit_ok += 1 }
             if res.edit_fail { tm.edit_fail += 1 }
             if res.mutated_file {
                 turn_edited = true
+                s.has_workspace_edits = true
                 failed_verify_since_edit = false
                 s.gate.record_edit()
                 push_unique_str(mut s.edited_files, res.target.clone())
@@ -1306,12 +1449,12 @@ priv fn run_session_prompt(
                 }
             }
             if tc.name == "bash" {
-                s.gate.record_bash(res.bash_command, res.is_error)
+                s.gate.record_bash(res.bash_command, bash_failed)
                 if redquill_swe_core.is_verification_command(res.bash_command) {
                     if s.actions_taken.len() < 6 {
                         push_unique_str(mut s.actions_taken, "bash(${res.bash_command.trim()})")
                     }
-                    if res.is_error {
+                    if bash_failed {
                         turn_verify = .Failed
                         failed_verify_since_edit = true
                         s.last_verify_failed = true
@@ -1324,7 +1467,7 @@ priv fn run_session_prompt(
                     }
                 }
             }
-            if res.is_error {
+            if failed_for_guards {
                 let dv = s.doom.record_failure(tc.name, res.target, res.content)
                 if dv is .PivotRequired { guidance, .. } {
                     s.last_doom_summary = guidance.clone()
@@ -1376,6 +1519,9 @@ priv fn run_session_prompt(
                 output: tool_content.clone()
                 spill_path: res.spill_path.clone()
                 file_diff: redquill_swe_core.clone_file_diff_opt(res.file_diff)
+                exit_code: res.exit_code
+                elapsed_ms: res.elapsed_ms
+                cwd: res.cwd.clone()
             }, on_event)
             s.messages.push(.Tool {
                 tool_call_id: tc.id.clone()
@@ -1387,7 +1533,11 @@ priv fn run_session_prompt(
             })
         }
         let need_fp = (turn_verify is .Passed) || s.watermark.is_verified()
-        let ws_fp = if need_fp { workspace_fingerprint(s.cwd, s.edited_files) } else { "" }
+        let ws_fp = if need_fp {
+            if !post_bash_fp.is_empty() { post_bash_fp } else { workspace_fingerprint(s.cwd, s.edited_files) }
+        } else {
+            ""
+        }
         let wm_verdict = s.watermark.record_turn(redquill_swe_core.TurnWatermarkSignal {
             turn
             edited: turn_edited
@@ -1407,6 +1557,9 @@ priv fn run_session_prompt(
                     output: cancel_msg.clone()
                     spill_path: ""
                     file_diff: .None
+                    exit_code: .None
+                    elapsed_ms: .None
+                    cwd: ""
                 }, on_event)
                 s.messages.push(.Tool {
                     tool_call_id: tc.id.clone()
@@ -1450,7 +1603,7 @@ priv fn run_session_prompt(
             .Ok => {}
         }
         if s.builtin_tools.has_edit_tools() {
-            if s.edited_files.is_empty() && !turn_edited {
+            if s.edited_files.is_empty() && !turn_edited && !s.has_workspace_edits {
                 consecutive_readonly_turns += 1
                 if !exploration_nudge_sent && consecutive_readonly_turns >= EXPLORATION_NUDGE_TURNS {
                     exploration_nudge_sent = true

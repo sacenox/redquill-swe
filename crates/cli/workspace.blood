@@ -34,6 +34,21 @@ pub fn is_git_repo(cwd: str) -> bool needs { std.sys.Process } {
     }
 }
 
+priv fn is_transient_workspace_path(clean: str) -> bool {
+    clean == ".redquill-swe"
+        || clean.starts_with(".redquill-swe/")
+        || clean == "__pycache__"
+        || clean.starts_with("__pycache__/")
+        || clean.contains("/__pycache__/")
+        || clean.ends_with(".pyc")
+        || clean == ".pytest_cache"
+        || clean.starts_with(".pytest_cache/")
+        || clean == ".mypy_cache"
+        || clean.starts_with(".mypy_cache/")
+        || clean == ".ruff_cache"
+        || clean.starts_with(".ruff_cache/")
+}
+
 priv fn porcelain_path_is_internal(line: str) -> bool {
     if line.len() < 4 { return false }
     let raw_v: view str = line[3..]
@@ -44,7 +59,54 @@ priv fn porcelain_path_is_internal(line: str) -> bool {
     } else {
         raw
     }
-    clean == ".redquill-swe" || clean.starts_with(".redquill-swe/")
+    is_transient_workspace_path(clean)
+}
+
+priv fn skip_non_git_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".redquill-swe"
+        || name == "node_modules"
+        || name == "__pycache__"
+        || name == "target"
+        || name == ".venv"
+        || name == "venv"
+        || name == ".pytest_cache"
+        || name == ".mypy_cache"
+        || name == ".ruff_cache"
+        || name == "dist"
+        || name == "build"
+}
+
+priv fn collect_non_git_files(
+    root: str,
+    rel_dir: str,
+    depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 5 || out.len() >= 500 { return }
+    let abs_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = std.sys.Fs.list(abs_dir) catch { std.sys.IoError { .. } => return }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    sort_strings(mut names)
+    for i in 0..names.len() {
+        if out.len() >= 500 { break }
+        let name = names[i]
+        if name.is_empty() || name == "." || name == ".." || skip_non_git_dir(name) { continue }
+        let rel = if rel_dir.is_empty() { name.clone() } else { "${rel_dir}/${name}" }
+        if is_transient_workspace_path(rel) { continue }
+        let full = std.path.join(root, rel)
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full)) catch {
+            std.sys.IoError { .. } => continue
+        }
+        match st.kind {
+            .Dir => collect_non_git_files(root, rel, depth + 1, mut out)
+            .File => out.push(rel)
+            _ => {}
+        }
+    }
 }
 
 priv fn sort_strings(mut items: Vec<str>) {
@@ -87,7 +149,7 @@ pub fn workspace_fingerprint(cwd: str, edited_files: Vec<str>) -> str needs { st
             let files: Vec<str> = []
             for i in 0..untracked.len() {
                 let p = untracked[i].trim()
-                if !p.is_empty() && p != ".redquill-swe" && !p.starts_with(".redquill-swe/") {
+                if !p.is_empty() && !is_transient_workspace_path(p) {
                     files.push(p)
                 }
             }
@@ -106,6 +168,7 @@ pub fn workspace_fingerprint(cwd: str, edited_files: Vec<str>) -> str needs { st
         }
     } else {
         let sorted: Vec<str> = []
+        collect_non_git_files(cwd, "", 0, mut sorted)
         for i in 0..edited_files.len() {
             sorted.push(edited_files[i].clone())
         }
@@ -115,10 +178,16 @@ pub fn workspace_fingerprint(cwd: str, edited_files: Vec<str>) -> str needs { st
             let abs = redquill_swe_tools.resolve_path(cwd, sorted[i])
             buf.push_str("FILE:")
             buf.push_str(sorted[i])
-            buf.push_byte('\n')
-            let content_opt: Option<str> = try std.sys.Fs.read_text(abs)
-            if content_opt is .Some(content) {
-                buf.push_str(content)
+            buf.push_byte(':')
+            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(abs))) is .Ok(st) {
+                buf.push_u64(st.len)
+                buf.push_byte('\n')
+                if st.len <= 65536 {
+                    let content_opt: Option<str> = try std.sys.Fs.read_text(abs)
+                    if content_opt is .Some(content) {
+                        buf.push_str(content)
+                    }
+                }
             }
             buf.push_byte('\n')
         }

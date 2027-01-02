@@ -14,6 +14,9 @@ pub struct ToolOutput {
     pub edit_fail: bool = false
     pub bash_command: str = ""
     pub file_diff: Option<redquill_swe_core.FileDiff> = .None
+    pub exit_code: Option<i64> = .None
+    pub elapsed_ms: Option<u64> = .None
+    pub cwd: str = ""
 }
 
 pub struct ToolContext {
@@ -29,7 +32,7 @@ pub fn ToolContext.new(workspace_root: str, edit_mode: redquill_swe_core.EditMod
         workspace_root: norm.clone()
         cwd: norm.clone()
         edit_mode
-        spill_dir: std.path.join(norm, ".redquill-swe/spill")
+        spill_dir: "/tmp"
     }
 }
 
@@ -132,7 +135,7 @@ priv fn sanitize_id(raw: str) -> str {
     "${prefix}_${hv.to_owned()}"
 }
 
-priv fn exec_read(cwd: str, args: std.json.Value) -> ToolOutput needs { std.sys.Fs } {
+priv fn exec_read(cwd: str, edit_mode: redquill_swe_core.EditMode, args: std.json.Value) -> ToolOutput needs { std.sys.Fs } {
     let .Some(path_raw) = arg_str(args, "path") else {
         return ToolOutput { content: "read failed: missing required string argument 'path'", is_error: true, target: "" }
     }
@@ -170,9 +173,19 @@ priv fn exec_read(cwd: str, args: std.json.Value) -> ToolOutput needs { std.sys.
             target: path_raw
         }
     }
-    let start_line = arg_u64(args, "start_line") ?? 1
+    let start_line = arg_u64(args, "start_line") ?? arg_u64(args, "offset") ?? 1
     let end_line = arg_u64(args, "end_line") ?? 0
-    let body = redquill_swe_core.format_read_window(text, start_line, end_line, redquill_swe_core.DEFAULT_READ_LIMIT)
+    let max_lines = arg_u64(args, "limit") ?? redquill_swe_core.DEFAULT_READ_LIMIT
+    let plain = edit_mode is .StrReplace
+    let body = redquill_swe_core.format_read_window(
+        text,
+        start_line,
+        end_line,
+        max_lines,
+        redquill_swe_core.MAX_READ_LINE_BYTES,
+        redquill_swe_core.MAX_READ_TOTAL_BYTES,
+        plain,
+    )
     ToolOutput { content: body, is_error: false, target: path_raw }
 }
 
@@ -295,14 +308,51 @@ priv fn exec_edit(ctx: ToolContext, args: std.json.Value) -> ToolOutput needs { 
             }
         }
         .StrReplace => {
-            let .Some(old_str) = arg_str(args, "old_str") else {
-                return ToolOutput { content: "edit failed: missing required string argument 'old_str'", is_error: true, target: path_raw, edit_fail: true }
+            if args.get_view("edits") is .Some(edits_val) {
+                if !edits_val.is_array() {
+                    return ToolOutput { content: "edit failed: 'edits' must be an array", is_error: true, target: path_raw, edit_fail: true }
+                }
+                let batch: Vec<redquill_swe_core.StrReplaceEdit> = []
+                for i in 0..edits_val.len() {
+                    let .Some(item) = edits_val.at_view(i) else {
+                        return ToolOutput { content: "edit failed: edit[${i}] missing entry", is_error: true, target: path_raw, edit_fail: true }
+                    }
+                    let old_opt: Option<str> = match arg_str(item, "oldText") {
+                        .Some(s) => .Some(s)
+                        .None => arg_str(item, "old_str")
+                    }
+                    let .Some(old_str) = old_opt else {
+                        return ToolOutput { content: "edit failed: edit[${i}] missing required string 'oldText' or 'old_str'", is_error: true, target: path_raw, edit_fail: true }
+                    }
+                    let new_opt: Option<str> = match arg_str(item, "newText") {
+                        .Some(s) => .Some(s)
+                        .None => arg_str(item, "new_str")
+                    }
+                    let .Some(new_str) = new_opt else {
+                        return ToolOutput { content: "edit failed: edit[${i}] missing required string 'newText' or 'new_str'", is_error: true, target: path_raw, edit_fail: true }
+                    }
+                    let replace_all = arg_bool(item, "replace_all") ?? false
+                    batch.push(redquill_swe_core.StrReplaceEdit { old_str, new_str, replace_all })
+                }
+                redquill_swe_core.apply_str_replace_batch(original, path_raw, batch)
+            } else {
+                let old_opt: Option<str> = match arg_str(args, "old_str") {
+                    .Some(s) => .Some(s)
+                    .None => arg_str(args, "oldText")
+                }
+                let .Some(old_str) = old_opt else {
+                    return ToolOutput { content: "edit failed: missing required string argument 'old_str' (or 'oldText'/'edits')", is_error: true, target: path_raw, edit_fail: true }
+                }
+                let new_opt: Option<str> = match arg_str(args, "new_str") {
+                    .Some(s) => .Some(s)
+                    .None => arg_str(args, "newText")
+                }
+                let .Some(new_str) = new_opt else {
+                    return ToolOutput { content: "edit failed: missing required string argument 'new_str' (or 'newText')", is_error: true, target: path_raw, edit_fail: true }
+                }
+                let replace_all = arg_bool(args, "replace_all") ?? false
+                redquill_swe_core.apply_str_replace(original, path_raw, redquill_swe_core.StrReplaceEdit { old_str, new_str, replace_all })
             }
-            let .Some(new_str) = arg_str(args, "new_str") else {
-                return ToolOutput { content: "edit failed: missing required string argument 'new_str'", is_error: true, target: path_raw, edit_fail: true }
-            }
-            let replace_all = arg_bool(args, "replace_all") ?? false
-            redquill_swe_core.apply_str_replace(original, path_raw, redquill_swe_core.StrReplaceEdit { old_str, new_str, replace_all })
         }
     }
     match outcome {
@@ -378,15 +428,11 @@ priv fn exec_write(cwd: str, args: std.json.Value) -> ToolOutput needs { std.sys
     finalize_written_file(WriteTarget { abs_path, display_path: path_raw }, content, header, move fdiff)
 }
 
-priv fn cleanup_temp_file(path: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.remove(path)).is_ok()
-}
-
 priv fn exec_bash(mut ctx: ToolContext, turn: u64, call_id: str, args: std.json.Value) -> ToolOutput needs { std.sys.Fs, std.sys.Process } {
     let .Some(command) = arg_str(args, "command") else {
         return ToolOutput { content: "bash failed: missing required string argument 'command'", is_error: true }
     }
-    let req_timeout = arg_u64(args, "timeout_sec") ?? DEFAULT_BASH_TIMEOUT_SEC
+    let req_timeout = arg_u64(args, "timeout_sec") ?? arg_u64(args, "timeout") ?? DEFAULT_BASH_TIMEOUT_SEC
     let timeout_sec = if req_timeout == 0 {
         DEFAULT_BASH_TIMEOUT_SEC
     } else if req_timeout > MAX_BASH_TIMEOUT_SEC {
@@ -394,34 +440,33 @@ priv fn exec_bash(mut ctx: ToolContext, turn: u64, call_id: str, args: std.json.
     } else {
         req_timeout
     }
-    let safe_id = sanitize_id(call_id)
-    let (tmp_pid, tmp_nonce) = std.sys.Fs.temp_seed(safe_id)
-    let pwd_file = "/tmp/.rqswe_cwd_${tmp_pid}_${tmp_nonce}_${turn}_${safe_id}"
-    let run_cwd = if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(ctx.cwd))) is .Ok(st) && (st.kind is .Dir) {
-        ctx.cwd.clone()
-    } else {
-        ctx.cwd = ctx.workspace_root.clone()
-        ctx.workspace_root.clone()
-    }
-    let wrapped = "__rq_pwd_file=\"$1\"; shift; trap 'printf \"%s\" \"$$PWD\" > \"$$__rq_pwd_file\"' EXIT; ${command}"
-    let cmd = std.sys.command("bash")
+    ctx.cwd = ctx.workspace_root.clone()
+    let run_cwd = ctx.workspace_root.clone()
+    let cmd = std.sys.command("env")
+    std.sys.arg(mut cmd, "PAGER=cat")
+    std.sys.arg(mut cmd, "GIT_PAGER=cat")
+    std.sys.arg(mut cmd, "GIT_TERMINAL_PROMPT=0")
+    std.sys.arg(mut cmd, "EDITOR=true")
+    std.sys.arg(mut cmd, "VISUAL=true")
+    std.sys.arg(mut cmd, "LANG=C.UTF-8")
+    std.sys.arg(mut cmd, "TERM=dumb")
+    std.sys.arg(mut cmd, "CI=1")
+    std.sys.arg(mut cmd, "NO_COLOR=1")
+    std.sys.arg(mut cmd, "bash")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, wrapped)
-    std.sys.arg(mut cmd, "redquill-swe")
-    std.sys.arg(mut cmd, pwd_file)
+    std.sys.arg(mut cmd, command)
     std.sys.in_dir(mut cmd, run_cwd)
     std.sys.timeout(mut cmd, timeout_sec * 1_000_000_000u64)
     let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind, path } => {
-            let _ = cleanup_temp_file(pwd_file)
             if kind is .TimedOut {
-                let rel_cwd = std.path.relative(ctx.workspace_root, ctx.cwd)
-                let shown_cwd = if rel_cwd.is_empty() { "." } else { rel_cwd }
                 return ToolOutput {
-                    content: "[timed_out after ${timeout_sec}s cwd=${shown_cwd} elapsed_ms=${timeout_sec * 1000}]"
+                    content: "[timed_out after ${timeout_sec}s]"
                     is_error: true
                     target: command.clone()
                     bash_command: command
+                    elapsed_ms: .Some(timeout_sec * 1000)
+                    cwd: run_cwd
                 }
             }
             return ToolOutput {
@@ -429,22 +474,9 @@ priv fn exec_bash(mut ctx: ToolContext, turn: u64, call_id: str, args: std.json.
                 is_error: true
                 target: command.clone()
                 bash_command: command
+                cwd: run_cwd
             }
         }
-    }
-    let pwd_read: Option<str> = try std.sys.Fs.read_text(pwd_file)
-    let _ = cleanup_temp_file(pwd_file)
-    if pwd_read is .Some(new_cwd) {
-        let trimmed_cwd = new_cwd.trim()
-        if !trimmed_cwd.is_empty() {
-            let cand_cwd = std.path.normalize(trimmed_cwd)
-            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cand_cwd))) is .Ok(st) && (st.kind is .Dir) {
-                ctx.cwd = cand_cwd
-            }
-        }
-    }
-    if !((try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(ctx.cwd))) is .Ok(st) && (st.kind is .Dir)) {
-        ctx.cwd = ctx.workspace_root.clone()
     }
     let combined = std.bytes.Bytes.with_capacity(out.stdout.len() + out.stderr.len() + 16)
     combined.push_str(out.stdout)
@@ -455,17 +487,25 @@ priv fn exec_bash(mut ctx: ToolContext, turn: u64, call_id: str, args: std.json.
         combined.push_str(out.stderr)
     }
     let raw_text = combined.to_str() ?? ""
-    let spill_name = "${turn}_${safe_id}_${tmp_nonce}.log"
-    let spill_rel = ".redquill-swe/spill/${spill_name}"
-    let spill_abs = std.path.join(ctx.spill_dir, spill_name)
-    let probe = redquill_swe_core.virtualize_output(raw_text, "")
+    let min_res = redquill_swe_core.minimize_bash_output(raw_text, command)
+    let display_input = min_res.text
+    let safe_id = sanitize_id(call_id)
+    let pid = std.sys.Process.pid()
+    let spill_name = "redquill-swe-spill-${pid}-${turn}-${safe_id}.log"
+    let spill_dir = if ctx.spill_dir.is_empty() { "/tmp" } else { ctx.spill_dir.clone() }
+    let spill_abs = std.path.join(spill_dir, spill_name)
+    let probe = redquill_swe_core.virtualize_output(display_input, "")
     let saved_spill = ""
-    let virt = if probe.spilled {
-        let mk_ok = (try std.sys.Fs.make_dir_all(ctx.spill_dir)).is_ok()
+    let virt = if probe.spilled || min_res.minimized {
+        let mk_ok = (try std.sys.Fs.make_dir_all(spill_dir)).is_ok()
         let write_ok = if mk_ok { (try std.sys.write_text(spill_abs, raw_text)).is_ok() } else { false }
         if write_ok {
-            saved_spill = spill_rel.clone()
-            redquill_swe_core.virtualize_output(raw_text, spill_rel)
+            saved_spill = spill_abs.clone()
+            if probe.spilled {
+                redquill_swe_core.virtualize_output(display_input, spill_abs)
+            } else {
+                probe
+            }
         } else {
             probe
         }
@@ -477,29 +517,58 @@ priv fn exec_bash(mut ctx: ToolContext, turn: u64, call_id: str, args: std.json.
         .Signal { number } => 0 - number.to_i64()
         .Unknown => -1
     }
-    let is_error = out.timed_out || exit_code != 0
-    let rel_cwd = std.path.relative(ctx.workspace_root, ctx.cwd)
-    let shown_cwd = if rel_cwd.is_empty() { "." } else { rel_cwd }
-    let header = if out.timed_out {
-        "[timed_out after ${timeout_sec}s cwd=${shown_cwd} elapsed_ms=${out.elapsed_ms}]"
-    } else {
-        "[exit_code=${exit_code} cwd=${shown_cwd} elapsed_ms=${out.elapsed_ms}]"
+    let body_buf = std.bytes.Bytes.with_capacity(virt.inline_text.len() + 128)
+    body_buf.push_str(virt.inline_text)
+    if min_res.minimized && !virt.spilled && !saved_spill.is_empty() {
+        if !body_buf.is_empty() && body_buf.view_of()[body_buf.len() - 1] != '\n' {
+            body_buf.push_byte('\n')
+        }
+        body_buf.push_str("[Output minimized (")
+        body_buf.push_u64(min_res.collapsed_lines)
+        body_buf.push_str(" lines collapsed). Full output: ")
+        body_buf.push_str(saved_spill)
+        body_buf.push_byte(']')
     }
-    let body = if virt.inline_text.is_empty() {
-        header
-    } else {
-        "${header}\n${virt.inline_text}"
+    if out.timed_out {
+        if !body_buf.is_empty() {
+            if body_buf.view_of()[body_buf.len() - 1] == '\n' {
+                body_buf.push_byte('\n')
+            } else {
+                body_buf.push_str("\n\n")
+            }
+        }
+        body_buf.push_str("[timed_out after ")
+        body_buf.push_u64(timeout_sec)
+        body_buf.push_str("s]")
+    } else if exit_code != 0 {
+        if !body_buf.is_empty() {
+            if body_buf.view_of()[body_buf.len() - 1] == '\n' {
+                body_buf.push_byte('\n')
+            } else {
+                body_buf.push_str("\n\n")
+            }
+        }
+        body_buf.push_str("Command exited with code ")
+        body_buf.push_i64(exit_code)
     }
     ToolOutput {
-        content: body
-        is_error
+        content: body_buf.to_str() ?? ""
+        is_error: out.timed_out
         spill_path: saved_spill
         target: command.clone()
         bash_command: command
+        exit_code: .Some(exit_code)
+        elapsed_ms: .Some(out.elapsed_ms)
+        cwd: run_cwd
     }
 }
 
-priv fn execute_read_only_call(workspace_root: str, cwd: str, call: redquill_swe_core.ToolCallData) -> ToolOutput needs { std.sys.Fs } {
+priv fn execute_read_only_call(
+    workspace_root: str,
+    cwd: str,
+    edit_mode: redquill_swe_core.EditMode,
+    call: redquill_swe_core.ToolCallData,
+) -> ToolOutput needs { std.sys.Fs } {
     let args = std.json.Value.parse(call.arguments) catch {
         std.json.Bad { at, .. } => return ToolOutput {
             content: "${call.name} failed: malformed JSON arguments at byte ${at}"
@@ -508,7 +577,7 @@ priv fn execute_read_only_call(workspace_root: str, cwd: str, call: redquill_swe
         }
     }
     match call.name {
-        "read" => exec_read(cwd, args)
+        "read" => exec_read(cwd, edit_mode, args)
         "search" => run_search(
             workspace_root,
             cwd,
@@ -543,7 +612,7 @@ pub fn execute_tool_call_checked(
 
 pub fn execute_tool_call(mut ctx: ToolContext, turn: u64, call: redquill_swe_core.ToolCallData) -> ToolOutput needs { std.sys.Fs, std.sys.Process } {
     if is_read_only_tool(call.name) {
-        return execute_read_only_call(ctx.workspace_root, ctx.cwd, call)
+        return execute_read_only_call(ctx.workspace_root, ctx.cwd, ctx.edit_mode, call)
     }
     let args = std.json.Value.parse(call.arguments) catch {
         std.json.Bad { at, .. } => return ToolOutput {
@@ -568,6 +637,7 @@ pub fn execute_tool_call(mut ctx: ToolContext, turn: u64, call: redquill_swe_cor
 priv struct ReadJob {
     workspace_root: str
     cwd: str
+    edit_mode: redquill_swe_core.EditMode
     call: redquill_swe_core.ToolCallData
 }
 
@@ -608,6 +678,9 @@ pub fn clone_tool_output(o: ToolOutput) -> ToolOutput {
         edit_fail: o.edit_fail
         bash_command: o.bash_command.clone()
         file_diff: redquill_swe_core.clone_file_diff_opt(o.file_diff)
+        exit_code: o.exit_code
+        elapsed_ms: o.elapsed_ms
+        cwd: o.cwd.clone()
     }
 }
 
@@ -626,13 +699,14 @@ pub fn execute_tool_batch(
             }
             let count = i - run_start
             if count == 1 {
-                results.push(execute_read_only_call(ctx.workspace_root, ctx.cwd, calls[run_start]))
+                results.push(execute_read_only_call(ctx.workspace_root, ctx.cwd, ctx.edit_mode, calls[run_start]))
             } else {
                 let jobs: Vec<ReadJob> = []
                 for k in run_start..i {
                     jobs.push(ReadJob {
                         workspace_root: ctx.workspace_root.clone()
                         cwd: ctx.cwd.clone()
+                        edit_mode: ctx.edit_mode
                         call: redquill_swe_core.ToolCallData {
                             id: calls[k].id.clone()
                             name: calls[k].name.clone()
@@ -641,7 +715,7 @@ pub fn execute_tool_batch(
                     })
                 }
                 let batch_out = std.tasks.par_map(jobs) { job =>
-                    execute_read_only_call(job.workspace_root, job.cwd, job.call)
+                    execute_read_only_call(job.workspace_root, job.cwd, job.edit_mode, job.call)
                 }
                 for k in 0..batch_out.len() {
                     results.push(clone_tool_output(batch_out[k]))

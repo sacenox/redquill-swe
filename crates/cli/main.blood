@@ -24,12 +24,12 @@ priv fn usage_text() -> str {
     Common options:
       --base-url URL              OpenAI-compatible API base URL (default: http://127.0.0.1:8080/v1)
       --model ID                  Model ID (default: Inkling-2-Mini)
-      --effort NUM                Fixed session reasoning_effort (default: 0.7)
+      --effort VAL                Fixed session reasoning_effort: off|low|medium|high or 0.0..1.0 (default: 0.7)
       --temp F                    Sampling temperature (default: 1.0)
       --seed N                    Optional deterministic RNG seed
       --max-turns N               Maximum agent turns per prompt (default: 100)
       --max-ctx N                 Context window budget in tokens (default: 65536)
-      --max-thinking-tokens N     Server-side soft thinking close cap in tokens (default: 3000, 0 = unlimited)
+      --max-thinking-tokens N     Server-side soft thinking close cap in tokens (default: 6500, 0 = unlimited)
       --max-thinking-chars N      Per-turn thinking char safety net (default: 24000, 0 = unlimited)
       --edit-mode MODE            Edit mode: hashline | str_replace (default: hashline)
       --system-prompt-file PATH   Replace default system prompt with UTF-8 file contents (run/acp)
@@ -75,11 +75,10 @@ priv fn parse_f64_flag(v: str, flag: str) -> f64 fails { CliError } {
 }
 
 priv fn parse_effort_flag(v: str) -> f64 fails { CliError } {
-    let eff = parse_f64_flag(v, "--effort")?
-    if eff < 0.0 || eff > 1.0 {
-        fail CliError { message: "--effort must be between 0.0 and 1.0 (inclusive); got '${v}'" }
+    match redquill_swe_core.parse_effort_value(v) {
+        .Ok(eff) => eff
+        .Err(message) => fail CliError { message }
     }
-    eff
 }
 
 priv fn parse_temp_flag(v: str) -> f64 fails { CliError } {

@@ -622,15 +622,14 @@ priv fn execute_mcp_conn_tool(
     let saved_spill = ""
     let virt = if probe.spilled && !spill_dir.is_empty() {
         let safe_id = sanitize_mcp_spill_id(tc.id)
-        let (_, tmp_nonce) = std.sys.Fs.temp_seed(safe_id)
-        let spill_name = "${turn}_${safe_id}_${tmp_nonce}.log"
-        let spill_rel = ".redquill-swe/spill/${spill_name}"
+        let (tmp_pid, tmp_nonce) = std.sys.Fs.temp_seed(safe_id)
+        let spill_name = "redquill-swe-spill-${tmp_pid}-${turn}-${safe_id}_${tmp_nonce}.log"
         let spill_abs = std.path.join(spill_dir, spill_name)
         let mk_ok = (try std.sys.Fs.make_dir_all(spill_dir)).is_ok()
         let write_ok = if mk_ok { (try std.sys.write_text(spill_abs, raw_text)).is_ok() } else { false }
         if write_ok {
-            saved_spill = spill_rel.clone()
-            redquill_swe_core.virtualize_output(raw_text, spill_rel)
+            saved_spill = spill_abs.clone()
+            redquill_swe_core.virtualize_output(raw_text, spill_abs)
         } else {
             probe
         }

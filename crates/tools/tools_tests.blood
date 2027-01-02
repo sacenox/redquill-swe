@@ -45,22 +45,42 @@ test "tools read, edit hashline, write syntax check, search, outline, and bash p
             arguments: "{\"command\":\"cd sub && pwd\"}"
         })
         assert !cd_res.is_error
-        assert ctx.cwd.ends_with("/sub")
-        let test_res = execute_tool_call(mut ctx, 5, redquill_swe_core.ToolCallData {
+        assert cd_res.content.contains("/sub")
+        assert ctx.cwd == std.path.normalize(root)
+        let pwd_res = execute_tool_call(mut ctx, 5, redquill_swe_core.ToolCallData {
             id: "b2"
             name: "bash"
-            arguments: "{\"command\":\"python3 -c 'import calc; assert calc.add(2, 3) == 5'\"}"
+            arguments: "{\"command\":\"pwd && printf '%s:%s:%s' \\\"$$PAGER\\\" \\\"$$GIT_TERMINAL_PROMPT\\\" \\\"$$NO_COLOR\\\"\"}"
+        })
+        assert !pwd_res.is_error
+        assert !pwd_res.content.contains("[exit_code=")
+        assert pwd_res.content.contains("cat:0:1")
+        assert pwd_res.exit_code == .Some(0)
+        assert pwd_res.cwd == std.path.normalize(root)
+        let test_res = execute_tool_call(mut ctx, 6, redquill_swe_core.ToolCallData {
+            id: "b3"
+            name: "bash"
+            arguments: "{\"command\":\"python3 -c 'import sys; sys.path.insert(0, \\\"sub\\\"); import calc; assert calc.add(2, 3) == 5'\"}"
         })
         assert !test_res.is_error
-        let big_res = execute_tool_call(mut ctx, 6, redquill_swe_core.ToolCallData {
-            id: "b3"
+        let mid_res = execute_tool_call(mut ctx, 7, redquill_swe_core.ToolCallData {
+            id: "b4"
             name: "bash"
             arguments: "{\"command\":\"seq 1 200\"}"
         })
+        assert !mid_res.is_error
+        assert mid_res.spill_path.is_empty()
+        let big_res = execute_tool_call(mut ctx, 8, redquill_swe_core.ToolCallData {
+            id: "b5"
+            name: "bash"
+            arguments: "{\"command\":\"seq 1 2100\"}"
+        })
         assert !big_res.is_error
-        assert !big_res.spill_path.is_empty()
-        assert big_res.content.contains("omitted 80 lines")
-        assert std.sys.Fs.exists(std.path.join(root, big_res.spill_path))?
+        assert big_res.spill_path.starts_with("/tmp/redquill-swe-spill-")
+        assert big_res.content.contains("[Showing lines 101-2100 of 2100. Full output: /tmp/redquill-swe-spill-")
+        assert std.sys.Fs.exists(big_res.spill_path)?
+        assert !(std.sys.Fs.exists(std.path.join(root, ".redquill-swe/spill"))?)
+        let _ = try std.sys.Fs.remove(big_res.spill_path)
     }
 }
 
@@ -89,20 +109,33 @@ test "tools handle hashline mismatch recovery, str_replace mode, file outline, a
         assert bad_edit.content.contains("[refreshed anchors]")
         assert bad_edit.content.contains("5:${redquill_swe_core.line_hash("    return x * 2")}|")
         let ctx_sr = ToolContext.new(root, .StrReplace)
+        let plain_read = execute_tool_call(mut ctx_sr, 2, redquill_swe_core.ToolCallData {
+            id: "r_sr"
+            name: "read"
+            arguments: "{\"path\":\"mod.py\",\"offset\":4,\"limit\":2}"
+        })
+        assert !plain_read.is_error
+        assert plain_read.content.starts_with("def solve(x):\n    return x * 2")
+        assert !plain_read.content.contains("4:")
         let sr_ok = execute_tool_call(mut ctx_sr, 3, redquill_swe_core.ToolCallData {
             id: "e2"
             name: "edit"
-            arguments: "{\"path\":\"mod.py\",\"old_str\":\"return x * 2\",\"new_str\":\"return x * 3\"}"
+            arguments: "{\"path\":\"mod.py\",\"edits\":[{\"oldText\":\"class Box:\",\"newText\":\"class Crate:\"},{\"oldText\":\"return x * 2\",\"newText\":\"return x * 3\"}]}"
         })
         assert !sr_ok.is_error
         assert sr_ok.edit_ok
+        let updated_mod = std.sys.Fs.read_text(std.path.join(root, "mod.py"))?
+        assert updated_mod.contains("class Crate:")
+        assert updated_mod.contains("return x * 3")
         let fail_bash = execute_tool_call(mut ctx_sr, 4, redquill_swe_core.ToolCallData {
             id: "b1"
             name: "bash"
-            arguments: "{\"command\":\"exit 7\"}"
+            arguments: "{\"command\":\"echo boom && exit 7\",\"timeout\":10}"
         })
-        assert fail_bash.is_error
-        assert fail_bash.content.contains("exit_code=7")
+        assert !fail_bash.is_error
+        assert fail_bash.exit_code == .Some(7)
+        assert fail_bash.content.contains("boom\n\nCommand exited with code 7")
+        assert !fail_bash.content.contains("[exit_code=")
     }
 }
 

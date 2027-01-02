@@ -214,6 +214,56 @@ pub fn DoomLoopDetector.new(threshold: u64 = 3) -> DoomLoopDetector {
     DoomLoopDetector { threshold, counts: Map.new() }
 }
 
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn canonicalize_loop_key(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let i: u64 = 0
+    let prev_space = false
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if !prev_space && !out.is_empty() {
+                out.push_byte(' ')
+                prev_space = true
+            }
+            i += 1
+            continue
+        }
+        prev_space = false
+        if b == '0' && i + 2 < trimmed.len() && (trimmed.byte(i + 1) == 'x' || trimmed.byte(i + 1) == 'X') && is_ascii_hex(trimmed.byte(i + 2)) {
+            out.push_str("0x<h>")
+            i += 2
+            while i < trimmed.len() && is_ascii_hex(trimmed.byte(i)) {
+                i += 1
+            }
+            continue
+        }
+        if is_ascii_digit(b) {
+            out.push_str("<n>")
+            while i < trimmed.len() && is_ascii_digit(trimmed.byte(i)) {
+                i += 1
+            }
+            continue
+        }
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? trimmed
+}
+
 pub fn error_fingerprint(raw: str) -> str {
     let trimmed = raw.trim()
     let end = trimmed.find("\n") catch { NotFound => trimmed.len() }
@@ -224,7 +274,9 @@ pub fn error_fingerprint(raw: str) -> str {
 
 pub fn DoomLoopDetector.record_failure(mut d: DoomLoopDetector, tool: str, target: str, err_text: str) -> DoomVerdict {
     let fp = error_fingerprint(err_text)
-    let sig = "${tool}|${target}|${fp}"
+    let canon_target = canonicalize_loop_key(target)
+    let canon_fp = canonicalize_loop_key(fp)
+    let sig = "${tool}|${canon_target}|${canon_fp}"
     let prev = d.counts.lookup(sig) ?? 0
     let count = prev + 1
     d.counts.insert(sig.clone(), count)
@@ -239,7 +291,8 @@ pub fn DoomLoopDetector.record_failure(mut d: DoomLoopDetector, tool: str, targe
 }
 
 pub fn DoomLoopDetector.record_success(mut d: DoomLoopDetector, tool: str, target: str) {
-    let prefix = "${tool}|${target}|"
+    let canon_target = canonicalize_loop_key(target)
+    let prefix = "${tool}|${canon_target}|"
     let to_remove: Vec<str> = []
     d.counts.for_each { k, _ =>
         if k.starts_with(prefix) {
@@ -548,19 +601,27 @@ pub enum NoopBashVerdict {
     Redirect { consecutive: u64, guidance: str }
 }
 
-@derive(Copy)
 pub struct LoopGuard {
     noop_bash_threshold: u64
     consecutive_noop_bash: u64
+    failure_threshold: u64
+    failure_counts: Map<str, u64>
 }
 
-pub fn LoopGuard.new(noop_bash_threshold: u64 = 2) -> LoopGuard {
+pub fn LoopGuard.new(noop_bash_threshold: u64 = 2, failure_threshold: u64 = 3) -> LoopGuard {
     let cap = if noop_bash_threshold == 0 { 2 } else { noop_bash_threshold }
-    LoopGuard { noop_bash_threshold: cap, consecutive_noop_bash: 0 }
+    let fail_cap = if failure_threshold == 0 { 3 } else { failure_threshold }
+    LoopGuard {
+        noop_bash_threshold: cap
+        consecutive_noop_bash: 0
+        failure_threshold: fail_cap
+        failure_counts: Map.new()
+    }
 }
 
 pub fn LoopGuard.reset(mut g: LoopGuard) {
     g.consecutive_noop_bash = 0
+    g.failure_counts = Map.new()
 }
 
 pub fn LoopGuard.consecutive_noop_bash(g: LoopGuard) -> u64 {
@@ -580,6 +641,38 @@ pub fn LoopGuard.record_tool(mut g: LoopGuard, tool_name: str, bash_command: str
     }
     g.consecutive_noop_bash = 0
     .None
+}
+
+pub fn LoopGuard.record_failure(mut g: LoopGuard, tool_name: str, target: str, err_text: str) -> DoomVerdict {
+    let fp = error_fingerprint(err_text)
+    let canon_target = canonicalize_loop_key(target)
+    let canon_fp = canonicalize_loop_key(fp)
+    let sig = "${tool_name}|${canon_target}|${canon_fp}"
+    let prev = g.failure_counts.lookup(sig) ?? 0
+    let count = prev + 1
+    g.failure_counts.insert(sig.clone(), count)
+    if count >= g.failure_threshold {
+        return .PivotRequired {
+            signature: sig
+            count
+            guidance: "Repeated failure (${count}x) on ${tool_name}(${target}): ${fp}. Stop retrying near-identical failing commands; re-read context or change strategy."
+        }
+    }
+    .Ok
+}
+
+pub fn LoopGuard.record_success(mut g: LoopGuard, tool_name: str, target: str) {
+    let canon_target = canonicalize_loop_key(target)
+    let prefix = "${tool_name}|${canon_target}|"
+    let to_remove: Vec<str> = []
+    g.failure_counts.for_each { k, _ =>
+        if k.starts_with(prefix) {
+            to_remove.push(k.clone())
+        }
+    }
+    for i in 0..to_remove.len() {
+        let _ = g.failure_counts.remove(to_remove[i])
+    }
 }
 
 priv fn split_shell_segments(cmd: str) -> Vec<str> {
@@ -1049,6 +1142,223 @@ pub fn find_exact_single_span_drop(
     .Some((s.to_u32(), e.to_u32()))
 }
 
+@derive(Copy, Eq)
+pub enum KvDropTargetKind {
+    SupersededRead
+    EmptySearch
+    BulkyToolOutput
+    BulkyWriteEditArgs
+    Reasoning
+}
+
+pub fn KvDropTargetKind.as_str(k: KvDropTargetKind) -> str {
+    match k {
+        .SupersededRead => "superseded_read"
+        .EmptySearch => "empty_search"
+        .BulkyToolOutput => "tool_prefix"
+        .BulkyWriteEditArgs => "tool_args"
+        .Reasoning => "reasoning"
+    }
+}
+
+@derive(Copy)
+pub struct KvDropCandidate {
+    pub kind: KvDropTargetKind
+    pub msg_index: u64
+    pub tool_call_index: u64 = 0
+    pub priority: u64
+    pub estimated_chars: u64
+}
+
+priv fn extract_read_path_arg(arguments: str) -> Option<str> {
+    let parsed = std.json.Value.parse(arguments) catch { std.json.Bad { .. } => return .None }
+    let .Some(pv) = parsed.get_view("path") else { return .None }
+    let .Some(p) = pv.as_str() else { return .None }
+    let trimmed = p.trim()
+    if trimmed.is_empty() { return .None }
+    if trimmed.starts_with("./") && trimmed.len() > 2 {
+        let v: view str = trimmed[2..]
+        return .Some(v.to_owned())
+    }
+    .Some(trimmed)
+}
+
+priv fn is_empty_search_output(content: str) -> bool {
+    let trimmed = content.trim()
+    if trimmed.is_empty() { return true }
+    let lower = std.text.ascii_lower_str(trimmed)
+    lower.contains("0 matches") || lower.contains("no matches")
+}
+
+pub fn plan_kv_drop_candidates(messages: Vec<ChatMessage>) -> Vec<KvDropCandidate> {
+    let out: Vec<KvDropCandidate> = []
+    if messages.len() <= 2 { return out }
+    let last_assistant_idx: u64 = 0
+    let has_assistant = false
+    let read_path_by_call_id: Map<str, str> = Map.new()
+    for i in 2..messages.len() {
+        match messages[i] {
+            .Assistant { tool_calls, .. } => {
+                last_assistant_idx = i
+                has_assistant = true
+                for j in 0..tool_calls.len() {
+                    if tool_calls[j].name == "read" {
+                        if extract_read_path_arg(tool_calls[j].arguments) is .Some(path) {
+                            read_path_by_call_id.insert(tool_calls[j].id.clone(), path)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_assistant || last_assistant_idx <= 2 { return out }
+    let latest_read_msg_for_path: Map<str, u64> = Map.new()
+    for i in 2..messages.len() {
+        match messages[i] {
+            .Tool { tool_call_id, name, is_error, .. } => {
+                if name == "read" && !is_error {
+                    if read_path_by_call_id.lookup(tool_call_id) is .Some(path) {
+                        latest_read_msg_for_path.insert(path.clone(), i)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in 2..last_assistant_idx {
+        match messages[i] {
+            .Tool { tool_call_id, name, content, masked, .. } => {
+                if masked || content.is_empty() { continue }
+                let is_superseded = if name == "read" {
+                    if read_path_by_call_id.lookup(tool_call_id) is .Some(path) {
+                        if latest_read_msg_for_path.lookup(path) is .Some(latest_i) {
+                            latest_i > i
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if is_superseded && content.len() > 200 {
+                    out.push(KvDropCandidate {
+                        kind: .SupersededRead
+                        msg_index: i
+                        priority: 1
+                        estimated_chars: content.len()
+                    })
+                } else if name == "search" && is_empty_search_output(content) {
+                    out.push(KvDropCandidate {
+                        kind: .EmptySearch
+                        msg_index: i
+                        priority: 2
+                        estimated_chars: content.len()
+                    })
+                } else if content.len() > KV_DROP_TOOL_MIN_CHARS {
+                    out.push(KvDropCandidate {
+                        kind: .BulkyToolOutput
+                        msg_index: i
+                        priority: 3
+                        estimated_chars: content.len()
+                    })
+                }
+            }
+            .Assistant { reasoning_content, tool_calls, .. } => {
+                for j in 0..tool_calls.len() {
+                    let tn = tool_calls[j].name
+                    let alen = tool_calls[j].arguments.len()
+                    if (tn == "write" || tn == "edit") && alen > KV_DROP_TOOL_MIN_CHARS {
+                        out.push(KvDropCandidate {
+                            kind: .BulkyWriteEditArgs
+                            msg_index: i
+                            tool_call_index: j
+                            priority: 3
+                            estimated_chars: alen
+                        })
+                    }
+                }
+                if !reasoning_content.is_empty() {
+                    out.push(KvDropCandidate {
+                        kind: .Reasoning
+                        msg_index: i
+                        priority: 4
+                        estimated_chars: reasoning_content.len()
+                    })
+                }
+            }
+            .System { .. } => {}
+            .User { .. } => {}
+        }
+    }
+    out.sort_by { a, b =>
+        if a.priority < b.priority {
+            Ordering.Less
+        } else if a.priority > b.priority {
+            Ordering.Greater
+        } else if a.priority == 3 && a.estimated_chars > b.estimated_chars {
+            Ordering.Less
+        } else if a.priority == 3 && a.estimated_chars < b.estimated_chars {
+            Ordering.Greater
+        } else if a.msg_index < b.msg_index {
+            Ordering.Less
+        } else if a.msg_index > b.msg_index {
+            Ordering.Greater
+        } else if a.tool_call_index < b.tool_call_index {
+            Ordering.Less
+        } else if a.tool_call_index > b.tool_call_index {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    out
+}
+
+pub fn kv_drop_tool_prefix_candidates_for(content: str, kind: KvDropTargetKind, max_lines: u64 = 3) -> Vec<str> {
+    let out: Vec<str> = []
+    let min_len = match kind {
+        .SupersededRead => 200u64
+        .EmptySearch => 1u64
+        _ => KV_DROP_TOOL_MIN_CHARS
+    }
+    let min_saved = match kind {
+        .SupersededRead => 64u64
+        .EmptySearch => 1u64
+        _ => 200u64
+    }
+    if content.len() <= min_len {
+        return out
+    }
+    if max_lines > 0 {
+        let cap_lines = if max_lines > 3 { 3 } else { max_lines }
+        let nls: Vec<u64> = []
+        for i in 0..content.len() {
+            if content.byte(i) == '\n' {
+                if i > 0 && i < content.len() {
+                    nls.push(i)
+                    if nls.len() >= cap_lines { break }
+                }
+            }
+        }
+        let idx = nls.len()
+        while idx > 0 {
+            idx -= 1
+            let cut = nls[idx]
+            if content.len() - cut >= min_saved {
+                let v: view str = content[0..cut]
+                out.push(v.to_owned())
+            }
+        }
+    }
+    if (kind is .SupersededRead) || (kind is .EmptySearch) || out.is_empty() {
+        out.push("")
+    }
+    out
+}
+
 pub fn kv_drop_tool_prefix_candidates(content: str, max_lines: u64 = 3) -> Vec<str> {
     let out: Vec<str> = []
     if content.len() <= KV_DROP_TOOL_MIN_CHARS || max_lines == 0 {
@@ -1074,6 +1384,75 @@ pub fn kv_drop_tool_prefix_candidates(content: str, max_lines: u64 = 3) -> Vec<s
             out.push(v.to_owned())
         }
     }
+    out
+}
+
+pub fn kv_drop_tool_args_candidates(arguments: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if arguments.len() <= KV_DROP_TOOL_MIN_CHARS {
+        return out
+    }
+    let best_start: u64 = 0
+    let best_end: u64 = 0
+    let i: u64 = 0
+    while i < arguments.len() {
+        if arguments.byte(i) == '"' {
+            let s_start = i + 1
+            let j = s_start
+            let esc = false
+            while j < arguments.len() {
+                let b = arguments.byte(j)
+                if esc {
+                    esc = false
+                    j += 1
+                    continue
+                }
+                if b == '\\' {
+                    esc = true
+                    j += 1
+                    continue
+                }
+                if b == '"' {
+                    break
+                }
+                j += 1
+            }
+            if j < arguments.len() {
+                let k = i
+                let is_val = false
+                while k > 0 {
+                    k -= 1
+                    let pb = arguments.byte(k)
+                    if pb == ' ' || pb == '\t' || pb == '\n' || pb == '\r' {
+                        continue
+                    }
+                    is_val = pb == ':'
+                    break
+                }
+                if is_val && j > s_start && (j - s_start) > (best_end - best_start) {
+                    best_start = s_start
+                    best_end = j
+                }
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    if best_end <= best_start || (best_end - best_start) < 400 {
+        return out
+    }
+    let inner_v: view str = arguments[best_start..best_end]
+    let inner = inner_v.to_owned()
+    let pre_v: view str = arguments[0..best_start]
+    let suf_v: view str = arguments[best_end..]
+    let pre = pre_v.to_owned()
+    let suf = suf_v.to_owned()
+    if (try inner.find("\\n")) is .Ok(nl_pos) && nl_pos > 0 && (inner.len() - nl_pos) >= 200 {
+        let keep_v: view str = inner[0..nl_pos]
+        out.push("${pre}${keep_v.to_owned()}${suf}")
+    }
+    out.push("${pre}${suf}")
     out
 }
 

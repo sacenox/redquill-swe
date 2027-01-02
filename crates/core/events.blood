@@ -3,8 +3,30 @@ namespace redquill_swe_core
 pub const VERSION: str = "0.1.0"
 pub const DEFAULT_MAX_TURNS: u64 = 100
 pub const DEFAULT_KV_DROP_THRESHOLD: f64 = 0.65
-pub const DEFAULT_MAX_THINKING_TOKENS: u64 = 3000
+pub const DEFAULT_MAX_THINKING_TOKENS: u64 = 6500
 pub const DEFAULT_MAX_THINKING_CHARS: u64 = 24000
+
+pub fn parse_effort_value(raw: str) -> Result<f64, str> {
+    let trimmed = raw.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    match lower {
+        "off" => return .Ok(0.0)
+        "low" => return .Ok(0.2)
+        "medium" => return .Ok(0.7)
+        "high" => return .Ok(0.9)
+        _ => {}
+    }
+    let val = std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => return .Err("invalid --effort value '${raw}'; expected off, low, medium, high, or a float in 0.0..1.0")
+    }
+    if val != val || val - val != 0.0 {
+        return .Err("--effort must be a finite number; got '${raw}'")
+    }
+    if val < 0.0 || val > 1.0 {
+        return .Err("--effort must be between 0.0 and 1.0 (inclusive); got '${raw}'")
+    }
+    .Ok(val)
+}
 
 @derive(Copy, Eq)
 pub enum EditMode {
@@ -283,7 +305,18 @@ pub enum AgentEvent {
     ContentDelta { turn: u64, text: str }
     ToolCall { turn: u64, id: str, name: str, arguments: str }
     ToolStart { turn: u64, id: str, name: str, arguments: str }
-    ToolResult { turn: u64, id: str, name: str, is_error: bool, output: str, spill_path: str, file_diff: Option<FileDiff> }
+    ToolResult {
+        turn: u64
+        id: str
+        name: str
+        is_error: bool
+        output: str
+        spill_path: str
+        file_diff: Option<FileDiff>
+        exit_code: Option<i64> = .None
+        elapsed_ms: Option<u64> = .None
+        cwd: str = ""
+    }
     GuardTriggered { turn: u64, kind: str, detail: str }
     KvDrop { turn: u64, kind: str, start_pos: u32, end_pos: u32, dropped: u64, full_kv_len: u64, logical_pos: u64, drop_ms: f64 }
     EpochCompacted { turn: u64, epoch: u64, masked_messages: u64, saved_chars: u64, context_tokens: u64 }
@@ -444,7 +477,7 @@ pub fn encode_event_json(ev: AgentEvent) -> str {
             push_json_kv_str(mut out, "name", name, true)
             push_json_kv_str(mut out, "arguments", arguments, true)
         }
-        .ToolResult { turn, id, name, is_error, output, spill_path, .. } => {
+        .ToolResult { turn, id, name, is_error, output, spill_path, exit_code, elapsed_ms, cwd, .. } => {
             push_json_kv_str(mut out, "type", "tool_result", false)
             push_json_kv_u64(mut out, "turn", turn, true)
             push_json_kv_str(mut out, "id", id, true)
@@ -452,6 +485,16 @@ pub fn encode_event_json(ev: AgentEvent) -> str {
             push_json_kv_bool(mut out, "is_error", is_error, true)
             push_json_kv_str(mut out, "output", output, true)
             push_json_kv_str(mut out, "spill_path", spill_path, true)
+            if exit_code is .Some(ec) {
+                out.push_str(",\"exit_code\":")
+                out.push_i64(ec)
+            }
+            if elapsed_ms is .Some(em) {
+                push_json_kv_u64(mut out, "elapsed_ms", em, true)
+            }
+            if !cwd.is_empty() {
+                push_json_kv_str(mut out, "cwd", cwd, true)
+            }
         }
         .GuardTriggered { turn, kind, detail } => {
             push_json_kv_str(mut out, "type", "guard_triggered", false)

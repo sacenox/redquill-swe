@@ -1,8 +1,8 @@
 namespace redquill_swe_core
 
-pub const DEFAULT_READ_LIMIT: u64 = 250
+pub const DEFAULT_READ_LIMIT: u64 = 2000
 pub const MAX_READ_LINE_BYTES: u64 = 2000
-pub const MAX_READ_TOTAL_BYTES: u64 = 65536
+pub const MAX_READ_TOTAL_BYTES: u64 = 51200
 
 const BASE36: [u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -95,6 +95,7 @@ pub fn format_read_window(
     max_lines: u64,
     max_line_bytes: u64 = MAX_READ_LINE_BYTES,
     max_total_bytes: u64 = MAX_READ_TOTAL_BYTES,
+    plain: bool = false,
 ) -> str {
     let (lines, _) = split_lines_exact(content)
     let total = lines.len()
@@ -114,10 +115,12 @@ pub fn format_read_window(
     let byte_capped = for line_no in s..=cap_end {
         let line = lines[line_no - 1]
         let row = std.bytes.Bytes.with_capacity(if line.len() < max_line_bytes { line.len() + 16 } else { max_line_bytes + 64 })
-        row.push_u64(line_no)
-        row.push_byte(':')
-        row.push_str(line_hash(line))
-        row.push_byte('|')
+        if !plain {
+            row.push_u64(line_no)
+            row.push_byte(':')
+            row.push_str(line_hash(line))
+            row.push_byte('|')
+        }
         if max_line_bytes > 0 && line.len() > max_line_bytes {
             let cut = line.floor_char_boundary(max_line_bytes)
             let clipped: view str = line[0..cut]
@@ -137,6 +140,25 @@ pub fn format_read_window(
         actual_end = line_no
     } else {
         false
+    }
+    if plain {
+        let out = std.bytes.Bytes.with_capacity(body_buf.len() + 96)
+        out.push_bytes(body_buf)
+        if actual_end < total {
+            out.push_str("\n\n[Showing lines ")
+            out.push_u64(s)
+            out.push_byte('-')
+            out.push_u64(actual_end)
+            out.push_str(" of ")
+            out.push_u64(total)
+            if byte_capped {
+                out.push_str(" (byte cap)")
+            }
+            out.push_str(". Use offset=")
+            out.push_u64(actual_end + 1)
+            out.push_str(" to continue.]")
+        }
+        return out.to_str() ?? ""
     }
     let out = std.bytes.Bytes.with_capacity(body_buf.len() + 128)
     out.push_str("[lines ")
@@ -367,49 +389,66 @@ priv fn find_all_occurrences(haystack: str, needle: str) -> Vec<u64> {
 }
 
 pub fn apply_str_replace(original: str, path: str, edit: StrReplaceEdit) -> EditOutcome {
-    if edit.old_str.is_empty() {
-        return .Invalid { message: "old_str must be non-empty" }
+    apply_str_replace_batch(original, path, [StrReplaceEdit {
+        old_str: edit.old_str.clone()
+        new_str: edit.new_str.clone()
+        replace_all: edit.replace_all
+    }])
+}
+
+pub fn apply_str_replace_batch(original: str, path: str, edits: Vec<StrReplaceEdit>) -> EditOutcome {
+    if edits.is_empty() {
+        return .Invalid { message: "edits array is empty" }
     }
     let eol = detect_line_ending(original)
-    let target_old = edit.old_str.clone()
-    let target_new = edit.new_str.clone()
-    let positions = find_all_occurrences(original, target_old)
-    if positions.is_empty() && eol == "\r\n" && target_old.contains("\n") && !target_old.contains("\r\n") {
-        let crlf_old = convert_lf_to_crlf(target_old)
-        let crlf_positions = find_all_occurrences(original, crlf_old)
-        if !crlf_positions.is_empty() {
-            target_old = crlf_old
-            positions = crlf_positions
+    let work = original.clone()
+    for idx in 0..edits.len() {
+        let edit = edits[idx]
+        if edit.old_str.is_empty() {
+            return .Invalid { message: "old_str must be non-empty" }
         }
-    }
-    if positions.is_empty() {
-        return .Mismatch { message: "old_str not found in ${path}", refreshed_context: "" }
-    }
-    if !edit.replace_all && positions.len() > 1 {
-        return .Mismatch {
-            message: "old_str matched ${positions.len()} times in ${path}; provide more context or set replace_all=true"
-            refreshed_context: ""
+        let target_old = edit.old_str.clone()
+        let target_new = edit.new_str.clone()
+        let positions = find_all_occurrences(work, target_old)
+        if positions.is_empty() && eol == "\r\n" && target_old.contains("\n") && !target_old.contains("\r\n") {
+            let crlf_old = convert_lf_to_crlf(target_old)
+            let crlf_positions = find_all_occurrences(work, crlf_old)
+            if !crlf_positions.is_empty() {
+                target_old = crlf_old
+                positions = crlf_positions
+            }
         }
+        if positions.is_empty() {
+            let prefix = if edits.len() > 1 { "edit ${idx}: " } else { "" }
+            return .Mismatch { message: "${prefix}old_str not found in ${path}", refreshed_context: "" }
+        }
+        if !edit.replace_all && positions.len() > 1 {
+            let prefix = if edits.len() > 1 { "edit ${idx}: " } else { "" }
+            return .Mismatch {
+                message: "${prefix}old_str matched ${positions.len()} times in ${path}; provide more context or set replace_all=true"
+                refreshed_context: ""
+            }
+        }
+        if eol == "\r\n" && target_new.contains("\n") && !target_new.contains("\r\n") {
+            target_new = convert_lf_to_crlf(target_new)
+        }
+        let out = std.bytes.Bytes.with_capacity(work.len() + target_new.len())
+        let cursor: u64 = 0
+        for i in 0..positions.len() {
+            let at = positions[i]
+            let pre: view str = work[cursor..at]
+            out.push_str(pre.to_owned())
+            out.push_str(target_new)
+            cursor = at + target_old.len()
+        }
+        let tail: view str = work[cursor..]
+        out.push_str(tail.to_owned())
+        work = out.to_str() ?? ""
     }
-    if eol == "\r\n" && target_new.contains("\n") && !target_new.contains("\r\n") {
-        target_new = convert_lf_to_crlf(target_new)
-    }
-    let out = std.bytes.Bytes.with_capacity(original.len() + target_new.len())
-    let cursor: u64 = 0
-    for i in 0..positions.len() {
-        let at = positions[i]
-        let pre: view str = original[cursor..at]
-        out.push_str(pre.to_owned())
-        out.push_str(target_new)
-        cursor = at + target_old.len()
-    }
-    let tail: view str = original[cursor..]
-    out.push_str(tail.to_owned())
-    let updated = out.to_str() ?? ""
     let (old_lines, _) = split_lines_exact(original)
-    let (new_lines, _) = split_lines_exact(updated)
+    let (new_lines, _) = split_lines_exact(work)
     let (diff_text, added, removed) = render_unified_diff(path, old_lines, new_lines, 3)
-    .Applied { content: updated, diff: diff_text, lines_added: added, lines_removed: removed }
+    .Applied { content: work, diff: diff_text, lines_added: added, lines_removed: removed }
 }
 
 @derive(Copy, Eq)

@@ -868,7 +868,7 @@ priv fn compact_event_for_web_store(ev: redquill_swe_core.AgentEvent, raw_json: 
         return raw_json.clone()
     }
     match ev {
-        .ToolResult { turn, id, name, is_error, output, spill_path, .. } => {
+        .ToolResult { turn, id, name, is_error, output, spill_path, exit_code, elapsed_ms, cwd, .. } => {
             redquill_swe_core.encode_event_json(.ToolResult {
                 turn
                 id: id.clone()
@@ -877,6 +877,9 @@ priv fn compact_event_for_web_store(ev: redquill_swe_core.AgentEvent, raw_json: 
                 output: truncate_web_str(output, 8192)
                 spill_path: spill_path.clone()
                 file_diff: .None
+                exit_code
+                elapsed_ms
+                cwd: cwd.clone()
             })
         }
         .ToolCall { turn, id, name, arguments } => {

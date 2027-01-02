@@ -1,14 +1,21 @@
 namespace redquill_swe_core
 
-pub const HEAD_LINES: u64 = 40
-pub const TAIL_LINES: u64 = 80
-pub const MAX_INLINE_BYTES: u64 = 10240
+pub const MAX_INLINE_LINES: u64 = 2000
+pub const MAX_INLINE_BYTES: u64 = 51200
+pub const MAX_LINE_BYTES: u64 = 768
+pub const MINIMIZE_THRESHOLD_BYTES: u64 = 4096
 
 pub struct VirtualizedOutput {
     pub inline_text: str
     pub spilled: bool
     pub total_lines: u64
     pub total_bytes: u64
+}
+
+pub struct MinimizedOutput {
+    pub text: str
+    pub minimized: bool
+    pub collapsed_lines: u64
 }
 
 pub fn strip_ansi(raw: str) -> str {
@@ -18,81 +25,324 @@ pub fn strip_ansi(raw: str) -> str {
     dst.to_str() ?? raw
 }
 
-priv fn normalize_line_endings(text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len())
-    let i: u64 = 0
-    while i < text.len() {
-        let b = text.byte(i)
-        if b == '\r' {
-            if i + 1 < text.len() && text.byte(i + 1) == '\n' {
-                out.push_byte('\n')
-                i += 2
-            } else {
-                out.push_byte('\n')
-                i += 1
+priv fn resolve_cr_line(raw_line: str) -> str {
+    let line = if !raw_line.is_empty() && raw_line.byte(raw_line.len() - 1) == '\r' {
+        let v: view str = raw_line[0..raw_line.len() - 1]
+        v.to_owned()
+    } else {
+        raw_line.clone()
+    }
+    if !line.contains("\r") {
+        return line
+    }
+    let last_non_empty = ""
+    let start: u64 = 0
+    for i in 0..line.len() {
+        if line.byte(i) == '\r' {
+            if i > start {
+                let seg: view str = line[start..i]
+                last_non_empty = seg.to_owned()
             }
-        } else {
-            out.push_byte(b)
-            i += 1
+            start = i + 1
         }
     }
+    if start < line.len() {
+        let seg: view str = line[start..]
+        last_non_empty = seg.to_owned()
+    }
+    last_non_empty
+}
+
+pub fn normalize_carriage_returns(text: str) -> str {
+    if text.is_empty() || !text.contains("\r") {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            let seg: view str = text[start..i]
+            out.push_str(resolve_cr_line(seg.to_owned()))
+            out.push_byte('\n')
+            start = i + 1
+        }
+    }
+    if start < text.len() {
+        let seg: view str = text[start..]
+        out.push_str(resolve_cr_line(seg.to_owned()))
+    }
     out.to_str() ?? text
+}
+
+priv fn cap_line_bytes(line: str, max_line_bytes: u64) -> (str, bool) {
+    if max_line_bytes == 0 || line.len() <= max_line_bytes {
+        return (line.clone(), false)
+    }
+    let cut = line.floor_char_boundary(max_line_bytes)
+    let prefix: view str = line[0..cut]
+    ("${prefix.to_owned()} [... line truncated ...]", true)
+}
+
+pub fn command_bypasses_minimizer(command: str) -> bool {
+    let trimmed = command.trim()
+    if trimmed.is_empty() { return false }
+    let i: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if esc {
+            esc = false
+            i += 1
+            continue
+        }
+        if in_sq {
+            if b == '\'' { in_sq = false }
+            i += 1
+            continue
+        }
+        if in_dq {
+            if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if b == '\\' {
+            esc = true
+            i += 1
+            continue
+        }
+        if b == '\'' {
+            in_sq = true
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_dq = true
+            i += 1
+            continue
+        }
+        if b == '|' {
+            if i + 1 < trimmed.len() && trimmed.byte(i + 1) == '|' {
+                i += 2
+                continue
+            }
+            let j = i + 1
+            while j < trimmed.len() && (trimmed.byte(j) == ' ' || trimmed.byte(j) == '\t') {
+                j += 1
+            }
+            if j + 3 <= trimmed.len() {
+                let w: view str = trimmed[j..j + 3]
+                if w.to_owned() == "cat" {
+                    if j + 3 == trimmed.len() {
+                        return true
+                    }
+                    let next_b = trimmed.byte(j + 3)
+                    if next_b == ' ' || next_b == '\t' || next_b == ';' || next_b == '&' || next_b == '|' || next_b == ')' || next_b == '>' || next_b == '\n' {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum BashLineKind {
+    Normal
+    PytestPass
+    BuildProgress
+    GitProgress
+}
+
+priv fn is_pytest_dot_line(trimmed: str) -> bool {
+    if trimmed.len() < 8 { return false }
+    let dots: u64 = 0
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '.' {
+            dots += 1
+            i += 1
+        } else if b == 's' || b == 'x' || b == ' ' {
+            i += 1
+        } else if b == '[' {
+            let rest: view str = trimmed[i..]
+            let rest_s = rest.to_owned()
+            if rest_s.ends_with("%]") {
+                return dots >= 8
+            }
+            return false
+        } else {
+            return false
+        }
+    }
+    dots >= 8
+}
+
+priv fn classify_bash_line(line: str) -> BashLineKind {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .Normal }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.contains("failed") || lower.contains("error") || lower.contains("traceback") || lower.contains("warning") || lower.contains("panicked") || lower.contains("assert") {
+        return .Normal
+    }
+    if trimmed.contains(" PASSED") || trimmed.starts_with("PASSED ") || is_pytest_dot_line(trimmed) {
+        return .PytestPass
+    }
+    if trimmed.starts_with("Compiling ")
+        || trimmed.starts_with("Checking ")
+        || trimmed.starts_with("Downloading ")
+        || trimmed.starts_with("Downloaded ")
+        || trimmed.starts_with("Updating ")
+        || trimmed.starts_with("Fresh ")
+        || trimmed.starts_with("Locking ")
+        || trimmed.starts_with("Adding ")
+        || trimmed.starts_with("Unpacking ")
+        || trimmed.starts_with("Installing ")
+        || trimmed.starts_with("Fetching ")
+    {
+        return .BuildProgress
+    }
+    if trimmed.starts_with("remote: Counting objects:")
+        || trimmed.starts_with("remote: Compressing objects:")
+        || trimmed.starts_with("remote: Enumerating objects:")
+        || trimmed.starts_with("Receiving objects:")
+        || trimmed.starts_with("Resolving deltas:")
+        || trimmed.starts_with("Unpacking objects:")
+        || trimmed.starts_with("Updating files:")
+        || trimmed.starts_with("Enumerating objects:")
+        || trimmed.starts_with("Counting objects:")
+        || trimmed.starts_with("Compressing objects:")
+        || trimmed.starts_with("Writing objects:")
+    {
+        return .GitProgress
+    }
+    .Normal
+}
+
+priv fn flush_minimizer_run(
+    mut out_lines: Vec<str>,
+    kind: BashLineKind,
+    run_lines: Vec<str>,
+    mut collapsed_total: u64,
+) {
+    let n = run_lines.len()
+    if n == 0 { return }
+    match kind {
+        .Normal => {
+            for i in 0..n { out_lines.push(run_lines[i].clone()) }
+        }
+        .PytestPass => {
+            if n >= 3 {
+                out_lines.push("[... collapsed ${n} passing test lines ...]")
+                collapsed_total += n - 1
+            } else {
+                for i in 0..n { out_lines.push(run_lines[i].clone()) }
+            }
+        }
+        .BuildProgress => {
+            if n >= 4 {
+                out_lines.push("[... collapsed ${n} build progress lines ...]")
+                collapsed_total += n - 1
+            } else {
+                for i in 0..n { out_lines.push(run_lines[i].clone()) }
+            }
+        }
+        .GitProgress => {
+            if n >= 2 {
+                out_lines.push("[... collapsed ${n - 1} git progress lines ...]")
+                out_lines.push(run_lines[n - 1].clone())
+                collapsed_total += n - 1
+            } else {
+                for i in 0..n { out_lines.push(run_lines[i].clone()) }
+            }
+        }
+    }
+}
+
+pub fn minimize_bash_output(raw: str, command: str) -> MinimizedOutput {
+    if raw.len() <= MINIMIZE_THRESHOLD_BYTES || command_bypasses_minimizer(command) {
+        return MinimizedOutput { text: raw.clone(), minimized: false, collapsed_lines: 0 }
+    }
+    let normalized = normalize_carriage_returns(strip_ansi(raw))
+    if normalized.len() <= MINIMIZE_THRESHOLD_BYTES {
+        return MinimizedOutput { text: normalized, minimized: false, collapsed_lines: 0 }
+    }
+    let (lines, trailing_nl) = split_lines_exact(normalized)
+    let out_lines: Vec<str> = []
+    let cur_kind: BashLineKind = .Normal
+    let run_lines: Vec<str> = []
+    let collapsed_total: u64 = 0
+    for i in 0..lines.len() {
+        let k = classify_bash_line(lines[i])
+        if k == cur_kind && !(k is .Normal) {
+            run_lines.push(lines[i].clone())
+        } else {
+            flush_minimizer_run(mut out_lines, cur_kind, run_lines, mut collapsed_total)
+            run_lines = []
+            if k is .Normal {
+                cur_kind = .Normal
+                out_lines.push(lines[i].clone())
+            } else {
+                cur_kind = k
+                run_lines.push(lines[i].clone())
+            }
+        }
+    }
+    flush_minimizer_run(mut out_lines, cur_kind, run_lines, mut collapsed_total)
+    if collapsed_total == 0 {
+        return MinimizedOutput { text: normalized, minimized: false, collapsed_lines: 0 }
+    }
+    let joined = join_lines_exact(out_lines, trailing_nl, "\n")
+    if joined.len() >= normalized.len() {
+        return MinimizedOutput { text: normalized, minimized: false, collapsed_lines: 0 }
+    }
+    MinimizedOutput { text: joined, minimized: true, collapsed_lines: collapsed_total }
+}
+
+priv fn format_spill_footer(start_line: u64, end_line: u64, total_lines: u64, spill_path: str) -> str {
+    if spill_path.is_empty() {
+        "\n[Showing lines ${start_line}-${end_line} of ${total_lines}. Full output unavailable]"
+    } else {
+        "\n[Showing lines ${start_line}-${end_line} of ${total_lines}. Full output: ${spill_path}]"
+    }
 }
 
 pub fn virtualize_output(
     raw: str,
     spill_path: str,
-    head_lines: u64 = HEAD_LINES,
-    tail_lines: u64 = TAIL_LINES,
+    max_lines: u64 = MAX_INLINE_LINES,
     max_bytes: u64 = MAX_INLINE_BYTES,
+    max_line_bytes: u64 = MAX_LINE_BYTES,
 ) -> VirtualizedOutput {
-    let stripped = normalize_line_endings(strip_ansi(raw))
-    let (lines, _) = split_lines_exact(stripped)
+    let stripped = normalize_carriage_returns(strip_ansi(raw))
+    let (lines, trailing_nl) = split_lines_exact(stripped)
     let total_lines = lines.len()
     let total_bytes = stripped.len()
-    let line_cap = head_lines + tail_lines
-    if total_lines <= line_cap && total_bytes <= max_bytes {
+    let capped_lines: Vec<str> = []
+    let any_line_capped = false
+    let capped_bytes: u64 = 0
+    for i in 0..total_lines {
+        let (cl, did_cap) = cap_line_bytes(lines[i], max_line_bytes)
+        if did_cap { any_line_capped = true }
+        if i > 0 { capped_bytes += 1 }
+        capped_bytes += cl.len()
+        capped_lines.push(cl)
+    }
+    if trailing_nl && total_lines > 0 {
+        capped_bytes += 1
+    }
+    if total_lines <= max_lines && capped_bytes <= max_bytes && !any_line_capped {
         return VirtualizedOutput {
             inline_text: stripped
             spilled: false
-            total_lines
-            total_bytes
-        }
-    }
-    let stage3 = if total_lines > line_cap {
-        let buf = std.bytes.Bytes.with_capacity(max_bytes)
-        for i in 0..head_lines {
-            if i > 0 { buf.push_byte('\n') }
-            buf.push_str(lines[i])
-        }
-        let omitted = total_lines - line_cap
-        buf.push_str("\n\n[... omitted ")
-        buf.push_u64(omitted)
-        buf.push_str(" lines (total ")
-        buf.push_u64(total_lines)
-        buf.push_str(" lines, ")
-        buf.push_u64(total_bytes)
-        buf.push_str(" bytes); ")
-        if spill_path.is_empty() {
-            buf.push_str("spill unavailable ...]\n\n")
-        } else {
-            buf.push_str("full output spilled to ")
-            buf.push_str(spill_path)
-            buf.push_str(" ...]\n\n")
-        }
-        let tail_start = total_lines - tail_lines
-        for i in tail_start..total_lines {
-            if i > tail_start { buf.push_byte('\n') }
-            buf.push_str(lines[i])
-        }
-        buf.to_str() ?? stripped
-    } else {
-        stripped
-    }
-    if stage3.len() <= max_bytes {
-        return VirtualizedOutput {
-            inline_text: stage3
-            spilled: true
             total_lines
             total_bytes
         }
@@ -105,37 +355,57 @@ pub fn virtualize_output(
             total_bytes
         }
     }
-    let banner = if spill_path.is_empty() {
-        "\n\n[... output capped at ${max_bytes} bytes (total ${total_lines} lines, ${total_bytes} bytes); spill unavailable ...]\n\n"
-    } else {
-        "\n\n[... output capped at ${max_bytes} bytes (total ${total_lines} lines, ${total_bytes} bytes); full output spilled to ${spill_path} ...]\n\n"
-    }
-    if banner.len() >= max_bytes {
-        let b_cut = banner.floor_char_boundary(max_bytes)
-        let bv: view str = banner[0..b_cut]
+    let worst_footer = format_spill_footer(total_lines, total_lines, total_lines, spill_path)
+    if worst_footer.len() >= max_bytes {
+        let cut = worst_footer.floor_char_boundary(max_bytes)
+        let fv: view str = worst_footer[0..cut]
         return VirtualizedOutput {
-            inline_text: bv.to_owned()
+            inline_text: fv.to_owned()
             spilled: true
             total_lines
             total_bytes
         }
     }
-    let avail = max_bytes - banner.len()
-    let head_budget = (avail * 35) / 100
-    let tail_budget = avail - head_budget
-    let h_end = stage3.floor_char_boundary(if head_budget < stage3.len() { head_budget } else { stage3.len() })
-    let t_start = if stage3.len() > tail_budget { stage3.len() - tail_budget } else { 0 }
-    while t_start < stage3.len() && (stage3.byte(t_start) & 0xC0u8) == 0x80u8 {
-        t_start += 1
+    let avail = max_bytes - worst_footer.len()
+    let eff_max_lines = if max_lines == 0 { MAX_INLINE_LINES } else { max_lines }
+    let kept_count: u64 = 0
+    let used_bytes: u64 = 0
+    let idx = total_lines
+    while idx > 0 && kept_count < eff_max_lines {
+        let line_len = capped_lines[idx - 1].len()
+        let extra = if kept_count > 0 { line_len + 1 } else { line_len }
+        if used_bytes + extra > avail {
+            break
+        }
+        used_bytes += extra
+        kept_count += 1
+        idx -= 1
     }
-    let capped = std.bytes.Bytes.with_capacity(max_bytes)
-    let head_view: view str = stage3[0..h_end]
-    capped.push_str(head_view.to_owned())
-    capped.push_str(banner)
-    let tail_view: view str = stage3[t_start..]
-    capped.push_str(tail_view.to_owned())
+    let out = std.bytes.Bytes.with_capacity(max_bytes)
+    let start_line: u64 = 1
+    let end_line: u64 = total_lines
+    if kept_count == 0 && total_lines > 0 {
+        let last = capped_lines[total_lines - 1]
+        let t_start = if last.len() > avail { last.len() - avail } else { 0 }
+        while t_start < last.len() && (last.byte(t_start) & 0xC0u8) == 0x80u8 {
+            t_start += 1
+        }
+        let tv: view str = last[t_start..]
+        out.push_str(tv.to_owned())
+        start_line = total_lines
+        end_line = total_lines
+    } else if kept_count > 0 {
+        let start_idx = total_lines - kept_count
+        start_line = start_idx + 1
+        end_line = total_lines
+        for i in start_idx..total_lines {
+            if i > start_idx { out.push_byte('\n') }
+            out.push_str(capped_lines[i])
+        }
+    }
+    out.push_str(format_spill_footer(start_line, end_line, total_lines, spill_path))
     VirtualizedOutput {
-        inline_text: capped.to_str() ?? ""
+        inline_text: out.to_str() ?? ""
         spilled: true
         total_lines
         total_bytes
