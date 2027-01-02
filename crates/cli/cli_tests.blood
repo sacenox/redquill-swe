@@ -2709,7 +2709,7 @@ test "wall_budget_wrap_up fires once at >=80% budget and injects reminder before
     }
 }
 
-test "self_review fires once when edited and <78% budget (including 76%), works for bash edits, and skips when unedited or >=78% budget" {
+test "self_review fires once when edited and <65% budget, works for bash edits, and skips when unedited or >=65% budget" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { std.sys.Clock.Test } {
             let tmp = std.r#test.TempDir.with_prefix("rqswe_self_review")?
@@ -2781,7 +2781,7 @@ test "self_review fires once when edited and <78% budget (including 76%), works 
                         sr_count1 += 1
                     }
                     if ev is .TurnEnd { metrics } && metrics.turn == 1 {
-                        std.sys.Clock.Test.advance(std.time.Duration { ns: 912_000_000_000 })
+                        std.sys.Clock.Test.advance(std.time.Duration { ns: 600_000_000_000 })
                     }
                 }
 
@@ -2816,7 +2816,7 @@ test "self_review fires once when edited and <78% budget (including 76%), works 
                         sr_count3 += 1
                     }
                     if ev is .TurnEnd { metrics } && metrics.turn == 1 {
-                        std.sys.Clock.Test.advance(std.time.Duration { ns: 936_000_000_000 })
+                        std.sys.Clock.Test.advance(std.time.Duration { ns: 780_000_000_000 })
                     }
                 }
                 std.tasks.Task.join_ok(move srv)

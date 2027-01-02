@@ -1515,7 +1515,7 @@ test "apply_str_replace_batch applies pi-style batched edits atomically" {
     assert bad is .Mismatch { .. }
 }
 
-test "wall budget wrap-up and self-review guard thresholds enforce 80% and 78% boundaries" {
+test "wall budget wrap-up and self-review guard thresholds enforce 80% and 65% boundaries" {
     let default_cfg = RunConfig { task: "t" }
     assert default_cfg.wall_budget_sec == 0
     assert !default_cfg.self_review
@@ -1532,16 +1532,17 @@ test "wall budget wrap-up and self-review guard thresholds enforce 80% and 78% b
     assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: true, has_any_edit: true, wall_budget_sec: 0, elapsed_ms: 100 })
     assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: false, wall_budget_sec: 0, elapsed_ms: 100 })
     assert should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 0, elapsed_ms: 9999999 })
-    assert should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1200, elapsed_ms: 912000 })
-    assert should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1200, elapsed_ms: 935999 })
-    assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1200, elapsed_ms: 936000 })
-    assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1200, elapsed_ms: 950000 })
-    assert should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1, elapsed_ms: 779 })
-    assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1, elapsed_ms: 780 })
+    assert should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1200, elapsed_ms: 779999 })
+    assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1200, elapsed_ms: 780000 })
+    assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1200, elapsed_ms: 900000 })
+    assert should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1, elapsed_ms: 649 })
+    assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1, elapsed_ms: 650 })
 
-    assert SELF_REVIEW_PROMPT.contains("hidden invariants")
-    assert SELF_REVIEW_PROMPT.contains("in `/tmp` (keep the repo clean!)")
-    assert SELF_REVIEW_PROMPT.contains("deliverables are intact on disk")
+    assert SELF_REVIEW_PROMPT.contains("explicitly requested requirement")
+    assert SELF_REVIEW_PROMPT.contains("in /tmp without leaving untracked files or adding speculative extra features or directory scans")
+    assert !SELF_REVIEW_PROMPT.contains("hidden invariants")
+    assert !SELF_REVIEW_PROMPT.contains("alternate entry points")
+    assert SELF_REVIEW_PROMPT.contains("required deliverables are intact on disk")
 }
 
 test "sse parser and TurnEnd JSON encode thinking_loop_closed and thinking_loop_reason" {
