@@ -41,6 +41,8 @@ pub struct AgentSession {
     pub kv_drop_threshold: f64
     pub min_kv_drop_tokens: u32
     pub kv_drop_supported: bool
+    pub wall_budget_sec: u64
+    pub self_review: bool
     pub last_context_tokens: u64
     pub last_context_exact: bool
     pub edited_files: Vec<str>
@@ -108,6 +110,8 @@ pub fn AgentSession.new(id: str, cfg: redquill_swe_core.RunConfig) -> AgentSessi
         kv_drop_threshold: cfg.kv_drop_threshold
         min_kv_drop_tokens: cfg.min_kv_drop_tokens
         kv_drop_supported: true
+        wall_budget_sec: cfg.wall_budget_sec
+        self_review: cfg.self_review
         last_context_tokens: 0
         last_context_exact: false
         edited_files: []
@@ -984,6 +988,25 @@ priv fn pop_last_message(mut msgs: Vec<redquill_swe_core.ChatMessage>) {
     let _ = msgs.pop() catch { std.NotFound => return }
 }
 
+priv fn append_user_reminder(mut messages: Vec<redquill_swe_core.ChatMessage>, reminder: str) {
+    if !messages.is_empty() {
+        let last_idx = messages.len() - 1
+        if messages[last_idx] is .User { content, images } {
+            let merged = if content.is_empty() {
+                reminder.clone()
+            } else {
+                "${content}\n\n${reminder}"
+            }
+            messages[last_idx] = .User {
+                content: merged
+                images: redquill_swe_core.clone_image_attachments(images)
+            }
+            return
+        }
+    }
+    messages.push(.User { content: reminder.clone(), images: [] })
+}
+
 priv fn run_session_prompt(
     mut s: AgentSession,
     prompt: str,
@@ -1021,6 +1044,8 @@ priv fn run_session_prompt(
     let consecutive_readonly_turns: u64 = 0
     let exploration_nudge_sent = false
     let empty_completion_retries: u64 = 0
+    let wrap_up_sent = false
+    let self_review_used = false
     s.metrics.images_attached += img_count
     if emit_run_bounds {
         emit_session_event(mut s, .RunStart {
@@ -1048,6 +1073,18 @@ priv fn run_session_prompt(
         }
         s.total_turns += 1
         let turn = s.total_turns
+        let elapsed_ms_before = (std.sys.Clock.now() - run_t0) / 1_000_000u64
+        if redquill_swe_core.should_trigger_wall_budget_wrap_up(s.wall_budget_sec, wrap_up_sent, elapsed_ms_before) {
+            wrap_up_sent = true
+            let elapsed_sec = elapsed_ms_before / 1000u64
+            s.guard_triggers.push("wall_budget_wrap_up")
+            emit_session_event(mut s, .GuardTriggered {
+                turn
+                kind: "wall_budget_wrap_up"
+                detail: "elapsed ${elapsed_sec}s of ${s.wall_budget_sec}s wall budget (>=80%)"
+            }, on_event)
+            append_user_reminder(mut s.messages, redquill_swe_core.WALL_BUDGET_WRAP_UP_PROMPT)
+        }
         let (ctx_count, tokens_opt) = measure_context_tokens(mut s, tools_json, is_cancelled)
         let turn_kv_drops_count: u64 = 0
         let turn_kv_tokens_dropped: u64 = 0
@@ -1201,6 +1238,8 @@ priv fn run_session_prompt(
             avg_tok_per_step: outcome.turn.usage.avg_tok_per_step
             thinking_tokens: outcome.turn.usage.thinking_tokens
             thinking_capped: outcome.turn.usage.thinking_capped
+            thinking_loop_closed: outcome.turn.usage.thinking_loop_closed
+            thinking_loop_reason: outcome.turn.usage.thinking_loop_reason.clone()
             tool_calls: outcome.turn.tool_calls.len()
             thinking_chars: outcome.turn.reasoning_content.len()
             thinking_aborted: outcome.thinking_aborted
@@ -1371,6 +1410,37 @@ priv fn run_session_prompt(
                     continue
                 }
                 .Allow => {
+                    let has_any_edit = s.has_workspace_edits || !s.edited_files.is_empty()
+                    let elapsed_ms_now = (std.sys.Clock.now() - run_t0) / 1_000_000u64
+                    if !outcome.turn.content.trim().is_empty()
+                        && local_turn < s.max_turns
+                        && redquill_swe_core.should_trigger_self_review(redquill_swe_core.SelfReviewCheck {
+                            enabled: s.self_review
+                            already_used: self_review_used
+                            has_any_edit
+                            wall_budget_sec: s.wall_budget_sec
+                            elapsed_ms: elapsed_ms_now
+                        })
+                    {
+                        self_review_used = true
+                        s.guard_triggers.push("self_review")
+                        emit_session_event(mut s, .GuardTriggered {
+                            turn
+                            kind: "self_review"
+                            detail: redquill_swe_core.SELF_REVIEW_PROMPT.clone()
+                        }, on_event)
+                        s.messages.push(.Assistant {
+                            reasoning_content: outcome.turn.reasoning_content
+                            content: outcome.turn.content
+                            tool_calls: []
+                        })
+                        s.messages.push(.User {
+                            content: redquill_swe_core.SELF_REVIEW_PROMPT.clone()
+                            images: []
+                        })
+                        emit_session_event(mut s, .TurnEnd { metrics: tm }, on_event)
+                        continue
+                    }
                     metrics.outcome = .Completed
                     metrics.final_text = outcome.turn.content.clone()
                     s.metrics.final_text = outcome.turn.content.clone()
@@ -1713,6 +1783,8 @@ priv fn make_attempt_config(cfg: redquill_swe_core.RunConfig, seed: Option<i64>)
         kv_drop: cfg.kv_drop
         kv_drop_threshold: cfg.kv_drop_threshold
         min_kv_drop_tokens: cfg.min_kv_drop_tokens
+        wall_budget_sec: cfg.wall_budget_sec
+        self_review: cfg.self_review
         system_prompt_file: sp_file
         system_prompt_override: sp_ov
         system_prompt_append: sp_ap

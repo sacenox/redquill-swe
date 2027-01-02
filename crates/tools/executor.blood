@@ -274,6 +274,29 @@ priv fn finalize_written_file(
     }
 }
 
+priv fn parse_str_replace_item(item: std.json.Value, label: str) -> Result<redquill_swe_core.StrReplaceEdit, str> {
+    let old_opt: Option<str> = match arg_str(item, "oldText") {
+        .Some(s) => .Some(s)
+        .None => arg_str(item, "old_str")
+    }
+    let .Some(old_str) = old_opt else {
+        return .Err("edit failed: ${label} missing required string 'oldText' or 'old_str'")
+    }
+    let new_opt: Option<str> = match arg_str(item, "newText") {
+        .Some(s) => .Some(s)
+        .None => arg_str(item, "new_str")
+    }
+    let .Some(new_str) = new_opt else {
+        return .Err("edit failed: ${label} missing required string 'newText' or 'new_str'")
+    }
+    let replace_all = arg_bool(item, "replace_all") ?? false
+    .Ok(redquill_swe_core.StrReplaceEdit { old_str, new_str, replace_all })
+}
+
+priv fn has_top_level_str_replace(args: std.json.Value) -> bool {
+    arg_str(args, "old_str").is_some() || arg_str(args, "oldText").is_some()
+}
+
 priv fn exec_edit(ctx: ToolContext, args: std.json.Value) -> ToolOutput needs { std.sys.Fs, std.sys.Process } {
     let .Some(path_raw) = arg_str(args, "path") else {
         return ToolOutput { content: "edit failed: missing required string argument 'path'", is_error: true, edit_fail: true }
@@ -308,33 +331,34 @@ priv fn exec_edit(ctx: ToolContext, args: std.json.Value) -> ToolOutput needs { 
             }
         }
         .StrReplace => {
-            if args.get_view("edits") is .Some(edits_val) {
-                if !edits_val.is_array() {
+            let use_edits = match args.get_view("edits") {
+                .Some(ev) => !ev.is_null() && !(ev.is_array() && ev.len() == 0 && has_top_level_str_replace(args))
+                .None => false
+            }
+            if use_edits {
+                let .Some(edits_val) = args.get_view("edits") else {
+                    return ToolOutput { content: "edit failed: missing 'edits'", is_error: true, target: path_raw, edit_fail: true }
+                }
+                if edits_val.is_array() {
+                    let batch: Vec<redquill_swe_core.StrReplaceEdit> = []
+                    for i in 0..edits_val.len() {
+                        let .Some(item) = edits_val.at_view(i) else {
+                            return ToolOutput { content: "edit failed: edit[${i}] missing entry", is_error: true, target: path_raw, edit_fail: true }
+                        }
+                        match parse_str_replace_item(item, "edit[${i}]") {
+                            .Ok(e) => batch.push(e)
+                            .Err(msg) => return ToolOutput { content: msg, is_error: true, target: path_raw, edit_fail: true }
+                        }
+                    }
+                    redquill_swe_core.apply_str_replace_batch(original, path_raw, batch)
+                } else if edits_val.is_object() {
+                    match parse_str_replace_item(edits_val, "edits") {
+                        .Ok(e) => redquill_swe_core.apply_str_replace(original, path_raw, e)
+                        .Err(msg) => return ToolOutput { content: msg, is_error: true, target: path_raw, edit_fail: true }
+                    }
+                } else {
                     return ToolOutput { content: "edit failed: 'edits' must be an array", is_error: true, target: path_raw, edit_fail: true }
                 }
-                let batch: Vec<redquill_swe_core.StrReplaceEdit> = []
-                for i in 0..edits_val.len() {
-                    let .Some(item) = edits_val.at_view(i) else {
-                        return ToolOutput { content: "edit failed: edit[${i}] missing entry", is_error: true, target: path_raw, edit_fail: true }
-                    }
-                    let old_opt: Option<str> = match arg_str(item, "oldText") {
-                        .Some(s) => .Some(s)
-                        .None => arg_str(item, "old_str")
-                    }
-                    let .Some(old_str) = old_opt else {
-                        return ToolOutput { content: "edit failed: edit[${i}] missing required string 'oldText' or 'old_str'", is_error: true, target: path_raw, edit_fail: true }
-                    }
-                    let new_opt: Option<str> = match arg_str(item, "newText") {
-                        .Some(s) => .Some(s)
-                        .None => arg_str(item, "new_str")
-                    }
-                    let .Some(new_str) = new_opt else {
-                        return ToolOutput { content: "edit failed: edit[${i}] missing required string 'newText' or 'new_str'", is_error: true, target: path_raw, edit_fail: true }
-                    }
-                    let replace_all = arg_bool(item, "replace_all") ?? false
-                    batch.push(redquill_swe_core.StrReplaceEdit { old_str, new_str, replace_all })
-                }
-                redquill_swe_core.apply_str_replace_batch(original, path_raw, batch)
             } else {
                 let old_opt: Option<str> = match arg_str(args, "old_str") {
                     .Some(s) => .Some(s)

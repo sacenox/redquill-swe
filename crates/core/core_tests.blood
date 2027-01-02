@@ -1514,3 +1514,58 @@ test "apply_str_replace_batch applies pi-style batched edits atomically" {
     ])
     assert bad is .Mismatch { .. }
 }
+
+test "wall budget wrap-up and self-review guard thresholds enforce 80% and 65% boundaries" {
+    let default_cfg = RunConfig { task: "t" }
+    assert default_cfg.wall_budget_sec == 0
+    assert !default_cfg.self_review
+
+    assert !should_trigger_wall_budget_wrap_up(0, false, 999999)
+    assert !should_trigger_wall_budget_wrap_up(1200, false, 959999)
+    assert should_trigger_wall_budget_wrap_up(1200, false, 960000)
+    assert should_trigger_wall_budget_wrap_up(1200, false, 1100000)
+    assert !should_trigger_wall_budget_wrap_up(1200, true, 1100000)
+    assert !should_trigger_wall_budget_wrap_up(1, false, 799)
+    assert should_trigger_wall_budget_wrap_up(1, false, 800)
+
+    assert !should_trigger_self_review(SelfReviewCheck { enabled: false, already_used: false, has_any_edit: true, wall_budget_sec: 0, elapsed_ms: 100 })
+    assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: true, has_any_edit: true, wall_budget_sec: 0, elapsed_ms: 100 })
+    assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: false, wall_budget_sec: 0, elapsed_ms: 100 })
+    assert should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 0, elapsed_ms: 9999999 })
+    assert should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1200, elapsed_ms: 779999 })
+    assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1200, elapsed_ms: 780000 })
+    assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1200, elapsed_ms: 900000 })
+    assert should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1, elapsed_ms: 649 })
+    assert !should_trigger_self_review(SelfReviewCheck { enabled: true, already_used: false, has_any_edit: true, wall_budget_sec: 1, elapsed_ms: 650 })
+}
+
+test "sse parser and TurnEnd JSON encode thinking_loop_closed and thinking_loop_reason" {
+    let p = SseStreamParser.new()
+    let c1 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"looping\"},\"finish_reason\":null}]}\n\n"
+    let c2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n"
+    let c3 = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":80},\"timings\":{\"prompt_ms\":12.0,\"predicted_ms\":400.0,\"thinking_tokens\":70,\"thinking_capped\":false,\"thinking_loop_closed\":true,\"thinking_loop_reason\":\"ngram_repeat_6x\"}}\n\n"
+    let c4 = "data: [DONE]\n\n"
+    let _ = p.feed_bytes(c1)?
+    let _ = p.feed_bytes(c2)?
+    let _ = p.feed_bytes(c3)?
+    let _ = p.feed_bytes(c4)?
+    let turn = p.finish()?
+    assert turn.usage.thinking_loop_closed
+    assert turn.usage.thinking_loop_reason == "ngram_repeat_6x"
+
+    let plain = parse_non_streaming_response("{\"choices\":[{\"message\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}")?
+    assert !plain.usage.thinking_loop_closed
+    assert plain.usage.thinking_loop_reason.is_empty()
+
+    let te_json = encode_event_json(.TurnEnd {
+        metrics: TurnMetrics {
+            turn: 2
+            epoch: 1
+            thinking_loop_closed: true
+            thinking_loop_reason: "ngram_repeat_6x"
+        }
+    })
+    let te_v = std.json.Value.parse(te_json)?
+    assert te_v.get("thinking_loop_closed")?.as_bool() ?? false
+    assert (te_v.get("thinking_loop_reason")?.as_str() ?? "") == "ngram_repeat_6x"
+}

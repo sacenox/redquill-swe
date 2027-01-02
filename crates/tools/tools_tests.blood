@@ -271,3 +271,51 @@ test "tools handle bash timeout, deleted cwd recovery, symlinks, py ast syntax c
         assert out_many.content.contains("[truncated at 200 symbols]")
     }
 }
+
+test "str_replace edit accepts top-level oldText/newText, single-object edits, null/empty edits fallback, and replace_all" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_sr_fallback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.write_text(std.path.join(root, "f.py"), "foo = 1\nfoo = 1\nbar = 2\nbaz = 3\n")?
+        let ctx = ToolContext.new(root, .StrReplace)
+
+        let top_ot = execute_tool_call(mut ctx, 1, redquill_swe_core.ToolCallData {
+            id: "e1"
+            name: "edit"
+            arguments: "{\"path\":\"f.py\",\"oldText\":\"bar = 2\",\"newText\":\"bar = 20\"}"
+        })
+        assert !top_ot.is_error && top_ot.edit_ok
+
+        let top_all = execute_tool_call(mut ctx, 2, redquill_swe_core.ToolCallData {
+            id: "e2"
+            name: "edit"
+            arguments: "{\"path\":\"f.py\",\"oldText\":\"foo = 1\",\"newText\":\"foo = 10\",\"replace_all\":true}"
+        })
+        assert !top_all.is_error && top_all.edit_ok
+
+        let null_edits = execute_tool_call(mut ctx, 3, redquill_swe_core.ToolCallData {
+            id: "e3"
+            name: "edit"
+            arguments: "{\"path\":\"f.py\",\"edits\":null,\"oldText\":\"baz = 3\",\"newText\":\"baz = 30\"}"
+        })
+        assert !null_edits.is_error && null_edits.edit_ok
+
+        let obj_edits = execute_tool_call(mut ctx, 4, redquill_swe_core.ToolCallData {
+            id: "e4"
+            name: "edit"
+            arguments: "{\"path\":\"f.py\",\"edits\":{\"oldText\":\"baz = 30\",\"newText\":\"baz = 300\"}}"
+        })
+        assert !obj_edits.is_error && obj_edits.edit_ok
+
+        let empty_arr_fb = execute_tool_call(mut ctx, 5, redquill_swe_core.ToolCallData {
+            id: "e5"
+            name: "edit"
+            arguments: "{\"path\":\"f.py\",\"edits\":[],\"oldText\":\"bar = 20\",\"newText\":\"bar = 200\"}"
+        })
+        assert !empty_arr_fb.is_error && empty_arr_fb.edit_ok
+
+        let final_text = std.sys.Fs.read_text(std.path.join(root, "f.py"))?
+        assert final_text == "foo = 10\nfoo = 10\nbar = 200\nbaz = 300\n"
+    }
+}

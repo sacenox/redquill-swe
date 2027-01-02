@@ -515,6 +515,8 @@ pub struct StreamUsage {
     pub avg_tok_per_step: f64 = 0.0
     pub thinking_tokens: u64 = 0
     pub thinking_capped: bool = false
+    pub thinking_loop_closed: bool = false
+    pub thinking_loop_reason: str = ""
     pub has_usage: bool = false
     pub has_prompt_ms: bool = false
     pub has_predicted_ms: bool = false
@@ -705,6 +707,12 @@ priv fn apply_usage_and_timings(mut p: SseStreamParser, root: std.json.Value) {
             if get_bool_field(t, "thinking_capped") is .Some(tc) {
                 p.usage.thinking_capped = tc
             }
+            if get_bool_field(t, "thinking_loop_closed") is .Some(tlc) {
+                p.usage.thinking_loop_closed = tlc
+            }
+            if get_str_field(t, "thinking_loop_reason") is .Some(tlr) {
+                p.usage.thinking_loop_reason = tlr
+            }
             if get_u64_field(t, "cache_n") is .Some(cn) && p.usage.cached_tokens == 0 {
                 p.usage.cached_tokens = cn
             }
@@ -868,6 +876,8 @@ priv fn build_assistant_turn(p: SseStreamParser, synthesize_tool_finish: bool) -
             avg_tok_per_step: p.usage.avg_tok_per_step
             thinking_tokens: p.usage.thinking_tokens
             thinking_capped: p.usage.thinking_capped
+            thinking_loop_closed: p.usage.thinking_loop_closed
+            thinking_loop_reason: p.usage.thinking_loop_reason.clone()
             has_usage: p.usage.has_usage
             has_prompt_ms: p.usage.has_prompt_ms
             has_predicted_ms: p.usage.has_predicted_ms

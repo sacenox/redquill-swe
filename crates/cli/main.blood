@@ -47,6 +47,8 @@ priv fn usage_text() -> str {
       --json                      Stream typed AgentEvent JSONL to stdout
       --reset-kv                  Call POST /kv/reset before Turn 1 (ignores 404/405)
       --retry N                   FailFast-RestartSmart retry attempts on clean git worktree (default: 1)
+      --wall-budget-sec N         Inject one clean-state wrap-up reminder at 80% of wall budget seconds (default: 0)
+      --self-review               Run one KV-warm adversarial self-review pass before concluding after edits
 
     ACP options:
       --auto-approve              Execute mutating tools without session/request_permission
@@ -211,6 +213,12 @@ priv fn parse_run_cli(args: Vec<str>) -> CliAction fails { CliError } {
             if parsed == 0 { fail CliError { message: "--retry must be >= 1" } }
             cfg.retry = parsed
             i += 2
+        } else if a == "--wall-budget-sec" {
+            cfg.wall_budget_sec = parse_u64_flag(next_arg(args, i, a)?, a)?
+            i += 2
+        } else if a == "--self-review" {
+            cfg.self_review = true
+            i += 1
         } else if a == "--kv-drop-threshold" {
             cfg.kv_drop_threshold = parse_kv_drop_threshold_flag(next_arg(args, i, a)?)?
             i += 2

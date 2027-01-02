@@ -2603,3 +2603,376 @@ test "bash non-zero exit omits wire is_error while preserving ToolResult exit_co
         }
     }
 }
+
+test "parse_cli parses --wall-budget-sec and --self-review flags and defaults" {
+    match parse_cli(["run", "do work"])? {
+        .Run { config } => {
+            assert config.wall_budget_sec == 0
+            assert !config.self_review
+        }
+        _ => assert false
+    }
+    match parse_cli(["run", "--wall-budget-sec", "1200", "--self-review", "do work"])? {
+        .Run { config } => {
+            assert config.wall_budget_sec == 1200
+            assert config.self_review
+        }
+        _ => assert false
+    }
+    assert (try parse_cli(["run", "--wall-budget-sec", "not_a_number", "do work"])).is_err()
+    assert (try parse_cli(["run", "--wall-budget-sec"])).is_err()
+}
+
+test "wall_budget_wrap_up fires once at >=80% budget and injects reminder before next LLM call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("rqswe_wall_wrap")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            std.sys.write_text(std.path.join(root, "readme.txt"), "hello\n")?
+
+            let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+            let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let base_url = "http://127.0.0.1:${port}/v1"
+
+            let req_bodies: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+            defer std.sync.Shared.release_mutex(move req_bodies)
+
+            scope {
+                let srv = fork {
+                    let bodies_bg = req_bodies.share()
+                    defer std.sync.Shared.release_mutex(move bodies_bg)
+                    let step: u64 = 0
+                    loop {
+                        let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                        let .Some((head, body)) = mock_read_http_req(cfd) else {
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                        if head.path == "/v1/tokenize" {
+                            send_mock_http_json(cfd, 404u16, "Not Found", "")
+                        } else if head.path == "/v1/chat/completions" {
+                            step += 1
+                            bodies_bg.with_mutex { mut bs => bs.push(body.clone()) }
+                            if step == 1 {
+                                send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("r1", "readme.txt", "", 80))
+                            } else if step == 2 {
+                                send_mock_http_json(cfd, 200u16, "OK", make_tool_call_completion_json("r2", "readme.txt", "", 100))
+                            } else {
+                                send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("wrapped up cleanly", 120))
+                                std.sys.Net.close_quiet(move cfd)
+                                break
+                            }
+                        } else {
+                            send_mock_http_json(cfd, 404u16, "Not Found", "")
+                        }
+                        std.sys.Net.close_quiet(move cfd)
+                    }
+                }
+
+                let cfg = redquill_swe_core.RunConfig {
+                    task: "test wall budget wrap-up"
+                    base_url
+                    model: "Inkling-2-Mini"
+                    max_turns: 6
+                    wall_budget_sec: 1200
+                    cwd: root
+                }
+                let wrap_turns: Vec<u64> = []
+                let m = run_agent(cfg, "run_wall_wrap") { ev =>
+                    if ev is .GuardTriggered { turn, kind, .. } && kind == "wall_budget_wrap_up" {
+                        wrap_turns.push(turn)
+                    }
+                    if ev is .TurnEnd { metrics } && metrics.turn == 1 {
+                        std.sys.Clock.Test.advance(std.time.Duration { ns: 960_000_000_000 })
+                    }
+                }
+                std.tasks.Task.join_ok(move srv)
+
+                assert m.outcome is .Completed
+                assert m.turns == 3
+                assert wrap_turns.len() == 1
+                assert wrap_turns[0] == 2
+                let bodies = req_bodies.with_mutex { mut bs =>
+                    let out: Vec<str> = []
+                    for i in 0..bs.len() { out.push(bs[i].clone()) }
+                    out
+                }
+                assert bodies.len() == 3
+                assert !bodies[0].contains(redquill_swe_core.WALL_BUDGET_WRAP_UP_PROMPT)
+                assert bodies[1].contains(redquill_swe_core.WALL_BUDGET_WRAP_UP_PROMPT)
+                assert bodies[2].contains(redquill_swe_core.WALL_BUDGET_WRAP_UP_PROMPT)
+            }
+        }
+    }
+}
+
+test "self_review fires once when edited and <65% budget, works for bash edits, and skips when unedited or >=65% budget" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let tmp = std.r#test.TempDir.with_prefix("rqswe_self_review")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = tmp.path()
+            std.sys.write_text(std.path.join(root, "app.py"), "x = 1\n")?
+
+            let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+            let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 16 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let base_url = "http://127.0.0.1:${port}/v1"
+
+            let review_req: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex("")
+            defer std.sync.Shared.release_mutex(move review_req)
+
+            scope {
+                let srv = fork {
+                    let rev_bg = review_req.share()
+                    defer std.sync.Shared.release_mutex(move rev_bg)
+                    let step: u64 = 0
+                    loop {
+                        let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                        let .Some((head, body)) = mock_read_http_req(cfd) else {
+                            std.sys.Net.close_quiet(move cfd)
+                            break
+                        }
+                        if head.path == "/v1/tokenize" {
+                            send_mock_http_json(cfd, 404u16, "Not Found", "")
+                        } else if head.path == "/v1/chat/completions" {
+                            step += 1
+                            if step == 1 {
+                                let bash_edit = "{\"id\":\"s1\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tc_b1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf 'x = 2\\\\n' > app.py && python3 -c 'assert True'\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":10,\"cached_tokens\":0}}"
+                                send_mock_http_json(cfd, 200u16, "OK", bash_edit)
+                            } else if step == 2 {
+                                send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("initial solution complete", 90))
+                            } else if step == 3 {
+                                rev_bg.with_mutex { mut s => s = body.clone() }
+                                send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("verified edge cases and done", 120))
+                            } else if step == 4 {
+                                send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("read-only answer without edits", 60))
+                            } else if step == 5 {
+                                let bash_edit2 = "{\"id\":\"s5\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tc_b2\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf 'x = 3\\\\n' > app.py && python3 -c 'assert True'\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":10,\"cached_tokens\":0}}"
+                                send_mock_http_json(cfd, 200u16, "OK", bash_edit2)
+                            } else {
+                                send_mock_http_json(cfd, 200u16, "OK", make_final_completion_json("late finish skips self review", 90))
+                                std.sys.Net.close_quiet(move cfd)
+                                break
+                            }
+                        } else {
+                            send_mock_http_json(cfd, 404u16, "Not Found", "")
+                        }
+                        std.sys.Net.close_quiet(move cfd)
+                    }
+                }
+
+                let cfg_ok = redquill_swe_core.RunConfig {
+                    task: "patch app.py"
+                    base_url: base_url.clone()
+                    model: "Inkling-2-Mini"
+                    max_turns: 6
+                    wall_budget_sec: 1200
+                    self_review: true
+                    cwd: root.clone()
+                }
+                let sr_count1: u64 = 0
+                let m1 = run_agent(cfg_ok, "run_sr_ok") { ev =>
+                    if ev is .GuardTriggered { kind, .. } && kind == "self_review" {
+                        sr_count1 += 1
+                    }
+                    if ev is .TurnEnd { metrics } && metrics.turn == 1 {
+                        std.sys.Clock.Test.advance(std.time.Duration { ns: 600_000_000_000 })
+                    }
+                }
+
+                let cfg_unedited = redquill_swe_core.RunConfig {
+                    task: "just answer"
+                    base_url: base_url.clone()
+                    model: "Inkling-2-Mini"
+                    max_turns: 4
+                    wall_budget_sec: 1200
+                    self_review: true
+                    cwd: root.clone()
+                }
+                let sr_count2: u64 = 0
+                let m2 = run_agent(cfg_unedited, "run_sr_unedited") { ev =>
+                    if ev is .GuardTriggered { kind, .. } && kind == "self_review" {
+                        sr_count2 += 1
+                    }
+                }
+
+                let cfg_late = redquill_swe_core.RunConfig {
+                    task: "patch app.py late"
+                    base_url
+                    model: "Inkling-2-Mini"
+                    max_turns: 6
+                    wall_budget_sec: 1200
+                    self_review: true
+                    cwd: root
+                }
+                let sr_count3: u64 = 0
+                let m3 = run_agent(cfg_late, "run_sr_late") { ev =>
+                    if ev is .GuardTriggered { kind, .. } && kind == "self_review" {
+                        sr_count3 += 1
+                    }
+                    if ev is .TurnEnd { metrics } && metrics.turn == 1 {
+                        std.sys.Clock.Test.advance(std.time.Duration { ns: 780_000_000_000 })
+                    }
+                }
+                std.tasks.Task.join_ok(move srv)
+
+                assert m1.outcome is .Completed
+                assert m1.turns == 3
+                assert sr_count1 == 1
+                assert m1.final_text == "verified edge cases and done"
+                let seen_rev = review_req.with_mutex { mut s => s.clone() }
+                assert seen_rev.contains("initial solution complete")
+                assert seen_rev.contains(redquill_swe_core.SELF_REVIEW_PROMPT)
+
+                assert m2.outcome is .Completed
+                assert m2.turns == 1
+                assert sr_count2 == 0
+
+                assert m3.outcome is .Completed
+                assert m3.turns == 2
+                assert sr_count3 == 0
+            }
+        }
+    }
+}
+
+test "wave 4b thinking_loop_closed and thinking_loop_reason persist through SSE, JSONL, and SQLite legacy migration" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("rqswe_loop_telemetry")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let trace_dir = std.path.join(root, ".redquill-swe/traces")
+        std.sys.Fs.make_dir_all(trace_dir)?
+        {
+            let pre_db = bsqlite.Database.open_rw(std.path.join(trace_dir, "traces.db"))?
+            defer pre_db.close()
+            let _ = pre_db.exec("""
+                CREATE TABLE runs (
+                    run_id TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    edit_mode TEXT NOT NULL,
+                    effort REAL NOT NULL,
+                    outcome TEXT NOT NULL,
+                    attempts INTEGER NOT NULL,
+                    turns INTEGER NOT NULL,
+                    epochs INTEGER NOT NULL,
+                    prompt_tokens INTEGER NOT NULL,
+                    cached_tokens INTEGER NOT NULL,
+                    completion_tokens INTEGER NOT NULL,
+                    prefill_ms REAL NOT NULL,
+                    decode_ms REAL NOT NULL,
+                    total_prefill_ms REAL NOT NULL DEFAULT 0.0,
+                    total_decode_ms REAL NOT NULL DEFAULT 0.0,
+                    avg_decode_tps REAL NOT NULL DEFAULT 0.0,
+                    thinking_capped_turns INTEGER NOT NULL DEFAULT 0,
+                    edit_ok INTEGER NOT NULL,
+                    edit_fail INTEGER NOT NULL,
+                    tool_errors INTEGER NOT NULL,
+                    kv_drops_count INTEGER NOT NULL,
+                    kv_tokens_dropped INTEGER NOT NULL,
+                    kv_drop_ms_total REAL NOT NULL,
+                    images_attached INTEGER NOT NULL,
+                    elapsed_ms INTEGER NOT NULL
+                );
+                CREATE TABLE turns (
+                    run_id TEXT NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    turn INTEGER NOT NULL,
+                    epoch INTEGER NOT NULL,
+                    context_tokens INTEGER NOT NULL,
+                    context_exact INTEGER NOT NULL,
+                    prompt_tokens INTEGER NOT NULL,
+                    cached_tokens INTEGER NOT NULL,
+                    completion_tokens INTEGER NOT NULL,
+                    prefill_ms REAL NOT NULL,
+                    decode_ms REAL NOT NULL,
+                    prompt_tps REAL NOT NULL DEFAULT 0.0,
+                    decode_tps REAL NOT NULL DEFAULT 0.0,
+                    draft_accept_rate REAL NOT NULL DEFAULT 0.0,
+                    avg_tok_per_step REAL NOT NULL DEFAULT 0.0,
+                    thinking_tokens INTEGER NOT NULL DEFAULT 0,
+                    thinking_capped INTEGER NOT NULL DEFAULT 0,
+                    tool_calls INTEGER NOT NULL,
+                    tool_errors INTEGER NOT NULL,
+                    edit_ok INTEGER NOT NULL,
+                    edit_fail INTEGER NOT NULL,
+                    thinking_chars INTEGER NOT NULL,
+                    thinking_aborted INTEGER NOT NULL,
+                    kv_drops_count INTEGER NOT NULL,
+                    kv_tokens_dropped INTEGER NOT NULL,
+                    kv_drop_ms_total REAL NOT NULL,
+                    finish_reason TEXT NOT NULL
+                );
+            """)?
+        }
+
+        let addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 8 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:${port}/v1"
+
+        scope {
+            let srv = fork {
+                loop {
+                    let cfd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                    let .Some((head, _)) = mock_read_http_req(cfd) else {
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    }
+                    if head.path == "/v1/tokenize" {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    } else if head.path == "/v1/chat/completions" {
+                        let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"repeat\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Closed loop cleanly.\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":90},\"timings\":{\"prompt_ms\":15.0,\"predicted_ms\":900.0,\"thinking_tokens\":55,\"thinking_capped\":false,\"thinking_loop_closed\":true,\"thinking_loop_reason\":\"repeat_window_detected\"}}\n\ndata: [DONE]\n\n"
+                        send_mock_sse_raw(cfd, sse)
+                        std.sys.Net.close_quiet(move cfd)
+                        break
+                    } else {
+                        send_mock_http_json(cfd, 404u16, "Not Found", "")
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+
+            let cfg = redquill_swe_core.RunConfig {
+                task: "test thinking loop telemetry"
+                base_url
+                model: "Inkling-2-Mini"
+                max_turns: 4
+                cwd: root.clone()
+            }
+            let sink = TraceSink.new(root, "run_loop_telemetry")
+            let saw_closed = false
+            let saw_reason = ""
+            let m = run_agent(cfg, "run_loop_telemetry") { ev =>
+                sink.record_event(ev)
+                if ev is .TurnEnd { metrics: tm } {
+                    saw_closed = tm.thinking_loop_closed
+                    saw_reason = tm.thinking_loop_reason.clone()
+                }
+            }
+            std.tasks.Task.join_ok(move srv)
+            sink.flush(m)?
+
+            assert m.outcome is .Completed
+            assert saw_closed
+            assert saw_reason == "repeat_window_detected"
+            let jsonl_text = std.sys.Fs.read_text(sink.jsonl_path)?
+            assert jsonl_text.contains("\"thinking_loop_closed\":true")
+            assert jsonl_text.contains("\"thinking_loop_reason\":\"repeat_window_detected\"")
+
+            let db = bsqlite.Database.open(sink.db_path)?
+            defer db.close()
+            let rows = db.query("SELECT thinking_loop_closed, thinking_loop_reason FROM turns WHERE run_id = 'run_loop_telemetry'")?
+            assert rows.len() == 1
+            assert rows.cell(0, 0) is .Some(v) && (v.as_i64() ?? 0) == 1
+            assert rows.cell(0, 1) is .Some(v) && (v.as_str() ?? "") == "repeat_window_detected"
+        }
+    }
+}
